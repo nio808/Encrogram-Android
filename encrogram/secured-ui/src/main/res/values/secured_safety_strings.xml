@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Group members: hide and block -->
+    <string name="secsafe_hide_messages">Hide messages</string>
+    <string name="secsafe_show_messages">Show messages</string>
+    <string name="secsafe_block_all">Block for everyone</string>
+    <string name="secsafe_unblock_all">Unblock for everyone</string>
+    <string name="secsafe_blocked_label">Blocked</string>
+    <string name="secsafe_hide_title">Hide messages from %1$s?</string>
+    <string name="secsafe_hide_text">You won\'t see their messages on this phone. Other members still see them, and %1$s isn\'t told.</string>
+    <string name="secsafe_hide_confirm">Hide</string>
+    <string name="secsafe_show_title">Show messages from %1$s?</string>
+    <string name="secsafe_show_text">Their messages show on this phone again.</string>
+    <string name="secsafe_show_confirm">Show</string>
+    <string name="secsafe_block_all_title">Block %1$s for everyone?</string>
+    <string name="secsafe_block_all_text">Their messages are hidden for every member of the group, and new ones stop reaching others.</string>
+    <string name="secsafe_block_all_confirm">Block</string>
+    <string name="secsafe_unblock_all_title">Unblock %1$s for everyone?</string>
+    <string name="secsafe_unblock_all_text">Their messages show for every member of the group again.</string>
+    <string name="secsafe_unblock_all_confirm">Unblock</string>
+
+    <!-- Contact: block and delete -->
+    <string name="secsafe_block_delete">Block and delete</string>
+    <string name="secsafe_block_delete_title">Block and delete %1$s?</string>
+    <string name="secsafe_block_delete_text">%1$s won\'t be able to message you again unless you connect with a new invite. They aren\'t told.</string>
+    <string name="secsafe_block_delete_confirm">Block and delete</string>
+
+    <!-- Report -->
+    <string name="secsafe_report_title">Report message</string>
+    <string name="secsafe_report_info">Your report goes only to this group\'s moderators. Encrogram can\'t read it.</string>
+    <string name="secsafe_reason_spam">Spam</string>
+    <string name="secsafe_reason_illegal">Illegal content</string>
+    <string name="secsafe_reason_rules">Breaks the group\'s rules</string>
+    <string name="secsafe_reason_profile">Inappropriate profile</string>
+    <string name="secsafe_reason_other">Other</string>
+    <string name="secsafe_report_comment_hint">Add a comment (optional)</string>
+    <string name="secsafe_report_send">Send report</string>
+    <string name="secsafe_report_sent">Report sent to the group\'s moderators</string>
+    <string name="secsafe_report_failed">Couldn\'t send the report: %1$s</string>
+    <string name="secsafe_action_failed">Something went wrong: %1$s</string>
+
+    <!-- Terms -->
+    <string name="secsafe_terms_title">Terms of use</string>
+    <string name="secsafe_terms_intro">Before you use Secured, please agree to these rules:</string>
+    <string name="secsafe_terms_1">No child sexual abuse material and no other illegal content.</string>
+    <string name="secsafe_terms_2">No harassment and no spam.</string>
+    <string name="secsafe_terms_3">Reports go to the moderators of the group. Encrogram can\'t read them.</string>
+    <string name="secsafe_terms_4">We can delete group and channel links on our servers.</string>
+    <string name="secsafe_terms_5">You can be blocked by other people and by group moderators.</string>
+    <string name="secsafe_terms_agree">Agree</string>
+    <string name="secsafe_terms_not_now">Not now</string>
+    <string name="secsafe_terms_close">Close</string>
+
+    <!-- Settings rows -->
+    <string name="secsafe_set_terms">Terms of use</string>
+    <string name="secsafe_set_licences">Open-source licences</string>
+    <string name="secsafe_set_version">Version</string>
+    <string name="secsafe_version_value">%1$s (%2$d)</string>
+    <string name="secsafe_set_about">About</string>
+    <string name="secsafe_delete_row">Delete Secured profile</string>
+    <string name="secsafe_delete_title">Delete your Secured profile?</string>
+    <string name="secsafe_delete_text">Your chats, contacts, media and the backup on our server are deleted. Contacts aren\'t told. This can\'t be undone.</string>
+    <string name="secsafe_delete_confirm_title">Delete everything?</string>
+    <string name="secsafe_delete_confirm_text">This is the last step. Your Secured profile is deleted from this phone and from our server.</string>
+    <string name="secsafe_delete_confirm">Delete</string>
+    <string name="secsafe_delete_continue">Continue</string>
+    <string name="secsafe_delete_failed">Couldn\'t delete: %1$s</string>
+
+    <!-- Licences -->
+    <string name="secsafe_lic_title">Open-source licences</string>
+    <string name="secsafe_lic_telegram">Telegram for Android</string>
+    <string name="secsafe_lic_telegram_value">GNU GPL v2 or later</string>
+    <string name="secsafe_lic_simplex">SimpleX Chat core</string>
+    <string name="secsafe_lic_simplex_value">GNU AGPL v3</string>
+    <string name="secsafe_lic_other">Other open-source components are listed in the source code.</string>
+    <string name="secsafe_lic_source_header">Source code</string>
+    <string name="secsafe_lic_source_info">The source code of each release is published here. Tap to copy the address.</string>
+    <string name="secsafe_lic_url" translatable="false">https://github.com/nio808/Encrogram-Android</string>
+    <string name="secsafe_lic_copied">Address copied</string>
+</resources>

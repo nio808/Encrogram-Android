@@ -331,20 +331,33 @@ final class SecuredGroupInfoActivity extends SecuredGroupScreen {
         finishFragment();
     }
 
+    private static boolean moderatorUp(MemberRole r) {
+        return r == MemberRole.MODERATOR || r == MemberRole.ADMIN || r == MemberRole.OWNER;
+    }
+
     private void onMember(View row, int index) {
         if (index < 0 || index >= members.size() || busy) return;
         final GroupMember m = members.get(index);
+        if (m.isMe()) return;
         final MemberRole theirs = m.getRole();
-        // The core's rule (Commands.hs:2890): admin or owner, and at least the member's old and new role; owners only by owners.
-        // An owner may demote or remove a co-owner, never themselves; admins cannot touch owners.
-        if (m.isMe() || !admin() || (theirs == MemberRole.OWNER && myRole() != MemberRole.OWNER)) return;
+        final MemberRole mine = myRole();
         final Context c = row.getContext();
+        final boolean channel = channel();
+        final boolean gone = m.getStatus() == MemberStatus.LEFT || m.getStatus() == MemberStatus.REMOVED;
+        // Hide messages (this phone only): not for yourself, not when you are moderator+ (block for everyone is yours), and the
+        // core refuses it for moderators and up.
+        final boolean canHide = !moderatorUp(mine) && !moderatorUp(theirs) && !gone;
+        // Block for everyone: moderators and up, never above your own role (the core's rule, else NOT_ALLOWED).
+        final boolean canBlockAll = moderatorUp(mine) && theirs.compareTo(mine) <= 0 && !gone;
+        // Roles and removal: the core's rule (Commands.hs:2890): admin or owner, and at least the member's old and new role;
+        // owners only by owners. An owner may demote or remove a co-owner, never themselves; admins cannot touch owners.
+        final boolean canManage = admin() && !(theirs == MemberRole.OWNER && mine != MemberRole.OWNER);
+        if (!canHide && !canBlockAll && !canManage) return;
         // Roles can change while the member is still invited or connecting (the core accepts it); not once they left.
         final boolean connected = m.getStatus() == MemberStatus.CONNECTED
                 || m.getStatus() == MemberStatus.CONNECTING || m.getStatus() == MemberStatus.INVITED;
-        final boolean channel = channel();
         final ItemOptions o = ItemOptions.makeOptions(this, row);
-        if (connected) {
+        if (canManage && connected) {
             if (theirs == MemberRole.ADMIN) {
                 final MemberRole back = channel ? MemberRole.OBSERVER : MemberRole.MEMBER;
                 o.add(org.telegram.messenger.R.drawable.msg_admins, c.getString(R.string.secgroup_remove_admin), false, () -> setRole(m, back));
@@ -360,9 +373,61 @@ final class SecuredGroupInfoActivity extends SecuredGroupScreen {
                 }
             }
         }
-        o.add(org.telegram.messenger.R.drawable.msg_remove, c.getString(channel ? R.string.secgroup_remove_member_channel : R.string.secgroup_remove_member), true, () -> confirmRemove(m));
+        if (canHide) {
+            o.add(org.telegram.messenger.R.drawable.msg_block2, c.getString(m.getBlockedByMe() ? R.string.secsafe_show_messages : R.string.secsafe_hide_messages),
+                    false, () -> confirmHide(m));
+        }
+        if (canBlockAll) {
+            o.add(org.telegram.messenger.R.drawable.msg_block, c.getString(m.getBlockedByAdmin() ? R.string.secsafe_unblock_all : R.string.secsafe_block_all),
+                    !m.getBlockedByAdmin(), () -> confirmBlockAll(m));
+        }
+        if (canManage) {
+            o.add(org.telegram.messenger.R.drawable.msg_remove, c.getString(channel ? R.string.secgroup_remove_member_channel : R.string.secgroup_remove_member), true, () -> confirmRemove(m));
+        }
         o.show();
         Kit.securePopup(o.actionBarPopupWindow);
+    }
+
+    /** One plain sentence, then the engine call; the list reloads either way so "Blocked" shows the real state. */
+    private void confirmHide(GroupMember m) {
+        final boolean hide = !m.getBlockedByMe();
+        confirmSafety(hide ? R.string.secsafe_hide_title : R.string.secsafe_show_title, hide ? R.string.secsafe_hide_text : R.string.secsafe_show_text,
+                hide ? R.string.secsafe_hide_confirm : R.string.secsafe_show_confirm, m, false,
+                cb -> engine.blockMemberForMe(chatId, m.getMemberId(), hide, cb));
+    }
+
+    private void confirmBlockAll(GroupMember m) {
+        final boolean block = !m.getBlockedByAdmin();
+        confirmSafety(block ? R.string.secsafe_block_all_title : R.string.secsafe_unblock_all_title,
+                block ? R.string.secsafe_block_all_text : R.string.secsafe_unblock_all_text,
+                block ? R.string.secsafe_block_all_confirm : R.string.secsafe_unblock_all_confirm, m, block,
+                cb -> engine.blockMemberForAll(chatId, m.getMemberId(), block, cb));
+    }
+
+    private void confirmSafety(int title, int text, int confirm, GroupMember m, boolean red,
+                               java.util.function.Consumer<app.encrogram.core.api.SecuredCallback<kotlin.Unit>> call) {
+        final Context c = getParentActivity();
+        if (c == null) return;
+        final AlertDialog.Builder b = new AlertDialog.Builder(c, SecuredResourcesProvider.get());
+        b.setTitle(c.getString(title, m.getDisplayName()));
+        b.setMessage(c.getString(text, m.getDisplayName()));
+        b.setNegativeButton(c.getString(R.string.sec_list_cancel), null);
+        b.setPositiveButton(c.getString(confirm), (d, w) -> {
+            try {
+                call.accept(result -> ui(() -> {
+                    if (destroyed) return;
+                    if (result instanceof SecuredResult.Err) {
+                        showError(c.getString(R.string.secsafe_action_failed, errorText((SecuredResult.Err) result)));
+                    }
+                    loadMembers();
+                }));
+            } catch (Throwable t) {
+                showThrown(t, R.string.secsafe_action_failed);
+            }
+        });
+        final AlertDialog dialog = b.create();
+        Kit.show(this, dialog);
+        if (red) dialog.redPositive();
     }
 
     private void setRole(GroupMember m, MemberRole role) {
@@ -427,7 +492,9 @@ final class SecuredGroupInfoActivity extends SecuredGroupScreen {
         }
         final String status = m.getStatus() == MemberStatus.INVITED ? c.getString(R.string.secgroup_member_invited)
                 : m.getStatus() == MemberStatus.CONNECTING ? c.getString(R.string.secgroup_member_connecting) : null;
-        final String first = m.getForeignRelay() ? c.getString(R.string.secpause_member_sub) : status != null ? status : role;
+        final String blocked = m.getBlockedByMe() || m.getBlockedByAdmin() ? c.getString(R.string.secsafe_blocked_label) : null;
+        final String first0 = m.getForeignRelay() ? c.getString(R.string.secpause_member_sub) : status != null ? status : role;
+        final String first = blocked != null ? c.getString(R.string.secgroup_member_sub, blocked, first0) : first0;
         return m.isMe() ? c.getString(R.string.secgroup_member_sub, c.getString(R.string.secgroup_member_you), first) : first;
     }
 

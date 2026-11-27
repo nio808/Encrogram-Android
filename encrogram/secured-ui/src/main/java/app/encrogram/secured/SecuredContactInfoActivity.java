@@ -46,7 +46,7 @@ import app.encrogram.core.api.SecuredResult;
 final class SecuredContactInfoActivity extends SecuredGroupScreen {
 
     private static final int T_PROFILE = 0, T_SHADOW = 1, T_ACTION = 2, T_CHECK = 3, T_INFO = 4;
-    private static final int A_SECURITY = 1, A_MUTE = 2, A_DISAPPEAR = 3, A_CLEAR = 4, A_DELETE = 5;
+    private static final int A_SECURITY = 1, A_MUTE = 2, A_DISAPPEAR = 3, A_CLEAR = 4, A_DELETE = 5, A_BLOCK = 6;
 
     private static final class Row {
         final int type, id;
@@ -128,6 +128,7 @@ final class SecuredContactInfoActivity extends SecuredGroupScreen {
         rows.add(new Row(T_ACTION, A_DISAPPEAR));
         rows.add(new Row(T_SHADOW, 0));
         rows.add(new Row(T_ACTION, A_CLEAR));
+        rows.add(new Row(T_ACTION, A_BLOCK));
         rows.add(new Row(T_ACTION, A_DELETE));
         rows.add(new Row(T_INFO, 0));
         if (header != null) header.bind();
@@ -164,6 +165,9 @@ final class SecuredContactInfoActivity extends SecuredGroupScreen {
                 break;
             case A_DELETE:
                 confirmDelete();
+                break;
+            case A_BLOCK:
+                confirmBlockAndDelete();
                 break;
             default:
                 break;
@@ -282,6 +286,24 @@ final class SecuredContactInfoActivity extends SecuredGroupScreen {
         dialog.redPositive();
     }
 
+    /**
+     * "Block and delete": SimpleX has no user ids, so a deleted contact can't reach us again without a new invite.
+     * The contact isn't told ({@code Delete(false)}).
+     */
+    private void confirmBlockAndDelete() {
+        final Activity a = getParentActivity();
+        if (a == null) return;
+        final AlertDialog.Builder b = new AlertDialog.Builder(a, SecuredResourcesProvider.get());
+        b.setTitle(a.getString(R.string.secsafe_block_delete_title, name()));
+        b.setMessage(a.getString(R.string.secsafe_block_delete_text, name()));
+        b.setNegativeButton(a.getString(R.string.sec_list_cancel), null);
+        b.setPositiveButton(a.getString(R.string.secsafe_block_delete_confirm), (d, w) ->
+                chatAction(new ChatAction.Delete(false), this::closeAfterDelete));
+        final AlertDialog dialog = b.create();
+        Kit.show(this, dialog);
+        dialog.redPositive();
+    }
+
     /** After delete: this screen and the chat under it both go. */
     private void closeAfterDelete() {
         final BaseFragment chat = opener != null ? opener.get() : null;
@@ -364,8 +386,9 @@ final class SecuredContactInfoActivity extends SecuredGroupScreen {
                                     org.telegram.messenger.R.drawable.msg_autodelete, nextIsRow);
                             cell.setColors(Theme.key_windowBackgroundWhiteGrayIcon, Theme.key_windowBackgroundWhiteBlackText);
                         } else {
-                            cell.setTextAndIcon(c.getString(r.id == A_CLEAR ? R.string.sec_r2i_clear : R.string.sec_r2i_delete),
-                                    r.id == A_CLEAR ? org.telegram.messenger.R.drawable.msg_clear : org.telegram.messenger.R.drawable.msg_delete, nextIsRow);
+                            cell.setTextAndIcon(c.getString(r.id == A_CLEAR ? R.string.sec_r2i_clear : r.id == A_BLOCK ? R.string.secsafe_block_delete : R.string.sec_r2i_delete),
+                                    r.id == A_CLEAR ? org.telegram.messenger.R.drawable.msg_clear
+                                            : r.id == A_BLOCK ? org.telegram.messenger.R.drawable.msg_block : org.telegram.messenger.R.drawable.msg_delete, nextIsRow);
                             cell.setColors(Theme.key_text_RedBold, Theme.key_text_RedBold);
                         }
                         break;
