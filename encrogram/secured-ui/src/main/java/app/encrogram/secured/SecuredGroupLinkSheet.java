@@ -109,6 +109,11 @@ final class SecuredGroupLinkSheet {
         buttons.addView(share, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 6, 0, 0, 0));
         box.addView(buttons, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 16, 0, 0));
 
+        final TextView qr = Kit.button(context, context.getString(R.string.secqr_show), false);
+        qr.setOnClickListener(v -> SecuredQrSheet.show(fragment, link,
+                context.getString(channel ? R.string.secqr_title_channel : R.string.secqr_title_group)));
+        box.addView(qr, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 8, 0, 0));
+
         final TextView delete = Kit.button(context, context.getString(R.string.secgroup_link_delete), false);
         delete.setTextColor(Kit.color(Theme.key_text_RedBold));
         delete.setOnClickListener(v -> confirmDelete(fragment, engine, sheet, context, chatId));
