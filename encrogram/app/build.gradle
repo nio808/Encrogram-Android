@@ -116,6 +116,9 @@ android {
 
         vectorDrawables.generatedDensities = ['mdpi', 'hdpi', 'xhdpi', 'xxhdpi']
 
+        // Google Maps key for Telegram's location screens: encrogram/local.properties GOOGLE_MAPS_API_KEY (empty = no map tiles).
+        manifestPlaceholders = [googleMapsApiKey: (localProps.getProperty('GOOGLE_MAPS_API_KEY') ?: '').trim()]
+
         ndk { abiFilters 'arm64-v8a' }   // MVP is arm64 only (SimpleX libraries are ARM)
 
         externalNativeBuild {
