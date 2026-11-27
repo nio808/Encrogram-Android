@@ -22,7 +22,8 @@ All Secured screens and the "Telegram | Secured" control live here. Telegram's o
 - `SecuredMyLinkActivity` (create, copy, share, QR, delete the personal link) and `SecuredRequestsSheet` (accept or reject each contact request; nothing is accepted on its own).
 - `SecuredQrSheet` for invites and group links. Keep messages, plus the backup size against its limit, in `SecuredSettingsActivity` and `SecuredBackupSettingsActivity`.
 - Strings: `secured_format_strings.xml`, `secured_safety_strings.xml`, `secured_mylink_strings.xml`, `secured_qr_strings.xml`, `secured_retention_strings.xml`. The recovery phrase keeps its wallet-style wording (no server, upload or backup-time words).
-- Known limits: no notification for a new contact request; screen readers read secret text in bubbles.
+- `SecuredWebUrl`: the one rule for a tappable web address (http or https, no user info before the host, no backslash, a valid IDN host); "Open link?" shows, copies and opens the host in punycode. `SecuredMessageMapper.isCollapsed` (deleted or blocked) gates reply, swipe, forward, copy and the menu. Past 80 entities, secret runs become ▒ in the text, because Telegram draws spoilers for only the first 100 spans of a layout.
+- Known limits: no notification for a new contact request; screen readers read secret text in bubbles; Copy puts a secret on the clipboard in clear, as Telegram does with spoilers (owner decision).
 
 ## How it connects
 `:Encrogram_App` -> `EncrogramApplication.onCreate` -> `SecuredUi.install` -> `EncrogramHooks.install(SecuredHooks)`.

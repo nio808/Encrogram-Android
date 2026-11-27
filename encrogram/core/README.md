@@ -251,8 +251,13 @@ Fork branch `encrogram/v1`. New in `internal/`:
 - Backup size: `BackupStore.Meta.sizeBytes`, and `BackupState.sizeBytes`, `limitBytes`, `tooLarge` (limit
   `BACKUP_LIMIT_BYTES`, 20 MB).
 
-967 JVM tests at `0e0070ca` (`FormattedTextParserTest`, `SafetyEngineTest`, `MyLinkEngineTest`, `RetentionTest`,
-`RetentionEngineTest`, `SecuredDeleteTest`, among others).
+983 JVM tests at `edcd5b86` (`FormattedTextParserTest`, `SafetyEngineTest`, `MyLinkEngineTest`, `MyLinkDeleteEngineTest`,
+`RetentionTest`, `RetentionEngineTest`, `SecuredDeleteTest`, among others).
+
+Delete order after the reviews of 28 November: the personal link (read locally; our relay must answer `/_server test`;
+gone only when the core reports `agentRcvQueuesDeleted` with no error), then older copies a past "turn off backup"
+queued, then this phone's copy, backup off, reset. Any step that fails stops it before anything on the phone goes.
+A quote of a blocked member carries no text (`CoreQuote.blockedSender`), and edit history hides secret runs.
 
 ## Fetching the native libraries
 
