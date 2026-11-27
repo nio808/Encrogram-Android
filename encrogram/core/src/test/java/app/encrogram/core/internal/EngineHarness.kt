@@ -3,6 +3,7 @@ package app.encrogram.core.internal
 import android.content.ContentResolver
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.SharedPreferences
 import app.encrogram.core.api.EngineState
 import app.encrogram.core.api.MessageStatus
 import app.encrogram.core.api.RelayConfig
@@ -11,6 +12,7 @@ import app.encrogram.core.api.SecuredError
 import app.encrogram.core.api.SecuredListener
 import app.encrogram.core.api.SecuredMessage
 import app.encrogram.core.api.SecuredResult
+import app.encrogram.core.backup.BackupWiring
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import java.io.File
@@ -31,13 +33,18 @@ import java.util.concurrent.atomic.AtomicLong
  * so a test can wait until everything queued has run ([awaitIdle]). Only the Android pieces the engine touches on its
  * start path are stood in for ([TestContext]); the Keystore is replaced by the database-key seam.
  */
-internal class EngineHarness(dir: File, wake: WakeGuard = WakeGuard.NONE) : AutoCloseable {
+internal class EngineHarness(
+    dir: File,
+    wake: WakeGuard = WakeGuard.NONE,
+    /** D9: the backup's server and box; the default is production's (no backup address in [CONFIG], so no server). */
+    backup: BackupWiring = BackupWiring.PRODUCTION,
+) : AutoCloseable {
     val core = FakeCore()
     val main = TestMain()
     val engineThread = CountingThread("test-engine")
     val netThread = CountingThread("test-net")
     val listener = Recorder()
-    val engine = SimplexSecuredEngine(TestContext(dir), CONFIG, core, main, engineThread, netThread, wake) { "test-db-key" }
+    val engine = SimplexSecuredEngine(TestContext(dir), CONFIG, core, main, engineThread, netThread, wake, backup) { "test-db-key" }
 
     /** Waits until the engine, network and main threads are empty and every pushed event reached the engine. */
     fun awaitIdle(timeoutMs: Long = 10_000) {
@@ -127,12 +134,55 @@ internal class TestMain : MainThread {
     }
 }
 
-/** No-backup folder, package name and a content resolver: what the engine's start path reads from its Context. */
+/**
+ * No-backup folder, package name and a content resolver: what the engine's start path reads from its Context. Shared
+ * preferences live in memory, so "Reset Secured" can forget the database key ([DbKeyStore.wipe]) on the JVM.
+ */
 internal class TestContext(private val dir: File) : ContextWrapper(null) {
+    private val prefs = HashMap<String, MemoryPrefs>()
     override fun getNoBackupFilesDir(): File = dir
     override fun getPackageName(): String = "app.encrogram.test"
     override fun getApplicationContext(): Context = this
     override fun getContentResolver(): ContentResolver = object : ContentResolver(null) {}
+    override fun getSharedPreferences(name: String, mode: Int): SharedPreferences = synchronized(prefs) { prefs.getOrPut(name) { MemoryPrefs() } }
+    override fun deleteSharedPreferences(name: String): Boolean = synchronized(prefs) { prefs.remove(name) != null }
+}
+
+/** SharedPreferences in memory: strings only, which is all the engine stores ([DbKeyStore]). */
+internal class MemoryPrefs : SharedPreferences {
+    private val values = HashMap<String, Any?>()
+    override fun getAll(): Map<String, *> = synchronized(values) { HashMap(values) }
+    override fun getString(key: String, defValue: String?): String? = synchronized(values) { values[key] as? String ?: defValue }
+    override fun getStringSet(key: String, defValues: Set<String>?): Set<String>? = defValues
+    override fun getInt(key: String, defValue: Int): Int = defValue
+    override fun getLong(key: String, defValue: Long): Long = defValue
+    override fun getFloat(key: String, defValue: Float): Float = defValue
+    override fun getBoolean(key: String, defValue: Boolean): Boolean = defValue
+    override fun contains(key: String): Boolean = synchronized(values) { key in values }
+    override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) = Unit
+    override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) = Unit
+    override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+        private val puts = HashMap<String, Any?>()
+        private var clear = false
+        override fun putString(key: String, value: String?) = apply { puts[key] = value }
+        override fun putStringSet(key: String, values: Set<String>?) = apply { puts[key] = values }
+        override fun putInt(key: String, value: Int) = apply { puts[key] = value }
+        override fun putLong(key: String, value: Long) = apply { puts[key] = value }
+        override fun putFloat(key: String, value: Float) = apply { puts[key] = value }
+        override fun putBoolean(key: String, value: Boolean) = apply { puts[key] = value }
+        override fun remove(key: String) = apply { puts[key] = null }
+        override fun clear() = apply { clear = true }
+        override fun commit(): Boolean {
+            synchronized(values) {
+                if (clear) values.clear()
+                for ((k, v) in puts) if (v == null) values.remove(k) else values[k] = v
+            }
+            return true
+        }
+        override fun apply() {
+            commit()
+        }
+    }
 }
 
 /** Every listener call, in order, with the thread it ran on. */

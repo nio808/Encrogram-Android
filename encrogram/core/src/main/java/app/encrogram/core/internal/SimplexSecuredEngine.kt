@@ -42,7 +42,9 @@ import app.encrogram.core.api.VoiceRecording
 import app.encrogram.core.api.isGroupChatId
 import app.encrogram.core.backup.BackupClient
 import app.encrogram.core.backup.BackupSecrets
+import app.encrogram.core.backup.BackupServer
 import app.encrogram.core.backup.BackupStore
+import app.encrogram.core.backup.BackupWiring
 import app.encrogram.core.backup.Bip39
 import app.encrogram.core.backup.Envelope
 import app.encrogram.core.backup.KeyVault
@@ -115,6 +117,8 @@ internal class SimplexSecuredEngine internal constructor(
     private val netExecutor: ExecutorService,
     /** N-A1: holds the CPU awake while an arrived event is handled; a no-op in tests. */
     private val wake: WakeGuard = WakeGuard.NONE,
+    /** D9: the backup's server and the seal of its bookkeeping; tests pass fakes. */
+    private val backupWiring: BackupWiring = BackupWiring.PRODUCTION,
     /** The database passphrase ([DbKeyStore.obtain]); throws [DbKeyStore.KeyFailure]. */
     private val databaseKey: (databaseExists: Boolean) -> String,
 ) : SecuredEngine {
@@ -123,7 +127,7 @@ internal class SimplexSecuredEngine internal constructor(
     constructor(appContext: Context, config: RelayConfig) : this(
         appContext, config, JniNativeApi, HandlerMainThread(),
         daemonThread("encrogram-secured-engine"), daemonThread("encrogram-secured-net"), PartialWakeGuard(appContext),
-        { exists -> DbKeyStore(appContext).obtain(exists) },
+        BackupWiring.PRODUCTION, { exists -> DbKeyStore(appContext).obtain(exists) },
     )
 
     private class StartFailure(val error: SecuredError, val logTag: String) : Exception(logTag)
@@ -248,8 +252,8 @@ internal class SimplexSecuredEngine internal constructor(
     // ---- 12-word backup (docs/recovery-phrase-plan.md) ----
     private val backupDir: File get() = File(dataDir, BACKUP_DIR)
     private val vault: KeyVault by lazy { KeyVault(appContext, backupDir) }
-    private val backupStore: BackupStore by lazy { BackupStore(backupDir, vault.metaBox()) }
-    private val backupClient: BackupClient? = BackupClient.create(config.backupBaseUrl)
+    private val backupStore: BackupStore by lazy { BackupStore(backupDir, backupWiring.box(vault)) }
+    private val backupClient: BackupServer? = backupWiring.server(config.backupBaseUrl)
 
     /** Network and sealing work: never on the engine thread, so receiving doesn't wait for an upload. */
     private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
@@ -1958,7 +1962,7 @@ internal class SimplexSecuredEngine internal constructor(
      * Ours: keep its tag and upload. Higher: another phone uploaded after us. A copy nobody can open (damaged or not
      * ours to read) can't be restored by anyone, so it is replaced. Returns the check and, for UNREACHABLE, the failure.
      */
-    private fun verifyServerCopy(client: BackupClient, secrets: BackupSecrets): Pair<BackupClient.Check, BackupClient.Probe.Failed?> {
+    private fun verifyServerCopy(client: BackupServer, secrets: BackupSecrets): Pair<BackupClient.Check, BackupClient.Probe.Failed?> {
         val download = try {
             client.get(secrets.id)
         } catch (e: BackupClient.HttpFailure) {
@@ -2010,7 +2014,7 @@ internal class SimplexSecuredEngine internal constructor(
      * Backup thread, R6.3: HEAD first, DELETE only when the stored copy carries [tag], the tag of this phone's last
      * upload of [id]. A copy another phone uploaded with the same words is never deleted from here.
      */
-    private fun deleteIfOurs(client: BackupClient, id: String, tag: String?): DeleteOutcome {
+    private fun deleteIfOurs(client: BackupServer, id: String, tag: String?): DeleteOutcome {
         val probe = client.head(id)
         return when (BackupClient.deleteDecision(probe, tag)) {
             BackupClient.Del.GONE -> DeleteOutcome.Gone
@@ -2194,7 +2198,7 @@ internal class SimplexSecuredEngine internal constructor(
     }
 
     /** One PUT dated now (whole seconds); returns the stored copy's tag. */
-    private fun putOnce(client: BackupClient, id: String, sealed: ByteArray): String =
+    private fun putOnce(client: BackupServer, id: String, sealed: ByteArray): String =
         client.put(id, sealed, System.currentTimeMillis() / 1000L)
 
     /** Our error code for a failed request (ErrorMapper.backupErrorText). */
@@ -2430,7 +2434,7 @@ internal class SimplexSecuredEngine internal constructor(
      * remember the sealed download for [FOUND_CACHE_MS] (findBackup); [reuse]: take that download instead of a second
      * GET (the restore right after a find, R6.7). Only the sealed envelope is kept, never the opened archive.
      */
-    private fun fetchBackup(client: BackupClient, secrets: BackupSecrets, keep: Boolean = false, reuse: Boolean = false): Fetched {
+    private fun fetchBackup(client: BackupServer, secrets: BackupSecrets, keep: Boolean = false, reuse: Boolean = false): Fetched {
         val key = BackupStore.seenKey(secrets.id)
         val cached = foundDownload?.takeIf { reuse && it.key == key && System.currentTimeMillis() - it.atMs < FOUND_CACHE_MS }
         foundDownload = null
