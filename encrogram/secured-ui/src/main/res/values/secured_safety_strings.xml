@@ -59,12 +59,13 @@
     <string name="secsafe_set_about">About</string>
     <string name="secsafe_delete_row">Delete Secured profile</string>
     <string name="secsafe_delete_title">Delete your Secured profile?</string>
-    <string name="secsafe_delete_text">Your chats, contacts, media and the backup on our server are deleted. Contacts aren\'t told. This can\'t be undone.</string>
+    <string name="secsafe_delete_text">Your chats, contacts and media are deleted, and your recovery phrase will no longer bring them back. Contacts aren\'t told. This can\'t be undone.</string>
     <string name="secsafe_delete_confirm_title">Delete everything?</string>
-    <string name="secsafe_delete_confirm_text">This is the last step. Your Secured profile is deleted from this phone and from our server.</string>
+    <string name="secsafe_delete_confirm_text">This is the last step. Your Secured profile is deleted for good, and your recovery phrase stops working.</string>
     <string name="secsafe_delete_confirm">Delete</string>
     <string name="secsafe_delete_continue">Continue</string>
     <string name="secsafe_delete_failed">Couldn\'t delete: %1$s</string>
+    <string name="secsafe_delete_partly">Your Secured profile is deleted from this phone. %1$s</string>
 
     <!-- Licences -->
     <string name="secsafe_lic_title">Open-source licences</string>

@@ -191,9 +191,16 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
         try {
             engine.deleteSecured(result -> ui(() -> {
                 deleting = false;
+                // P11: an error can still mean the profile is gone (only a copy on the server stayed, and the message
+                // says so). The engine's state decides, not the error: NEEDS_PROFILE means this phone is wiped.
+                final boolean wiped = engine.state() == app.encrogram.core.api.EngineState.NEEDS_PROFILE;
                 if (result instanceof SecuredResult.Err) {
-                    if (!destroyed) toast(c.getString(R.string.secsafe_delete_failed, errorText(c, ((SecuredResult.Err) result).getError())));
-                    return;
+                    final String why = errorText(c, ((SecuredResult.Err) result).getError());
+                    if (!wiped) {
+                        if (!destroyed) toast(c.getString(R.string.secsafe_delete_failed, why));
+                        return;
+                    }
+                    toast(c.getString(R.string.secsafe_delete_partly, why));
                 }
                 // The UI's own per-profile traces go with the data, as after "Reset Secured".
                 SecuredBackupUi.forget(c);
