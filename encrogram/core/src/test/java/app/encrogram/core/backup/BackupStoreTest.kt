@@ -37,6 +37,15 @@ class BackupStoreTest {
     }
 
     @Test
+    fun sizeSurvivesReloadAndResetClearsIt() {
+        val s = BackupStore(dir)
+        assertTrue(s.update { it.copy(counter = 2, lastBackupMs = 50, sizeBytes = 14_680_064) })
+        assertEquals(14_680_064L, BackupStore(dir).meta().sizeBytes)
+        assertTrue(s.reset())
+        assertNull(BackupStore(dir).meta().sizeBytes)
+    }
+
+    @Test
     fun seenCountersAreKeptByHashOnly() {
         val s = BackupStore(dir)
         assertNull(s.highestSeen(id))

@@ -49,6 +49,8 @@ internal class BackupStore(private val dir: File, private val box: Box? = null) 
         val failures: Int = 0,
         /** When the last automatic attempt started. */
         val lastAttemptMs: Long? = null,
+        /** B7: size of the last envelope uploaded from this phone (bytes), or null before the first. */
+        val sizeBytes: Long? = null,
     )
 
     /**
@@ -284,6 +286,7 @@ internal class BackupStore(private val dir: File, private val box: Box? = null) 
                         k == "other_phone" -> m = m.copy(otherPhone = v == "1")
                         k == "failures" -> m = m.copy(failures = v.toIntOrNull()?.coerceIn(0, MAX_FAILURES) ?: 0)
                         k == "last_attempt_ms" -> m = m.copy(lastAttemptMs = v.toLongOrNull()?.takeIf { it > 0 })
+                        k == "size_bytes" -> m = m.copy(sizeBytes = v.toLongOrNull()?.takeIf { it > 0 })
                         k.startsWith("seen.") -> v.toLongOrNull()?.let { seen[k.removePrefix("seen.")] = it }
                     }
                 }
@@ -307,6 +310,7 @@ internal class BackupStore(private val dir: File, private val box: Box? = null) 
         if (m.otherPhone) sb.append("other_phone=1\n")
         if (m.failures > 0) sb.append("failures=").append(m.failures.coerceAtMost(MAX_FAILURES)).append('\n')
         m.lastAttemptMs?.let { sb.append("last_attempt_ms=").append(it).append('\n') }
+        m.sizeBytes?.let { sb.append("size_bytes=").append(it).append('\n') }
         for ((k, v) in seen) sb.append("seen.").append(k).append('=').append(v).append('\n')
         return write(stateFile, sb.toString().toByteArray(Charsets.UTF_8))
     }
