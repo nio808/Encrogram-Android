@@ -3674,7 +3674,13 @@ internal class SimplexSecuredEngine internal constructor(
             override fun removeOldCopies() = retryPendingDeletes()
             override fun reset(done: (SecuredError?) -> Unit) = resetSecured { r -> done((r as? SecuredResult.Err)?.error) }
         }).run(linkMayStay) { error ->
-            SecuredLog.w(Ev.RESET, if (error == null) "delete_profile_done" else "delete_profile_stopped")
+            // A finished Delete can still carry a note on what stayed on the server; the state tells it from a stop.
+            val wiped = state == EngineState.NEEDS_PROFILE
+            SecuredLog.w(Ev.RESET, when {
+                error == null -> "delete_profile_done"
+                wiped -> "delete_profile_done_with_note"
+                else -> "delete_profile_stopped"
+            })
             if (error == null) ok(callback, Unit) else err(callback, error)
         }
     }
