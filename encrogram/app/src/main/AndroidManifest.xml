@@ -8,17 +8,19 @@
         its libraries declare these; removing them here is crash-safe because every use in Telegram's code is either
         behind checkSelfPermission, inside a try/catch, or a requestPermissions call that simply comes back denied
         (the full audit with file and line is in research/product-readiness-v1.md). Features that go away: sign-in by
-        flash call or missed call (SMS and Telegram codes stay), copying Telegram contacts into the phone book,
-        story location from photo EXIF, live location after the app is closed (the location
-        foreground service still runs when sharing is started from the open app), and opening APK files from chats.
+        flash call or missed call (SMS and Telegram codes stay), story location from photo EXIF, and live location after the app is closed (the location
+        foreground service still runs when sharing is started from the open app).
+        Kept on purpose (P1 review, 27 Nov 2026): REQUEST_INSTALL_PACKAGES, because without it
+        PackageManager.canRequestPackageInstalls() throws and opening a cached APK (Storage usage, Instant View)
+        crashes with no catch we can add without a hook; it needs Play's Permissions Declaration ("communication
+        services that support attachments"). WRITE_CONTACTS, because "Sync contact to phone" in New contact
+        otherwise sticks on an "Open settings" dialog.
     -->
     <uses-permission android:name="android.permission.READ_CALL_LOG" tools:node="remove" />
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" tools:node="remove" />
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" tools:node="remove" />
     <uses-permission android:name="android.permission.CALL_PHONE" tools:node="remove" />
     <uses-permission android:name="android.permission.READ_PHONE_STATE" tools:node="remove" />
     <uses-permission android:name="android.permission.READ_PHONE_NUMBERS" tools:node="remove" />
-    <uses-permission android:name="android.permission.WRITE_CONTACTS" tools:node="remove" />
     <uses-permission android:name="android.permission.GET_ACCOUNTS" tools:node="remove" />
     <uses-permission android:name="android.permission.MANAGE_ACCOUNTS" tools:node="remove" />
     <uses-permission android:name="android.permission.AUTHENTICATE_ACCOUNTS" tools:node="remove" />

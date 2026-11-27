@@ -3,9 +3,11 @@ package app.encrogram.android;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.BillingController;
 import org.telegram.messenger.BuildVars;
+import org.telegram.messenger.MessagesController;
 import org.telegram.ui.LaunchActivity;
 
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 
 import app.encrogram.core.background.NotificationConfig;
@@ -49,6 +51,7 @@ public class EncrogramApplication extends ApplicationLoader {
 
         super.onCreate();
         BrandStrings.install();
+        quietCutPermissionPrompts();
         installDiagnostics();
 
         if (BuildConfig.DEBUG) {
@@ -57,6 +60,24 @@ public class EncrogramApplication extends ApplicationLoader {
                     .detectDiskReads().detectDiskWrites().detectNetwork().penaltyLog().build());
             android.os.StrictMode.setVmPolicy(new android.os.StrictMode.VmPolicy.Builder()
                     .detectLeakedClosableObjects().penaltyLog().build());
+        }
+    }
+
+    /**
+     * P1: sign-in by flash call or missed call is cut from the manifest (no call log or phone state). The first time,
+     * Telegram's sign-in explains those permissions in a dialog, but with them gone the system can only say no, so
+     * the dialog misleads. Marking it as already shown (the same two flags Telegram sets after showing it,
+     * LoginActivity "firstlogin" and "firstloginshow") lets sign-in ask the system directly; it answers "denied" at
+     * once, with no dialog, and sign-in goes on with an SMS or Telegram code. Reads and writes one local pref only.
+     */
+    private static void quietCutPermissionPrompts() {
+        try {
+            final SharedPreferences p = MessagesController.getGlobalMainSettings();
+            if (p.getBoolean("firstlogin", true) || p.getBoolean("firstloginshow", true)) {
+                p.edit().putBoolean("firstlogin", false).putBoolean("firstloginshow", false).apply();
+            }
+        } catch (Throwable ignored) {
+            // A pref we can't read only means Telegram's own explanation shows once.
         }
     }
 
