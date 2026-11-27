@@ -75,7 +75,12 @@ internal data class CoreContact(
     val timedTtlSeconds: Int? = null,
     /** profile.image ([Avatars]): untrusted, never logged. */
     val avatar: MediaPreview? = null,
-)
+    /** A contact request still waiting for the user ([AddressJson.isPendingRequest]): listed as a request, never as a chat. */
+    val pendingRequest: Boolean = false,
+) {
+    /** A chat-list row: not a preset card, not removed, not a request waiting to be accepted. */
+    val listed: Boolean get() = !isContactCard && !removed && !pendingRequest
+}
 
 internal data class CoreItem(
     val chatId: Long,
@@ -480,6 +485,7 @@ internal object CoreJson {
             timedEnabled = timedEnabled,
             timedTtlSeconds = ttl,
             avatar = Avatars.of(profile?.str("image")),
+            pendingRequest = AddressJson.isPendingRequest(c),
         )
     }
 
@@ -655,6 +661,9 @@ internal object CoreJson {
     fun parseAChatItem(aChatItem: JSONObject?): CoreItem? {
         if (aChatItem == null) return null
         val info = aChatItem.optJSONObject("chatInfo")
+        // A request's own items (a message sent with it arrives as newChatItems, Subscriber.hs:1628-1632) belong to no
+        // chat until the request is accepted: never a received message, a notification or a row (P14b).
+        if (tagOf(info) == "direct" && AddressJson.isPendingRequest(info?.optJSONObject("contact"))) return null
         // A member report lives in the reporter's support scope, which is otherwise never shown ([SafetyJson.scopedReportChatId]).
         val chatId = chatIdOf(info) ?: SafetyJson.scopedReportChatId(info, aChatItem.optJSONObject("chatItem")) ?: return null
         val group = groupInfoOf(info)
@@ -1287,7 +1296,10 @@ internal object CoreJson {
         return out
     }
 
-    /** `apiChats` body -> direct chats only. */
+    /**
+     * `apiChats` body -> direct chats only. Request contacts come too, marked [CoreContact.pendingRequest]: only
+     * [CoreContact.listed] ones are chats ([AddressJson.requests] reads the requests).
+     */
     fun parseChats(body: JSONObject): List<CoreChat> {
         val arr = body.optJSONArray("chats") ?: return emptyList()
         val out = ArrayList<CoreChat>(arr.length())

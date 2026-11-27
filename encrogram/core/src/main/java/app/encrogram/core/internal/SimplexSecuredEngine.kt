@@ -11,6 +11,7 @@ import app.encrogram.core.api.BackupState
 import app.encrogram.core.api.ChatAction
 import app.encrogram.core.api.ChatKind
 import app.encrogram.core.api.ChatSummary
+import app.encrogram.core.api.ContactRequest
 import app.encrogram.core.api.EngineState
 import app.encrogram.core.api.GroupMember
 import app.encrogram.core.api.ItemAction
@@ -137,6 +138,8 @@ internal class SimplexSecuredEngine internal constructor(
     @Volatile private var lastFailure: SecuredError? = null
     @Volatile private var currentProfile: SecuredProfile? = null
     @Volatile private var chatSnapshot: List<ChatSummary> = emptyList()
+    /** Contact requests waiting for the user, newest first, as of the last chat list load ([publishRequests]). */
+    @Volatile private var requestSnapshot: List<ContactRequest> = emptyList()
     /** [System.nanoTime] when the state last became STARTING (engine thread). */
     private var startingAtNs = 0L
 
@@ -613,6 +616,202 @@ internal class SimplexSecuredEngine internal constructor(
                 CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
             }
         }
+    }
+
+    // ---- Personal link and contact requests (P14b) ------------------------------------------------------------------
+    //
+    // The personal link is the core's user address. Its three commands run on the network thread one after the other
+    // (like a group link's), so a myLink or a delete close behind a create sees what the create made. Requests are read
+    // with every chat list load ([refreshChats], [AddressJson.requests]); someone opening your personal link with
+    // [connect] needs nothing more: `contactAddress.ok` goes on to `/connect` like an invite.
+
+    /**
+     * `/_show_address`. Hands the link out only when it is on our relay and waits for the user on every request: an
+     * address set to accept on its own is switched back first ([AddressJson.manualSettings]), or nothing is shown.
+     */
+    override fun myLink(callback: SecuredCallback<SecuredInvite?>) = post(callback) {
+        if (!ensureRunning(callback)) return@post
+        val uid = userId
+        netScript(callback, { net ->
+            val shown = net(Commands.showMyAddress(uid), false)
+            val manual = (shown as? CoreReply.Result)?.takeIf { it.type == "userContactLink" }
+                ?.let { AddressJson.shown(it.body) }?.let { AddressJson.manualSettings(it.settings) }
+            // The settings change rewrites the link's data on our relay: one attempt more after a timeout is safe.
+            shown to manual?.let { net(Commands.setAddressSettings(uid, it), true) }
+        }) { (shown, fixed) -> myLinkShown(shown, fixed, callback) }
+    }
+
+    /** Engine thread: [myLink]'s answers, the address as stored and, when it accepted on its own, the settings change. */
+    private fun myLinkShown(shown: CoreReply, fixed: CoreReply?, callback: SecuredCallback<SecuredInvite?>) {
+        val address = when (shown) {
+            is CoreReply.Result -> {
+                if (shown.type != "userContactLink") return err(callback, unexpected(shown))
+                AddressJson.shown(shown.body) ?: return err(callback, ErrorMapper.engine("address.no_link"))
+            }
+            is CoreReply.Error ->
+                return if (isNoAddress(shown.error)) ok(callback, null) else err(callback, ErrorMapper.fromMyLink(shown.error))
+            CoreReply.Invalid -> return err(callback, ErrorMapper.engine("invalid_reply"))
+        }
+        if (fixed != null) {
+            val now = (fixed as? CoreReply.Result)?.takeIf { it.type == "userContactLinkUpdated" }?.let { AddressJson.shown(it.body) }
+            if (now == null || AddressJson.manualSettings(now.settings) != null) {
+                SecuredLog.e(Ev.CHAT_ACTION, "my_link_auto_accept_stuck")
+                return err(callback, if (fixed is CoreReply.Error) ErrorMapper.fromMyLink(fixed.error) else SecuredError(SecuredError.Kind.ENGINE, ErrorMapper.MY_LINK_AUTO_ACCEPT))
+            }
+            SecuredLog.w(Ev.CHAT_ACTION, "my_link_auto_accept_off")
+        }
+        val invite = myLinkInvite(address)
+        if (invite == null) {
+            // Not one this app made: never handed out, never deleted behind the user's back.
+            SecuredLog.e(Ev.INVITE_REFUSED, "my_link")
+            return err(callback, SecuredError(SecuredError.Kind.UNAPPROVED_RELAY, ErrorMapper.MY_LINK_NOT_OURS))
+        }
+        ok(callback, invite)
+    }
+
+    /**
+     * `/_address`: a new queue and its short link on our relay. A second link is NOT_ALLOWED (the core refuses before
+     * making anything). One that isn't on our relay is deleted at once and never handed out.
+     */
+    override fun createMyLink(callback: SecuredCallback<SecuredInvite>) = post(callback) {
+        if (!ensureRunning(callback)) return@post
+        sendNetAsync(Commands.createMyAddress(userId), callback) { r -> myLinkCreated(r, callback) }
+    }
+
+    /** Engine thread: the core's answer to `/_address`. A new address accepts nothing on its own (auto_accept DEFAULT 0). */
+    private fun myLinkCreated(r: CoreReply, callback: SecuredCallback<SecuredInvite>) {
+        when (r) {
+            is CoreReply.Result -> {
+                if (r.type != "userContactLinkCreated") return err(callback, unexpected(r))
+                val address = AddressJson.created(r.body)
+                val invite = address?.let { myLinkInvite(it) }
+                if (invite == null) {
+                    // Never hand out a link that would bring people to a server we don't run (or one we can't read).
+                    SecuredLog.e(Ev.INVITE_REFUSED, if (address == null) "my_link_no_link" else "my_link_created")
+                    val error = when (address) {
+                        null -> ErrorMapper.engine("address.no_link")
+                        else -> SecuredError(SecuredError.Kind.UNAPPROVED_RELAY, ErrorMapper.MY_LINK_ELSEWHERE)
+                    }
+                    return sendNetAsync(Commands.deleteMyAddress(userId), callback) { err(callback, error) }
+                }
+                SecuredLog.i(Ev.CHAT_ACTION, "my_link_created")
+                ok(callback, invite)
+                markChanged()
+            }
+            is CoreReply.Error -> err(callback, ErrorMapper.fromMyLink(r.error))
+            CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
+        }
+    }
+
+    /**
+     * `/_delete_address`: the link stops working for everyone; contacts stay, and so do requests already received
+     * (they can still be accepted or rejected). No link is not an error: the result is the same.
+     */
+    override fun deleteMyLink(callback: SecuredCallback<Unit>) = post(callback) {
+        if (!ensureRunning(callback)) return@post
+        sendNetAsync(Commands.deleteMyAddress(userId), callback) { r ->
+            when (r) {
+                is CoreReply.Result -> {
+                    if (r.type != "userContactLinkDeleted") return@sendNetAsync err(callback, unexpected(r))
+                    SecuredLog.i(Ev.CHAT_ACTION, "my_link_deleted")
+                    // An old request without a contact of its own is listed only while the address exists.
+                    refreshChats(notify = true)
+                    ok(callback, Unit)
+                }
+                is CoreReply.Error -> if (isNoAddress(r.error)) ok(callback, Unit) else err(callback, ErrorMapper.fromMyLink(r.error))
+                CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
+            }
+        }
+    }
+
+    /** The link to hand out (short when there is one, compacted for our relay), or null unless all of it is on our relay. */
+    private fun myLinkInvite(address: CoreAddress): SecuredInvite? {
+        val links = listOfNotNull(address.fullLink, address.shortLink)
+        if (links.isEmpty() || links.any { LinkChecker.check(it, config.allowedHosts, config.smpServers) != LinkCheck.Approved }) return null
+        return SecuredInvite(compactInvite(address.shortLink ?: address.fullLink!!))
+    }
+
+    private fun isNoAddress(e: CoreError) = e.type == "errorStore" && e.detail in NO_ADDRESS
+
+    /**
+     * At start (never fails it): an address that would accept anyone on its own is switched back to waiting for the
+     * user, as soon as the engine runs. Nothing in Encrogram turns it on; this keeps it off whatever set it.
+     */
+    private fun checkMyLinkOnStart() {
+        val r = send(Commands.showMyAddress(userId), expected = NO_ADDRESS)
+        if (r !is CoreReply.Result || r.type != "userContactLink") return
+        val manual = AddressJson.shown(r.body)?.let { AddressJson.manualSettings(it.settings) } ?: return
+        SecuredLog.w(Ev.CHAT_ACTION, "my_link_auto_accept_found")
+        sendNetAsync(Commands.setAddressSettings(userId, manual), SecuredCallback<Unit> { }) { fixed ->
+            val now = (fixed as? CoreReply.Result)?.takeIf { it.type == "userContactLinkUpdated" }?.let { AddressJson.shown(it.body) }
+            val off = now != null && AddressJson.manualSettings(now.settings) == null
+            // Not fixed: tried again at the next start and by myLink, which shows no link until it is.
+            if (off) SecuredLog.w(Ev.CHAT_ACTION, "my_link_auto_accept_off") else SecuredLog.e(Ev.CHAT_ACTION, "my_link_auto_accept_stuck")
+        }
+    }
+
+    override fun contactRequests(): List<ContactRequest> = requestSnapshot
+
+    /**
+     * `/_accept incognito=off`: the sender's queue is joined and our profile sent (network thread). The list is
+     * reloaded before the answer, so the new chat is in [chats] when the UI opens it and the request has left
+     * [contactRequests]. Only a request this engine listed is accepted.
+     */
+    override fun acceptRequest(requestId: Long, callback: SecuredCallback<Long>) = post(callback) {
+        if (!ensureRunning(callback)) return@post
+        if (!requestListed(requestId, callback)) return@post
+        sendNetAsync(Commands.acceptContact(requestId), callback) { r ->
+            when (r) {
+                is CoreReply.Result -> {
+                    if (r.type != "acceptingContactRequest") return@sendNetAsync err(callback, unexpected(r))
+                    val chatId = AddressJson.acceptedContactId(r.body) ?: return@sendNetAsync err(callback, ErrorMapper.engine("accept.no_contact"))
+                    SecuredLog.i(Ev.CHAT_ACTION, "request_accepted")
+                    refreshChats(notify = true)
+                    ok(callback, chatId)
+                }
+                is CoreReply.Error -> {
+                    err(callback, ErrorMapper.fromRequest(r.error))
+                    // A request gone meanwhile (rejected or accepted elsewhere) leaves the list.
+                    refreshChats(notify = true)
+                }
+                CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
+            }
+        }
+    }
+
+    /** `/_reject notify=off`: deleted on this phone only, the sender isn't told. Local, so the engine thread. */
+    override fun rejectRequest(requestId: Long, callback: SecuredCallback<Unit>) = post(callback) {
+        if (!ensureRunning(callback)) return@post
+        if (!requestListed(requestId, callback)) return@post
+        when (val r = send(Commands.rejectContact(requestId))) {
+            is CoreReply.Result -> {
+                if (r.type != "contactRequestRejected") return@post err(callback, unexpected(r))
+                SecuredLog.i(Ev.CHAT_ACTION, "request_rejected")
+                refreshChats(notify = true)
+                ok(callback, Unit)
+            }
+            is CoreReply.Error -> {
+                err(callback, ErrorMapper.fromRequest(r.error))
+                refreshChats(notify = true)
+            }
+            CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
+        }
+    }
+
+    /** True when [requestId] is a request this engine listed; else [callback] gets REQUEST_GONE. */
+    private fun <T> requestListed(requestId: Long, callback: SecuredCallback<T>): Boolean {
+        if (requestSnapshot.any { it.requestId == requestId }) return true
+        SecuredLog.i(Ev.ACTION_REFUSED, "request_gone")
+        err(callback, ErrorMapper.requestGone())
+        return false
+    }
+
+    /** Engine thread: the requests as of the last list load; listeners hear of every change. */
+    private fun publishRequests(requests: List<ContactRequest>) {
+        if (requests == requestSnapshot) return
+        requestSnapshot = requests
+        SecuredLog.i(Ev.EVENT, "contact_requests", requests.size)
+        tellListeners { it.onContactRequestsChanged() }
     }
 
     override fun sendText(chatId: Long, text: String, callback: SecuredCallback<SecuredMessage>) =
@@ -2027,6 +2226,7 @@ internal class SimplexSecuredEngine internal constructor(
         memberIdCache.clear()
         noteFolderId = null
         publishChats()
+        publishRequests(emptyList())
         notifyChatsChanged()
         failClosed(StartFailure(SecuredError(SecuredError.Kind.ENGINE, "Secured stopped for safety after a backup. Open it again to restart."), tag))
     }
@@ -2304,7 +2504,7 @@ internal class SimplexSecuredEngine internal constructor(
                     return err(callback, SecuredError(SecuredError.Kind.ENGINE, ErrorMapper.RESTORE_FAILED))
                 }
                 val chats = CoreJson.parseChats(r.body)
-                val contacts = chats.filter { !it.contact.isContactCard && !it.contact.removed }.map { RepairKey.contact(it.contact.contactId) }
+                val contacts = chats.filter { it.contact.listed }.map { RepairKey.contact(it.contact.contactId) }
                 // Every group member connection joins the same repair, keyed apart from contacts: `/_info #g <memberId>`,
                 // one `/_sync #g <memberId> force=on` (Commands.hs:5572), `/_switch #g <memberId>` after proof, and the
                 // groupMemberRatchetSync / groupMemberSwitch events (Controller.hs:926-928). The chat isn't started
@@ -3735,6 +3935,13 @@ internal class SimplexSecuredEngine internal constructor(
 
     /** Backup timer (an upload owed after a restore starts here), queued server deletes, the repair of restored contacts, and media catch-up. Never throws. */
     private fun afterRunning() {
+        // The requests the start's list load found (or none): every screen hears of them once RUNNING.
+        tellListeners { it.onContactRequestsChanged() }
+        try {
+            checkMyLinkOnStart()
+        } catch (t: Throwable) {
+            SecuredLog.crash(Ev.CHAT_ACTION, t)
+        }
         // N-A9: with `yesUp` the core copies each database to `.bak` before it migrates (simplexmq Agent/Store/SQLite.hs:95-97).
         // A start that reached RUNNING proved the migrated store, and the copy would keep messages deleted or expired later.
         try {
@@ -3882,6 +4089,7 @@ internal class SimplexSecuredEngine internal constructor(
         refreshOwed = false
         noteFolderId = null
         publishChats()
+        publishRequests(emptyList())
         setState(EngineState.NOT_STARTED)
         notifyChatsChanged()
         SecuredLog.i(Ev.STOPPED)
@@ -4312,7 +4520,7 @@ internal class SimplexSecuredEngine internal constructor(
         groupCache.clear()
         for (listed in chats) {
             val c = listed.contact
-            if (c.isContactCard || c.removed) continue
+            if (!c.listed) continue
             val chat = listed.copy(lastItem = lastShown(c.contactId, ChatRef.contact(c.contactId), listed.lastItem))
             chatCache[c.contactId] = MessageMapper.summaryOf(chat, archive.isArchived(c.contactId), ForeignRelays.chatMarked(marks, c.contactId))
             counted.loaded(c.contactId, listed.lastItem?.itemId)
@@ -4361,6 +4569,8 @@ internal class SimplexSecuredEngine internal constructor(
         SecuredLog.i(Ev.CHATS_LOADED, count = chatCache.size)
         if (state == EngineState.STARTING) logSinceStarting("chats_loaded")
         publishChats()
+        // Requests come with the same list: request contacts (skipped above) and old request rows.
+        publishRequests(AddressJson.requests(r.body))
         if (notify) {
             notifyChatsChanged()
             markChanged()
@@ -4867,6 +5077,8 @@ internal class SimplexSecuredEngine internal constructor(
         val MENTION_REFUSALS = setOf("invalidMention", "groupMemberNotFound")
         /** `/u` before any profile exists (ChatErrorType CENoActiveUser). */
         val NO_USER_YET = setOf("noActiveUser")
+        /** No personal link (StoreError SEUserContactLinkNotFound, Store/Shared.hs:95): an answer, not a failure. */
+        val NO_ADDRESS = setOf("userContactLinkNotFound")
 
         /**
          * `/_info` errors that mean the connection is gone for good: contacts (errorStore contactNotFound, error
@@ -4890,6 +5102,8 @@ internal class SimplexSecuredEngine internal constructor(
         val CHAT_LIST_EVENTS = setOf(
             "contactConnecting", "contactConnected", "contactSndReady", "contactUpdated", "contactDeletedByContact",
             "contactAnotherClient", "contactDisabled", "contactRatchetSync", "acceptingContactRequest",
+            // P14b: a request arrived (or came again with a new name or photo): the list load reads it.
+            "receivedContactRequest",
             "chatInfoUpdated", "chatCleared",
             "receivedGroupInvitation", "userJoinedGroup", "joinedGroupMember", "joinedGroupMemberConnecting",
             "connectedToGroupMember", "memberAcceptedByOther", "acceptingGroupJoinRequestMember", "memberRole",
