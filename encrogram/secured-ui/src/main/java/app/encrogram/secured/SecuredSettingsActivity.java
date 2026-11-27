@@ -184,7 +184,7 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
             second.setTitle(c.getString(R.string.secsafe_delete_confirm_title));
             second.setMessage(c.getString(R.string.secsafe_delete_confirm_text));
             second.setNegativeButton(c.getString(R.string.sec_bs_cancel), null);
-            second.setPositiveButton(c.getString(R.string.secsafe_delete_confirm), (d2, w2) -> deleteProfile(c));
+            second.setPositiveButton(c.getString(R.string.secsafe_delete_confirm), (d2, w2) -> deleteProfile(c, false));
             final AlertDialog dialog2 = second.create();
             Kit.show(this, dialog2);
             dialog2.redPositive();
@@ -195,11 +195,11 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
     }
 
     /** D8: the whole run is one pair, {@link #beginDelete} then {@link #endDelete}, so no path leaves the dialog up or the row locked. */
-    private void deleteProfile(Context c) {
+    private void deleteProfile(Context c, boolean linkMayStay) {
         if (engine == null || deleting) return;
         beginDelete(c);
         try {
-            engine.deleteSecured(result -> ui(() -> {
+            engine.deleteSecured(linkMayStay, result -> ui(() -> {
                 endDelete();
                 // P11: an error can still mean the profile is gone (only a copy on the server stayed, and the message
                 // says so). The engine's state decides, not the error: NEEDS_PROFILE means this phone is wiped.
@@ -207,7 +207,12 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
                 if (result instanceof SecuredResult.Err) {
                     final String why = errorText(c, ((SecuredResult.Err) result).getError());
                     if (!wiped) {
-                        if (!destroyed) toast(c.getString(R.string.secsafe_delete_failed, why));
+                        if (destroyed) return;
+                        if (((SecuredResult.Err) result).getError().getKind() == SecuredError.Kind.LINK_NOT_CONFIRMED) {
+                            confirmLinkMayStay(c);   // nothing was deleted: the user picks again or deletes anyway
+                        } else {
+                            toast(c.getString(R.string.secsafe_delete_failed, why));
+                        }
                         return;
                     }
                     toast(c.getString(R.string.secsafe_delete_partly, why));
@@ -222,6 +227,19 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
             endDelete();
             toast(c.getString(R.string.secsafe_delete_failed, c.getString(R.string.sec_bk_err_unknown)));
         }
+    }
+
+    /** Delete stopped because the personal link couldn't be proven gone. Both buttons run {@link #deleteProfile} again. */
+    private void confirmLinkMayStay(Context c) {
+        final AlertDialog.Builder b = new AlertDialog.Builder(c, SecuredResourcesProvider.get());
+        b.setTitle(c.getString(R.string.secsafe_link_title));
+        b.setMessage(c.getString(R.string.secsafe_link_text));
+        b.setNeutralButton(c.getString(R.string.sec_bs_cancel), null);
+        b.setNegativeButton(c.getString(R.string.secsafe_link_retry), (d, w) -> deleteProfile(c, false));
+        b.setPositiveButton(c.getString(R.string.secsafe_link_anyway), (d, w) -> deleteProfile(c, true));
+        final AlertDialog dialog = b.create();
+        Kit.show(this, dialog);
+        dialog.redPositive();
     }
 
     /** Locks the row and shows "Deleting... this can take up to a minute". Not cancelable: Back does nothing until it ends. */

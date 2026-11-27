@@ -65,6 +65,10 @@
     <string name="secsafe_delete_confirm">Delete</string>
     <string name="secsafe_delete_continue">Continue</string>
     <string name="secsafe_delete_failed">Couldn\'t delete: %1$s</string>
+    <string name="secsafe_link_title">Your link wasn\'t confirmed deleted</string>
+    <string name="secsafe_link_text">Your personal link is on Encrogram\'s server with your name. It couldn\'t be confirmed deleted just now, so nothing was deleted. Try again when you\'re online, or delete anyway: your profile is removed from this phone, and the link may stay on Encrogram\'s server.</string>
+    <string name="secsafe_link_retry">Try again</string>
+    <string name="secsafe_link_anyway">Delete anyway</string>
     <string name="secsafe_delete_partly">Your Secured profile is deleted from this phone. %1$s</string>
 
     <!-- Licences -->

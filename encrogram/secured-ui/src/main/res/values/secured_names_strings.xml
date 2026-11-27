@@ -16,13 +16,14 @@
     <string name="secname_get">Get an @name</string>
     <string name="secname_requested">%1$s: waiting for approval</string>
     <string name="secname_send_again">Send again</string>
-    <string name="secname_cancel_request">Cancel request</string>
+    <string name="secname_ask_again">Ask again</string>
+    <string name="secname_forget_note">This doesn\'t withdraw a mail you already sent.</string>
     <string name="secname_active">%1$s: people can find you by this name</string>
     <string name="secname_copy">Copy %1$s</string>
     <string name="secname_copied">Copied</string>
     <string name="secname_remove">Ask to remove</string>
-    <string name="secname_elsewhere">%1$s now points to another link. Ask again, or pick another name.</string>
-    <string name="secname_forget">Forget</string>
+    <string name="secname_elsewhere">%1$s now points to another link. Ask again, or forget it on this phone and pick another name.</string>
+    <string name="secname_forget">Forget on this phone</string>
     <string name="secname_check_failed">Couldn\'t check your @name.</string>
     <string name="secname_failed">Could not complete this: %1$s</string>
     <string name="secname_delete_note">%1$s will stop working.</string>

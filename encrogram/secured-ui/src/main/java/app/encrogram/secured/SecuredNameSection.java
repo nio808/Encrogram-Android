@@ -16,6 +16,8 @@ import org.telegram.ui.Cells.TextInfoPrivacyCell;
 import org.telegram.ui.Cells.TextSettingsCell;
 import org.telegram.ui.Components.LayoutHelper;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
@@ -43,6 +45,7 @@ final class SecuredNameSection {
 
     private SecuredNameState state;   // null until first drawn (then LOADING), and again after reset()
     private String error;
+    private final SecuredGeneration generation = new SecuredGeneration();
 
     SecuredNameSection(BaseFragment fragment, SecuredEngine engine, Supplier<String> link, BooleanSupplier alive, Runnable rerender) {
         this.fragment = fragment;
@@ -68,6 +71,7 @@ final class SecuredNameSection {
 
     /** The link is gone or replaced: forget what was shown; the next draw asks again. */
     void reset() {
+        generation.next();   // an answer still on its way is stale now
         state = null;
         error = null;
     }
@@ -83,46 +87,39 @@ final class SecuredNameSection {
 
         final String label = state.label;
         final String shown = label != null ? SecuredNames.display(label) : null;
+        // The status line of each state.
         switch (state.view) {
             case LOADING:
                 content.addView(info(c, rp, c.getString(R.string.secname_loading)));
                 break;
             case NONE:
                 content.addView(info(c, rp, c.getString(R.string.secname_none_text)));
-                if (SecuredAbuseSheet.available()) content.addView(row(c, rp, R.string.secname_get, false, v -> getName()));
                 break;
             case REQUESTED:
                 content.addView(status(c, c.getString(R.string.secname_requested, shown)));
-                if (SecuredAbuseSheet.available()) {
-                    content.addView(row(c, rp, R.string.secname_send_again, true, v -> mail(c, SecuredNameMail.Kind.REQUEST, label)));
-                }
-                content.addView(row(c, rp, R.string.secname_cancel_request, false, v -> setRequested(null)));
                 break;
             case ACTIVE:
                 content.addView(status(c, c.getString(R.string.secname_active, shown)));
-                content.addView(rowText(c, rp, c.getString(R.string.secname_copy, shown), SecuredAbuseSheet.available(), v -> {
-                    SecuredSheets.copyToClipboard(c, shown, false);   // only "@alice": public, so not marked sensitive
-                    Toast.makeText(c, R.string.secname_copied, Toast.LENGTH_SHORT).show();
-                }));
-                if (SecuredAbuseSheet.available()) {
-                    content.addView(row(c, rp, R.string.secname_remove, false, v -> mail(c, SecuredNameMail.Kind.REMOVAL, label)));
-                }
                 break;
             case ELSEWHERE:
                 content.addView(status(c, c.getString(R.string.secname_elsewhere, shown)));
-                content.addView(row(c, rp, R.string.secname_forget, false, v -> setRequested(null)));
                 break;
             case CHECK_FAILED:
                 content.addView(status(c, c.getString(R.string.secname_check_failed)));
-                content.addView(row(c, rp, R.string.secmy_retry, false, v -> {
-                    if (state.view == SecuredNameState.View.CHECK_FAILED) {
-                        load();
-                        rerender.run();
-                    }
-                }));
                 break;
             default:
                 break;
+        }
+        // The actions come from the one tested table, in its order; a mail action needs an address to mail to.
+        final List<SecuredNameActions.Action> actions = new ArrayList<>();
+        for (SecuredNameActions.Action action : SecuredNameActions.of(state.view)) {
+            if (!SecuredNameActions.needsMail(action) || SecuredAbuseSheet.available()) actions.add(action);
+        }
+        for (int i = 0; i < actions.size(); i++) {
+            content.addView(actionRow(c, rp, actions.get(i), label, shown, i < actions.size() - 1));
+        }
+        if (state.view == SecuredNameState.View.REQUESTED) {
+            content.addView(info(c, rp, c.getString(R.string.secname_forget_note)));
         }
         if (error != null) {
             final TextView e = Kit.text(c, error, 14, Kit.color(Theme.key_text_RedBold), false);
@@ -136,9 +133,10 @@ final class SecuredNameSection {
     private void load() {
         error = null;
         state = SecuredNameState.LOADING;
+        final int g = generation.next();
         try {
             engine.myName(result -> AndroidUtilities.runOnUIThread(() -> {
-                if (!alive.getAsBoolean() || state == null || state.view != SecuredNameState.View.LOADING) return;
+                if (!alive.getAsBoolean() || !generation.isCurrent(g) || state == null || state.view != SecuredNameState.View.LOADING) return;
                 state = result instanceof SecuredResult.Ok
                         ? SecuredNameState.of(((SecuredResult.Ok<MyName>) result).getValue())
                         : SecuredNameState.CHECK_FAILED;
@@ -154,10 +152,11 @@ final class SecuredNameSection {
         if (state == null || state.view == SecuredNameState.View.LOADING) return;
         error = null;
         state = SecuredNameState.LOADING;
+        final int g = generation.next();
         rerender.run();
         try {
             engine.setRequestedName(label, result -> AndroidUtilities.runOnUIThread(() -> {
-                if (!alive.getAsBoolean()) return;
+                if (!alive.getAsBoolean() || !generation.isCurrent(g)) return;
                 final String why = result instanceof SecuredResult.Err ? failure(((SecuredResult.Err) result).getError()) : null;
                 load();   // shows what is true now
                 error = why;   // a failure stays under it
@@ -206,6 +205,35 @@ final class SecuredNameSection {
         final TextView t = Kit.text(c, text, 15, Kit.color(Theme.key_windowBackgroundWhiteBlackText), false);
         t.setPadding(dp(21), dp(8), dp(21), dp(8));
         return t;
+    }
+
+    /** One row of the action table ({@link SecuredNameActions}). */
+    private View actionRow(Context c, Theme.ResourcesProvider rp, SecuredNameActions.Action action, String label, String shown, boolean divider) {
+        switch (action) {
+            case GET:
+                return row(c, rp, R.string.secname_get, divider, v -> getName());
+            case SEND_AGAIN:
+                return row(c, rp, R.string.secname_send_again, divider, v -> mail(c, SecuredNameMail.Kind.REQUEST, label));
+            case ASK_AGAIN:
+                return row(c, rp, R.string.secname_ask_again, divider, v -> mail(c, SecuredNameMail.Kind.REQUEST, label));
+            case FORGET:
+                return row(c, rp, R.string.secname_forget, divider, v -> setRequested(null));
+            case TRY_AGAIN:
+                return row(c, rp, R.string.secmy_retry, divider, v -> {
+                    if (state.view == SecuredNameState.View.CHECK_FAILED) {
+                        load();
+                        rerender.run();
+                    }
+                });
+            case COPY:
+                return rowText(c, rp, c.getString(R.string.secname_copy, shown), divider, v -> {
+                    SecuredSheets.copyToClipboard(c, shown, false);   // only "@alice": public, so not marked sensitive
+                    Toast.makeText(c, R.string.secname_copied, Toast.LENGTH_SHORT).show();
+                });
+            case ASK_REMOVE:
+            default:
+                return row(c, rp, R.string.secname_remove, divider, v -> mail(c, SecuredNameMail.Kind.REMOVAL, label));
+        }
     }
 
     private static TextSettingsCell row(Context c, Theme.ResourcesProvider rp, int textRes, boolean divider, View.OnClickListener click) {
