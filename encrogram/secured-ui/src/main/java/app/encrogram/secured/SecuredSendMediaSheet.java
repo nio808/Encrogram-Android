@@ -171,7 +171,7 @@ final class SecuredSendMediaSheet {
         sendButton.setAlpha(0.5f);
         sheet.setCancelable(false);
         sheet.setCanceledOnTouchOutside(false);
-        final String text = caption == null ? "" : caption.getText().toString().trim();
+        final String text = caption == null ? "" : caption.getMarkdown().trim();   // P10: styles go out as SimpleX markdown
         final boolean usedComposer = !composerAtOpen.trim().isEmpty();
         host.engine().sendMedia(host.chatId(), prepared, text, host.replyToId(), result -> {
             sending = false;

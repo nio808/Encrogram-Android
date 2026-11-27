@@ -258,6 +258,10 @@ final class SecuredSheets {
     static boolean showConnect(BaseFragment fragment, SecuredEngine engine, String prefill) {
         final Context context = fragment.getParentActivity();
         if (context == null || engine == null) return false;
+        if (!SecuredTermsSheet.isAccepted(context)) {   // P12 (Play UGC): the terms come first, once.
+            SecuredTermsSheet.ensureAccepted(fragment, () -> showConnect(fragment, engine, prefill));
+            return true;
+        }
 
         final LinearLayout box = column(context);
         box.addView(title(context, R.string.sec_connect_title));

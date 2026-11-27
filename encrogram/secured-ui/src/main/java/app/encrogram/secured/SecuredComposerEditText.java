@@ -307,6 +307,19 @@ public class SecuredComposerEditText extends EditTextCaption {
         invalidateSpoilers();
     }
 
+    /** Puts back text this box produced itself (a failed send or edit): its own http links are kept, like its styles. */
+    public void restoreComposed(CharSequence composed) {
+        trustedLinks = true;
+        try {
+            setText(composed);
+        } finally {
+            trustedLinks = false;
+        }
+        final Editable e = getText();
+        if (e != null) setSelection(e.length());
+        invalidateSpoilers();
+    }
+
     @Override
     public ActionMode startActionMode(ActionMode.Callback callback, int type) {
         return super.startActionMode(restrict(callback), type);

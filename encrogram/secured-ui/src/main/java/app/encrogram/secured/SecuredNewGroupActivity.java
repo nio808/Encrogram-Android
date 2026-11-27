@@ -236,6 +236,10 @@ final class SecuredNewGroupActivity extends SecuredGroupScreen {
     }
 
     private void create(String name) {
+        if (!SecuredTermsSheet.isAccepted(getParentActivity())) {   // P12 (Play UGC): the terms come first, once.
+            SecuredTermsSheet.ensureAccepted(this, () -> create(name));
+            return;
+        }
         setBusy(true);
         try {
             engine.createGroup(name, channel, result -> ui(() -> {

@@ -20,6 +20,7 @@ import android.graphics.drawable.InsetDrawable;
 import android.net.Uri;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.SpannableStringBuilder;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.text.style.CharacterStyle;
@@ -1115,6 +1116,10 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
             showNotRunning();
             return;
         }
+        if (!SecuredTermsSheet.isAccepted(getParentActivity())) {   // P12 (Play UGC): the terms come first, once.
+            SecuredTermsSheet.ensureAccepted(this, this::acceptInvite);
+            return;
+        }
         joining = true;
         updateBottomBars();
         try {
@@ -1432,8 +1437,8 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         replyingTo = null;
         editing = m;
         updateMicVisibility();
-        showStrip(org.telegram.messenger.R.drawable.msg_edit, tg(org.telegram.messenger.R.string.EditMessage), m.getText());
-        input.setText(m.getText());
+        showStrip(org.telegram.messenger.R.drawable.msg_edit, tg(org.telegram.messenger.R.string.EditMessage), m.getDisplayText());
+        if (m.getFormatted() != null) input.setFormattedText(m.getFormatted()); else input.setText(m.getText());
         input.setSelection(input.length());
         openKeyboard();
     }
@@ -1832,10 +1837,13 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
 
     private void send() {
         if (engine == null || input == null) return;
-        final String text = input.getText().toString().trim();
+        if (input.getText().toString().trim().isEmpty()) return;
+        // P10: the styled box goes out as SimpleX markdown; a failed send gives back the styled text, not the markers.
+        final CharSequence composed = new SpannableStringBuilder(input.getText());
+        final String text = input.getMarkdown().trim();
         if (text.isEmpty()) return;
         if (editing != null) {
-            sendEdit(editing, text);
+            sendEdit(editing, text, composed);
             return;
         }
         clearUnreadDivider();
@@ -1855,8 +1863,8 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
                 upsertMessage(((SecuredResult.Ok<SecuredMessage>) result).getValue(), true);
             } else {
                 // Fail closed with a readable reason, and give the text (and the reply) back so nothing is lost.
-                restoreDraft(text, replyTarget);
-                if (mentions != null && input != null && text.equals(input.getText().toString())) mentionMap.putAll(mentions);
+                restoreDraft(composed, replyTarget);
+                if (mentions != null && input != null && composed.toString().equals(input.getText().toString())) mentionMap.putAll(mentions);
                 showToast(((SecuredResult.Err) result).getError());
             }
         };
@@ -1867,8 +1875,8 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
                 engine.sendMessage(chatId, text, replyId, done);
             }
         } catch (Throwable t) {
-            restoreDraft(text, replyTarget);
-            if (mentions != null && input != null && text.equals(input.getText().toString())) mentionMap.putAll(mentions);
+            restoreDraft(composed, replyTarget);
+            if (mentions != null && input != null && composed.toString().equals(input.getText().toString())) mentionMap.putAll(mentions);
             showToast(null);
         }
     }
@@ -1909,12 +1917,9 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         showStrip(org.telegram.messenger.R.drawable.input_reply, input.getContext().getString(R.string.secchat_reply_to, who), previewText(m));
     }
 
-    private void restoreDraft(String text, SecuredMessage replyTarget) {
+    private void restoreDraft(CharSequence text, SecuredMessage replyTarget) {
         if (input == null) return;
-        if (input.getText().length() == 0) {
-            input.setText(text);
-            input.setSelection(text.length());
-        }
+        if (input.getText().length() == 0) input.restoreComposed(text);
         if (replyTarget != null && replyingTo == null && editing == null && indexOf(replyTarget.getMessageId()) >= 0) {
             startReply(replyTarget);
         }
@@ -1945,7 +1950,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         }
     }
 
-    private void sendEdit(SecuredMessage target, String text) {
+    private void sendEdit(SecuredMessage target, String text, CharSequence composed) {
         if (text.equals(target.getText())) {
             cancelStrip();
             return;
@@ -1958,9 +1963,8 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
             // Failed: put the edit back in the composer.
             if (input != null && input.getText().length() == 0 && indexOf(target.getMessageId()) >= 0) {
                 editing = target;
-                showStrip(org.telegram.messenger.R.drawable.msg_edit, tg(org.telegram.messenger.R.string.EditMessage), target.getText());
-                input.setText(text);
-                input.setSelection(text.length());
+                showStrip(org.telegram.messenger.R.drawable.msg_edit, tg(org.telegram.messenger.R.string.EditMessage), target.getDisplayText());
+                input.restoreComposed(composed);
             }
         });
     }
@@ -2046,7 +2050,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         for (SecuredMessage m : list) {
             if (m.getDeleted() || m.getText().isEmpty()) continue;   // a media message without a caption has no text
             if (sb.length() > 0) sb.append("\n\n");
-            sb.append(m.getText());
+            sb.append(m.getDisplayText());
         }
         if (sb.length() == 0) return;
         // Marked sensitive, like the composer's copy.
@@ -2618,6 +2622,11 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         options.addIf(!deleted && hasText, org.telegram.messenger.R.drawable.msg_copy, tg(org.telegram.messenger.R.string.Copy), () -> copyMessages(Collections.singletonList(m)));
         options.addIf(!deleted && m.getCanEdit(), org.telegram.messenger.R.drawable.msg_edit, tg(org.telegram.messenger.R.string.Edit), () -> startEdit(m));
         options.addIf(!deleted && ready && !media, org.telegram.messenger.R.drawable.msg_forward, tg(org.telegram.messenger.R.string.Forward), () -> pickForwardTarget(Collections.singletonList(m)));
+        // P12 (Play UGC): report someone else's group message to the group's moderators. Channel readers can too: the
+        // core sends a report through the member-support chat, not as a post.
+        options.addIf(groupChat && !m.getOutgoing() && m.getEvent() == null && !deleted && m.getReport() == null && !m.getBlockedSender() && ready && !notes,
+                org.telegram.messenger.R.drawable.msg_report, getContext().getString(R.string.secsafe_report_title),
+                () -> SecuredReportSheet.show(this, engine, chatId, m.getMessageId()));
         options.add(org.telegram.messenger.R.drawable.msg_select, tg(org.telegram.messenger.R.string.Select), () -> toggleSelection(m));
         options.add(org.telegram.messenger.R.drawable.msg_delete, tg(org.telegram.messenger.R.string.Delete), true, () -> confirmDelete(Collections.singletonList(m)));
         options.addIf(!deleted && m.getEvent() == null && !notes, org.telegram.messenger.R.drawable.msg_info, getContext().getString(R.string.sec_r2i_details_title),
@@ -3487,7 +3496,8 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         return new SecuredMessage(m.getChatId(), m.getMessageId(), m.getOutgoing(), m.getText(), m.getTimeMs(), status,
                 m.getReplyTo(), m.getEdited(), m.getDeleted(), m.getCanEdit(), m.getCanDeleteForEveryone(),
                 m.getForwarded(), m.getReactions(), m.getExpiresAtMs(), m.getSender(), m.getEvent(), m.getMedia(),
-                m.getHistory(), m.getMentions(), m.getMentionsMe(), m.getUnread());
+                m.getHistory(), m.getMentions(), m.getMentionsMe(), m.getUnread(), m.getFormatted(), m.getReport(),
+                m.getBlockedSender());
     }
 
     private MessageObject objectFor(SecuredMessage m) {
@@ -3584,7 +3594,8 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         return new SecuredMessage(m.getChatId(), m.getMessageId(), m.getOutgoing(), m.getText(), m.getTimeMs(), m.getStatus(),
                 null, m.getEdited(), m.getDeleted(), false, m.getCanDeleteForEveryone(),
                 false, m.getReactions(), m.getExpiresAtMs(), m.getSender(), null, null,
-                m.getHistory(), m.getMentions(), m.getMentionsMe(), m.getUnread());
+                m.getHistory(), m.getMentions(), m.getMentionsMe(), m.getUnread(), m.getFormatted(), null,
+                m.getBlockedSender());
     }
 
     /** One line for the reply strip and quotes: the text, or "Photo", "Video"... for media without a caption. */
@@ -3592,7 +3603,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         if (m.getMedia() != null && m.getText().isEmpty() && getContext() != null) {
             return MediaText.kind(getContext(), m.getMedia().getKind());
         }
-        return m.getText();
+        return m.getDisplayText();
     }
 
     private static long senderKey(SecuredMessage m) {

@@ -632,7 +632,7 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         l.addView(profileButton, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 16, 0, 0));
         // Only shown while the engine is in NEEDS_PROFILE (this view is only visible then): bring a backup back instead.
         final TextView restoreLink = Kit.button(context, context.getString(R.string.sec_bk_restore_link), false);
-        restoreLink.setOnClickListener(v -> presentFragment(new SecuredRestoreActivity(false)));
+        restoreLink.setOnClickListener(v -> SecuredTermsSheet.ensureAccepted(this, () -> presentFragment(new SecuredRestoreActivity(false))));
         l.addView(restoreLink, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 12, 0, 0));
         return scroll;
     }
@@ -641,6 +641,10 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         if (engine == null) return;
         final String name = nameInput.getText().toString().trim();
         if (name.isEmpty()) return;
+        if (!SecuredTermsSheet.isAccepted(getParentActivity())) {   // P12 (Play UGC): the terms come first, once.
+            SecuredTermsSheet.ensureAccepted(this, this::createProfile);
+            return;
+        }
         profileError.setVisibility(View.GONE);
         profileButton.setEnabled(false);
         profileButton.setText(R.string.sec_profile_creating);

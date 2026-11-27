@@ -564,6 +564,12 @@ data class SecuredMessage @JvmOverloads constructor(
     /** Groups: the sender is blocked (by you, or by an admin for everyone). The UI shows a collapsed row, not the text. */
     val blockedSender: Boolean = false,
 ) {
+    /**
+     * The text as it shows: [formatted]'s text (markers removed, link titles shown) when there is one, else [text].
+     * Use it for previews, quotes, copy and the edit strip; send and compare edits with [text] (the markdown source).
+     */
+    val displayText: String get() = formatted?.text ?: text
+
     /** Ids and status only: text and quotes are user content and must never reach a log. */
     override fun toString() = "SecuredMessage($chatId/$messageId, $status${media?.let { ", $it" } ?: ""})"
 }
