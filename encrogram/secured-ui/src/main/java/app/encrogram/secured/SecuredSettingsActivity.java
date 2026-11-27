@@ -46,6 +46,12 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
     private MediaPreview shownPreview;
     private Bitmap shownBitmap;
     private String storageText;   // null while loading
+    // B7 "Keep messages": asked once per screen; hidden when the engine can't (yet) do it.
+    private static final int[] KEEP_MSG_DAYS = {365, 30, 7, 0};   // 0 = forever
+    private static final int MSG_NOT_ASKED = 0, MSG_ASKING = 1, MSG_LOADED = 2, MSG_UNAVAILABLE = 3;
+    private int msgKeepState = MSG_NOT_ASKED;
+    private Integer msgKeepDays;   // null = forever; valid in MSG_LOADED
+    private boolean msgKeepBusy;
 
     @Override
     int titleRes() {
@@ -305,6 +311,17 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
         keep.setOnClickListener(v -> chooseRetention(c));
         content.addView(keep);
 
+        if (msgKeepState != MSG_UNAVAILABLE) {
+            final TextSettingsCell keepMsgs = new TextSettingsCell(c, rp);
+            keepMsgs.setTextAndValue(c.getString(R.string.seckeep_row),
+                    msgKeepState == MSG_LOADED ? keepMsgLabel(c, msgKeepDays) : "", true);
+            keepMsgs.setEnabled(msgKeepState == MSG_LOADED && !msgKeepBusy);
+            keepMsgs.setAlpha(msgKeepState == MSG_LOADED ? 1f : 0.6f);
+            keepMsgs.setOnClickListener(v -> chooseMsgRetention(c));
+            content.addView(keepMsgs);
+            loadMsgRetention();
+        }
+
         final TextSettingsCell size = new TextSettingsCell(c, rp);
         size.setTextAndValue(c.getString(R.string.sec_r2s_on_phone), storageText != null ? storageText : "", true);
         content.addView(size);
@@ -358,6 +375,83 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
         final String keep = storageText;
         refresh();
         storageText = keep;
+    }
+
+    private static String keepMsgLabel(Context c, Integer days) {
+        if (days == null || days <= 0) return c.getString(R.string.seckeep_forever);
+        if (days == 365) return c.getString(R.string.seckeep_1y);
+        if (days == 30) return c.getString(R.string.seckeep_1m);
+        if (days == 7) return c.getString(R.string.seckeep_1w);
+        return c.getString(R.string.seckeep_days, days);
+    }
+
+    private void loadMsgRetention() {
+        if (engine == null || msgKeepState != MSG_NOT_ASKED) return;
+        msgKeepState = MSG_ASKING;
+        try {
+            engine.messageRetentionDays(result -> ui(() -> {
+                if (destroyed) return;
+                if (result instanceof SecuredResult.Ok) {
+                    msgKeepDays = (Integer) ((SecuredResult.Ok<?>) result).getValue();
+                    msgKeepState = MSG_LOADED;
+                } else {
+                    msgKeepState = MSG_UNAVAILABLE;   // not built yet or refused: no row, no crash
+                }
+                refreshKeepingStorage();
+            }));
+        } catch (Throwable t) {
+            msgKeepState = MSG_UNAVAILABLE;
+        }
+    }
+
+    private void chooseMsgRetention(Context c) {
+        if (engine == null || msgKeepState != MSG_LOADED || msgKeepBusy) return;
+        final CharSequence[] labels = {c.getString(R.string.seckeep_1y), c.getString(R.string.seckeep_1m),
+                c.getString(R.string.seckeep_1w), c.getString(R.string.seckeep_forever)};
+        final AlertDialog.Builder b = new AlertDialog.Builder(c, SecuredResourcesProvider.get());
+        b.setTitle(c.getString(R.string.seckeep_row));
+        b.setItems(labels, (d, which) -> {
+            final Integer days = KEEP_MSG_DAYS[which] == 0 ? null : KEEP_MSG_DAYS[which];
+            final boolean same = days == null ? msgKeepDays == null || msgKeepDays <= 0 : days.equals(msgKeepDays);
+            if (same) return;
+            final boolean shorter = days != null && (msgKeepDays == null || msgKeepDays <= 0 || days < msgKeepDays);
+            if (shorter) confirmMsgRetention(c, days); else applyMsgRetention(c, days);
+        });
+        b.setNegativeButton(c.getString(R.string.sec_bs_cancel), null);
+        Kit.show(this, b.create());
+    }
+
+    private void confirmMsgRetention(Context c, Integer days) {
+        final AlertDialog.Builder b = new AlertDialog.Builder(c, SecuredResourcesProvider.get());
+        b.setTitle(c.getString(R.string.seckeep_confirm_title));
+        b.setMessage(c.getString(R.string.seckeep_confirm_text, keepMsgLabel(c, days)));
+        b.setNegativeButton(c.getString(R.string.sec_bs_cancel), null);
+        b.setPositiveButton(c.getString(R.string.seckeep_confirm_button), (d, w) -> applyMsgRetention(c, days));
+        final AlertDialog dialog = b.create();
+        Kit.show(this, dialog);
+        dialog.redPositive();
+    }
+
+    private void applyMsgRetention(Context c, Integer days) {
+        if (engine == null || msgKeepBusy) return;
+        msgKeepBusy = true;
+        refreshKeepingStorage();
+        try {
+            engine.setMessageRetentionDays(days, result -> ui(() -> {
+                msgKeepBusy = false;
+                if (destroyed) return;
+                if (result instanceof SecuredResult.Err) {
+                    toast(errorText(c, ((SecuredResult.Err) result).getError()));
+                } else {
+                    msgKeepDays = days;
+                }
+                refreshKeepingStorage();
+            }));
+        } catch (Throwable t) {
+            msgKeepBusy = false;
+            toast(c.getString(R.string.sec_bk_err_unknown));
+            refreshKeepingStorage();
+        }
     }
 
     private void chooseRetention(Context c) {
