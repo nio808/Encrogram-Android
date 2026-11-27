@@ -1,6 +1,8 @@
 package app.encrogram.core.internal
 
 import app.encrogram.core.api.SecuredError.Kind
+import app.encrogram.core.internal.FakeCore.Companion.chatsReply
+import app.encrogram.core.internal.FakeCore.Companion.contact
 import app.encrogram.core.internal.FakeCore.Companion.result
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -63,6 +65,40 @@ class RetentionEngineTest {
         core.exact("/_ttl 1 0", result("cmdOk"))
         answer<Unit> { h.engine.setMessageRetentionDays(null, it) }.value()
         assertEquals(1, core.sent("/_ttl 1 0").size)
+    }
+
+    /** An hourly check ([SimplexSecuredEngine] RETENTION_CHECK_MS): the harness holds timers until fired. */
+    private fun anHourLater() {
+        h.main.fireTimers()
+        h.awaitIdle()
+    }
+
+    private fun listChanges() = h.listener.log.count { it == "chats" }
+
+    @Test
+    fun withATimeSetTheListFollowsTheCoresSilentExpiry() {
+        // D10b: the core expired Bob's last message on its own timer and said nothing.
+        core.exact("/_ttl 1", result("chatItemTTL", "\"chatItemTTL\":604800"))
+        val loads = core.sent("/_get chats").size
+        val changes = listChanges()
+        core.chats = chatsReply(contact(5, "Bob", unread = 0, last = null))
+        anHourLater()
+        assertEquals(loads + 1, core.sent("/_get chats").size)
+        assertEquals(changes + 1, listChanges())
+        assertNull(h.engine.chats().single { it.chatId == 5L }.lastMessageText)
+        // Nothing more expired an hour later: reloaded, and screens aren't told.
+        anHourLater()
+        assertEquals(loads + 2, core.sent("/_get chats").size)
+        assertEquals(changes + 1, listChanges())
+    }
+
+    @Test
+    fun keepingEverythingNeverReloadsTheList() {
+        core.exact("/_ttl 1", result("chatItemTTL", "\"chatItemTTL\":null"))
+        val loads = core.sent("/_get chats").size
+        anHourLater()
+        assertEquals(listOf("/_ttl 1"), core.sent("/_ttl").map { it.cmd })
+        assertEquals(loads, core.sent("/_get chats").size)
     }
 
     @Test

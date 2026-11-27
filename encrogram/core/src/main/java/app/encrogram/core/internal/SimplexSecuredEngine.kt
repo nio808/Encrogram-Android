@@ -1131,7 +1131,28 @@ internal class SimplexSecuredEngine internal constructor(
     private fun retentionCheck(gen: Long) {
         if (gen != retentionGen || state != EngineState.RUNNING) return
         if (SystemClock.elapsedRealtime() - lastRetentionElapsed >= MediaRetention.DAY_MS) runRetention()
+        followMessageExpiry()
         main.postDelayed({ post { retentionCheck(gen) } }, RETENTION_CHECK_MS)
+    }
+
+    /**
+     * D10b, "Keep messages": the core deletes expired messages on its own timer (every 30 minutes, 30 s after start:
+     * startExpireCIThread, Commands.hs:5117-5136, ciExpirationInterval, Chat.hs:127) and sends no event for it, so the
+     * list kept showing them (last message, unread counts) until something else reloaded it. On each hourly check, when a
+     * time is set, the list is reloaded; screens hear of it only when a row changed, and nothing is marked for a backup
+     * (no user change). The setting counts in days, so an hour late is invisible. An open chat isn't told which rows
+     * went: no event names them; it drops them on its next page load. Engine thread; never throws (the chain goes on).
+     */
+    private fun followMessageExpiry() {
+        try {
+            val r = send(Retention.getCommand(userId))
+            if (r !is CoreReply.Result || r.type != "chatItemTTL" || Retention.daysOf(r.body) == null) return
+            val before = chatSnapshot
+            refreshChats(notify = false)
+            if (chatSnapshot != before) notifyChatsChanged()
+        } catch (t: Throwable) {
+            SecuredLog.crash(Ev.EVENT_ERROR, t)
+        }
     }
 
     /**
