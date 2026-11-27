@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fetches the SimpleX native libraries used by :encrogram-core (MVP shortcut: prebuilt, not our own build).
 #
-# Source: the official SimpleX Chat v7.0.4 release APK for arm64 (chat core simplex-chat-7.0.0.12),
+# Source: the official SimpleX Chat v7.1.4 release APK for arm64 (chat core simplex-chat-7.1.4.0, stable, 14 Nov 2026),
 # pinned by SHA-256. Only three libraries are taken from it:
 #   libsimplex.so  Haskell chat core (GHC RTS, SQLCipher and OpenSSL linked statically)
 #   libsupport.so  Haskell android-support (line buffering)
@@ -11,15 +11,15 @@
 # Usage: encrogram/tools/fetch-simplex-libs.sh        (needs: gh, unzip, shasum)
 set -euo pipefail
 
-TAG=v7.0.4
+TAG=v7.1.4
 REPO=simplex-chat/simplex-chat
 ASSET=simplex-aarch64.apk
-APK_SHA256=17966066a1e4369ebc8c569baec9607213b510a53b328279eb516facb3e7db29
+APK_SHA256=6339d21c530ebbd6e8bbab34d29a7de874f1c579ee3df7a5d360ff56f7b0df42
 LIBS=(libsimplex.so libsupport.so libapp-lib.so)
 # Checksums of the libraries as extracted from the APK above (second line of defence).
-LIB_SHA256_libsimplex=1856cdc7e1dd3cee2dac3d7d013d1e06c3facc12879f5775ea93ba92161dbfb4
+LIB_SHA256_libsimplex=84fb5ddc215b58f83d15573ecf335adf824552ad385be4beb40245589ebfbf8b
 LIB_SHA256_libsupport=acbabf60244517ec227f84afdbb166c7f2d00e31274d229bbba70926ff240f36
-LIB_SHA256_libapp_lib=346394c5c6edb1d0bb79444e93847b7be4f5c06e3a5bf4ba0334c2d8d724bd4d
+LIB_SHA256_libapp_lib=cf1ee0d92a24cf6afdb56bc63d5b370155d25716c925dc4e18f842aaf9a54273
 
 cd "$(dirname "$0")/.."   # encrogram/
 DEST="core/src/main/jniLibs/arm64-v8a"
