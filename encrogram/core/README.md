@@ -248,17 +248,28 @@ Fork branch `encrogram/v1`. New in `internal/`:
   requests (`/_accept incognito=off`, `/_reject ... notify=off`). Auto-accept is always turned off: a link that comes
   back with it on is fixed before it is shown.
 - `Retention`: Keep messages through the core's chat item TTL (`/_ttl <user> <seconds>`, 0 = forever, at most 3650 days).
-- `SecuredDelete`: "Delete Secured profile" in order: the personal link on our relay (offline or refused: stop, nothing
-  deleted), this phone's server backup copy, backup off, old copies, reset.
+- `SecuredDelete`: "Delete Secured profile" in order: the personal link on our relay (`DeleteLinkStep`; not proven gone:
+  `LINK_NOT_CONFIRMED`, nothing else deleted, unless the user chose "Delete anyway", `linkMayStay`), old copies, this
+  phone's server backup copy, backup off, reset. What stayed is said in two slots, the link's and the backup copies'.
 - Backup size: `BackupStore.Meta.sizeBytes`, and `BackupState.sizeBytes`, `limitBytes`, `tooLarge` (limit
   `BACKUP_LIMIT_BYTES`, 20 MB).
 
 983 JVM tests at `edcd5b86` (`FormattedTextParserTest`, `SafetyEngineTest`, `MyLinkEngineTest`, `MyLinkDeleteEngineTest`,
 `RetentionTest`, `RetentionEngineTest`, `SecuredDeleteTest`, among others).
 
-Delete order after the reviews of 28 November: the personal link (read locally; our relay must answer `/_server test`;
-gone only when the core reports `agentRcvQueuesDeleted` with no error), then older copies a past "turn off backup"
-queued, then this phone's copy, backup off, reset. Any step that fails stops it before anything on the phone goes.
+Delete order after the reviews of 28 November: the personal link, then older copies a past "turn off backup" queued, then
+this phone's copy, backup off, reset. Any step that fails stops it before anything on the phone goes.
+
+Delete's link step is one decision table, `DeleteLinkStep` (its class comment has the rows; `DeleteLinkStepTest` tests
+each). Inputs: the engine (running, no profile, or a profile that can't be read) and the link on this phone, read in one
+engine-thread hop; the remembered delete (`PendingLinkDelete`, one line), judged against the current config each time it
+is read; online; `/_server test` on our relays; our relay's answers. Outcomes: `NONE`, `DELETED` (our relay answered
+AUTH to `/_connect plan`), `NOT_CONFIRMED`. Every delete is remembered before it is sent, a link that can't be asked
+about too, and forgotten only once proven gone. A remembered link is asked about first; a live one after the core's
+queue-deletion events (no proof by themselves: they name no address). Only links on our current relays are ever asked
+about. A profile that can't be read, a memory that can't be read or a link that can't be asked about is `NOT_CONFIRMED`,
+never `NONE`. The finished "Delete anyway" says `ErrorMapper.MY_LINK_STAYED` (ENGINE), or a backup copy's note followed
+by `MY_LINK_ALSO_STAYED`.
 A quote of a blocked member carries no text (`CoreQuote.blockedSender`), and edit history hides secret runs.
 
 ## @names (route A)

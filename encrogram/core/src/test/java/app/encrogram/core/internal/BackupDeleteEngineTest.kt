@@ -64,9 +64,9 @@ class BackupDeleteEngineTest {
         h.waitFor("the backup thread") { drained.results.isNotEmpty() }
     }
 
-    private fun deleteProfile(): Answer<Unit> {
+    private fun deleteProfile(linkMayStay: Boolean = false): Answer<Unit> {
         val a = Answer<Unit>()
-        h.engine.deleteSecured(a)
+        h.engine.deleteSecured(linkMayStay, a)
         h.waitFor("the delete's answer", 10_000) { a.results.isNotEmpty() }
         h.awaitIdle()
         return a
@@ -141,6 +141,22 @@ class BackupDeleteEngineTest {
         assertTrue(server.calls.isEmpty())
         assertFalse(keysFile.exists())
         assertEquals(EngineState.NEEDS_PROFILE, h.engine.state())
+    }
+
+    @Test
+    fun deleteAnywayWithACopyAndALinkThatStayedSaysBoth() {
+        start(keys = byteArrayOf(9, 9, 9))
+        // A personal link, and no network to prove it gone: the user chose "Delete anyway".
+        h.core.exact("/_show_address 1", MyLinkSamples.shown())
+        h.engine.onNetworkReport(NetInfo.NONE)
+        h.awaitIdle()
+
+        val error = deleteProfile(linkMayStay = true).error()
+
+        assertEquals(ErrorMapper.SERVER_COPY_UNREACHABLE + " " + ErrorMapper.MY_LINK_ALSO_STAYED, error.message)
+        assertEquals(SecuredError.Kind.ENGINE, error.kind)
+        assertEquals(EngineState.NEEDS_PROFILE, h.engine.state())
+        assertTrue(h.core.sent("/_delete_address").isEmpty())
     }
 
     @Test

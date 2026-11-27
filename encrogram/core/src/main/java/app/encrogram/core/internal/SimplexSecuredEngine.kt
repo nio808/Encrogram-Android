@@ -200,7 +200,7 @@ internal class SimplexSecuredEngine internal constructor(
 
     // ---- the phone's network ([NetworkWatch]): engine thread, except [online] ----
     /** Reports network changes to the core, so it reconnects as soon as the network is back (like the official app). */
-    private val network = NetworkWatch(appContext, Handler(Looper.getMainLooper())) { info -> post { applyNetwork(info) } }
+    private val network = NetworkWatch(appContext, Handler(Looper.getMainLooper()), ::onNetworkReport)
     /** The watch is registered: from opening the store until [stopOnEngine]. */
     private var watchingNetwork = false
     /** The last network the watch reported; sent again to each newly opened store. */
@@ -210,9 +210,9 @@ internal class SimplexSecuredEngine internal constructor(
     @Volatile private var online = true
 
     /**
-     * Set only while "Delete Secured profile" waits for its personal link to leave our relay ([removeMyLinkForDelete]):
-     * each `agentRcvQueuesDeleted` adds whether every queue in it went cleanly. The event names no address, so another
-     * deletion's can arrive too: for a link on our relay it is only the moment to ask the relay ([linkGoneOnRelay]).
+     * Set only while "Delete Secured profile" runs its link step ([removeMyLinkForDelete]): each `agentRcvQueuesDeleted`
+     * adds whether every queue in it went cleanly. The event names no address, so another deletion's can arrive too: it is
+     * only the moment to ask our relay again ([DeleteLinkStep]), never proof.
      */
     @Volatile private var queueDeletions: LinkedBlockingQueue<Boolean>? = null
 
@@ -898,7 +898,7 @@ internal class SimplexSecuredEngine internal constructor(
                 is NameRules.MyNameStep.ReadRecord -> step.label
             }
             // Our relay's short form of the link, or null (no short form, or another relay's): then no record matches it.
-            val myLink = (stored as StoredLink.Present).probe
+            val myLink = ourShortLink((stored as StoredLink.Present).shortLink)
             runGuarded(n.thread, callback) {
                 when (val r = n.resolve(label)) {
                     NameResolver.Resolution.Free -> myNameIs(callback, NameRules.afterRecord(label, myLink, null))
@@ -3619,12 +3619,13 @@ internal class SimplexSecuredEngine internal constructor(
         SecuredReset(::post, { hop(phraseExecutor, it) }, { hop(worker, it) }, resetSteps(callback)).run()
 
     /**
-     * "Delete Secured profile" (P11): on the backup thread, behind any upload in flight, the server copy first (when
-     * backup is on; a failure stops here with NETWORK and nothing deleted), then backup off and [resetSecured] as it is
+     * "Delete Secured profile" (P11): on the backup thread, behind any upload in flight, the personal link first (not
+     * proven gone: LINK_NOT_CONFIRMED and nothing else deleted, unless [linkMayStay]), then the server copy (when backup is
+     * on; a failure stops here with NETWORK and nothing deleted), then backup off and [resetSecured] as it is
      * ([SecuredDelete]). Telegram's files are never touched: the reset deletes only our data folder and key.
      */
-    override fun deleteSecured(callback: SecuredCallback<Unit>) = onWorker(callback) {
-        SecuredLog.w(Ev.RESET, "delete_profile")
+    override fun deleteSecured(linkMayStay: Boolean, callback: SecuredCallback<Unit>) = onWorker(callback) {
+        SecuredLog.w(Ev.RESET, if (linkMayStay) "delete_profile_link_may_stay" else "delete_profile")
         SecuredDelete(object : SecuredDelete.Steps {
             override fun removeMyLink() = removeMyLinkForDelete()
             override fun backupOn() = backupState().enabled
@@ -3632,140 +3633,80 @@ internal class SimplexSecuredEngine internal constructor(
             override fun turnOffBackup(stayed: SecuredError?) = turnOffBackupHere(stayed)
             override fun removeOldCopies() = retryPendingDeletes()
             override fun reset(done: (SecuredError?) -> Unit) = resetSecured { r -> done((r as? SecuredResult.Err)?.error) }
-        }).run { error ->
+        }).run(linkMayStay) { error ->
             SecuredLog.w(Ev.RESET, if (error == null) "delete_profile_done" else "delete_profile_stopped")
             if (error == null) ok(callback, Unit) else err(callback, error)
         }
     }
 
     /**
-     * Worker thread, "Delete Secured profile" step 1 ([SecuredDelete], reviews of 28 Nov 2026). The personal link carries the user's name on
-     * our relay, so it goes before anything else is deleted:
-     * 1. the link as stored, read on the engine thread: a local read that never waits behind a network call, and that
-     *    takes the link whatever its host or settings (a link [myLink] wouldn't show must still go);
-     * 2. none: [MyLinkRemoval.NONE], so a phone with no link deletes offline too;
-     * 3. offline, or our relay doesn't answer a queue test now: [MyLinkRemoval.FAILED], nothing deleted;
-     * 4. `/_delete_address`, then the proof that the relay deleted it, within [confirmTimeoutMs] ([linkGone]):
-     *    [MyLinkRemoval.DELETED]. No proof: FAILED.
-     * `/_delete_address` removes the link from this phone at once, while the relay's delete may still be on its way. So a
-     * link on our relay is remembered ([PendingLinkDelete]) before its delete is sent and forgotten only once our relay
-     * answers that it is gone. A later Delete finds it there, asks our relay about it first, and goes on only on that
-     * answer (review of the D batch, 28 Nov 2026: before, a second Delete found no link and wiped the phone while the
-     * relay could still hold the link with the user's name).
+     * Worker thread, "Delete Secured profile" step 1: the decision table [DeleteLinkStep] on this engine. Each queue
+     * deletion the core reports while it runs is handed to the step ([queueDeletions]); proof waits [confirmTimeoutMs].
      */
     internal fun removeMyLinkForDelete(confirmTimeoutMs: Long = LINK_CONFIRM_TIMEOUT_MS): MyLinkRemoval {
-        val stored = onEngineThread(LINK_STEP_TIMEOUT_MS) { storedLink() } ?: StoredLink.Unreadable
-        val earlier = when (val p = pendingLinkDelete.read()) {
-            PendingLinkDelete.Read.None -> null
-            // Still on this phone: its delete was refused last time, and the step below sends it again and proves it.
-            is PendingLinkDelete.Read.Link -> p.shortLink.takeIf { stored !is StoredLink.Present || it != stored.probe }
-            PendingLinkDelete.Read.Unreadable -> return linkNotRemoved("earlier_unreadable")
-        }
-        if (stored == StoredLink.None && earlier == null) return MyLinkRemoval.NONE
-        if (stored == StoredLink.Unreadable || !online) return linkNotRemoved("unreadable_or_offline")
-        if (awaitResult<Unit>(LINK_STEP_TIMEOUT_MS) { relayAnswers(it) } !is SecuredResult.Ok) return linkNotRemoved("relay_unreachable")
-
         val events = LinkedBlockingQueue<Boolean>()
         queueDeletions = events
         try {
-            // A delete sent by an earlier Delete and never proven: our relay must say it is gone before anything else.
-            if (earlier != null) {
-                linkGoneOnRelay(earlier, events, confirmTimeoutMs)?.let { return linkNotRemoved("earlier_$it") }
-                if (!pendingLinkDelete.forget()) return linkNotRemoved("earlier_not_forgotten")
-            }
-            if (stored is StoredLink.Present) {
-                // Remembered before the delete is sent, so a failure below leaves something a retry can ask about.
-                if (stored.probe != null && !pendingLinkDelete.remember(stored.probe)) return linkNotRemoved("not_remembered")
-                if (awaitResult<Unit>(LINK_STEP_TIMEOUT_MS) { deleteMyLink(it) } !is SecuredResult.Ok) {
-                    // Refused: the link may still be here as well as there. Leave the memory; the next try asks the relay.
-                    return linkNotRemoved("delete_refused")
-                }
-                linkGone(stored, events, confirmTimeoutMs)?.let { return linkNotRemoved(it) }
-                if (stored.probe != null && !pendingLinkDelete.forget()) return linkNotRemoved("not_forgotten")
-            }
+            return DeleteLinkStep(linkStepIo(events), confirmTimeoutMs, LINK_PLAN_TIMEOUT_MS).run()
         } finally {
             queueDeletions = null
         }
-        SecuredLog.w(Ev.RESET, "my_link_removed")
-        return MyLinkRemoval.DELETED
+    }
+
+    /** [DeleteLinkStep]'s inputs and effects on this engine: worker thread, each engine call waited for with a limit. */
+    private fun linkStepIo(events: LinkedBlockingQueue<Boolean>) = object : DeleteLinkStep.Io {
+        override fun phone() = onEngineThread(LINK_STEP_TIMEOUT_MS) { DeleteLinkStep.Phone(linkStepEngine(), storedLink()) }
+            ?: DeleteLinkStep.Phone(DeleteLinkStep.Engine.NOT_READABLE, StoredLink.Unreadable)
+        override fun remembered() = pendingLinkDelete.read()
+        override fun ourShortLink(link: String?) = this@SimplexSecuredEngine.ourShortLink(link)
+        override fun online() = online
+        override fun relayAnswers() = awaitResult<Unit>(LINK_STEP_TIMEOUT_MS) { relayAnswers(it) } is SecuredResult.Ok
+        override fun remember(link: String) = pendingLinkDelete.remember(link)
+        override fun forget() = pendingLinkDelete.forget()
+        override fun deleteLink() = awaitResult<Unit>(LINK_STEP_TIMEOUT_MS) { deleteMyLink(it) } is SecuredResult.Ok
+        override fun ask(shortLink: String, timeoutMs: Long) =
+            (awaitResult<AddressJson.LinkProbe>(timeoutMs) { askRelayAboutLink(shortLink, it) } as? SecuredResult.Ok)?.value
+                ?: AddressJson.LinkProbe.UNKNOWN
+        override fun queueDeleted(timeoutMs: Long) = events.poll(timeoutMs, TimeUnit.MILLISECONDS) != null
+    }
+
+    /** Engine thread: the engine as [DeleteLinkStep] sees it. NEEDS_PROFILE is the only state known to hold no profile. */
+    private fun linkStepEngine(): DeleteLinkStep.Engine = when {
+        state == EngineState.RUNNING && ctrl != 0L -> DeleteLinkStep.Engine.RUNNING
+        state == EngineState.NEEDS_PROFILE -> DeleteLinkStep.Engine.NO_PROFILE
+        else -> DeleteLinkStep.Engine.NOT_READABLE
     }
 
     /**
-     * The personal link as stored, for [removeMyLinkForDelete] and [myName]. [Present.probe]: its short link, normalized,
-     * when that is on our relay ([ourShortLink]); null for a link with no short form or on a relay we don't run.
-     */
-    private sealed class StoredLink {
-        object None : StoredLink()
-        object Unreadable : StoredLink()
-        class Present(val probe: String?) : StoredLink() {
-            override fun toString() = "StoredLink.Present"
-        }
-    }
-
-    /**
-     * Engine thread: the personal link as stored. `/_show_address` is a local read that never waits behind a network call,
-     * and it takes the link whatever its host or settings. None while the engine isn't running.
+     * Engine thread: the personal link as stored, for [DeleteLinkStep] and [myName]. `/_show_address` is a local read that
+     * never waits behind a network call, and it takes the link whatever its host or settings (a link [myLink] wouldn't
+     * show must still go). None while the engine isn't running: callers check the state first.
      */
     private fun storedLink(): StoredLink =
         if (state != EngineState.RUNNING || ctrl == 0L) StoredLink.None
         else when (val r = send(Commands.showMyAddress(userId), expected = NO_ADDRESS)) {
-            is CoreReply.Result -> if (r.type == "userContactLink") StoredLink.Present(ourShortLink(AddressJson.shown(r.body))) else StoredLink.Unreadable
+            is CoreReply.Result ->
+                if (r.type == "userContactLink") AddressJson.shown(r.body).let { StoredLink.Present(it?.shortLink, it?.fullLink) }
+                else StoredLink.Unreadable
             is CoreReply.Error -> if (isNoAddress(r.error)) StoredLink.None else StoredLink.Unreadable
             CoreReply.Invalid -> StoredLink.Unreadable
         }
 
-    /** [address]'s short link when our relay holds it ([LinkChecker]), checked and normalized as [connect] does; else null. */
-    private fun ourShortLink(address: CoreAddress?): String? {
-        val short = address?.shortLink ?: return null
+    /**
+     * [link] when it is a short contact link on one of our current relays ([LinkChecker]), checked and normalized as
+     * [connect] does; else null (a full link, another relay's link, anything else). The only links Delete may ask our
+     * relay about, and the only form an `@name` record can match.
+     */
+    private fun ourShortLink(link: String?): String? {
+        val short = link?.takeIf { LinkChecker.isShortContactLink(it) } ?: return null
         val analysis = LinkChecker.analyze(LinkChecker.expand(short, config.smpServers), config.allowedHosts, config.smpServers)
         return analysis.normalized?.takeIf { analysis.result == LinkCheck.Approved }
-    }
-
-    /**
-     * Worker thread, after `/_delete_address`: null when the link is proven gone from its relay, else the log word for why
-     * not. Events are waited for up to [waitMs]; a last question to our relay may take [LINK_PLAN_TIMEOUT_MS] more.
-     *  - A short link on our relay: the relay's own answer ([linkGoneOnRelay]).
-     *  - Any other link is never asked about: that would contact a relay we don't run (b1), and a full link's plan is
-     *    answered from this phone's store. For it, the core's word that a queue deletion finished cleanly is the proof,
-     *    as before; that word names no address (D8), and Encrogram itself only makes links on our relay.
-     */
-    private fun linkGone(stored: StoredLink.Present, events: LinkedBlockingQueue<Boolean>, waitMs: Long): String? {
-        val probe = stored.probe ?: return if (events.poll(waitMs, TimeUnit.MILLISECONDS) == true) null else "relay_not_confirmed"
-        return linkGoneOnRelay(probe, events, waitMs)
-    }
-
-    /**
-     * D8: asks our relay about [shortLink] with the plan check [connect] uses ([AddressJson.linkProbe]), after each queue
-     * deletion the core reports (any address's: the event can't say) and once more when [waitMs] is over. Only AUTH
-     * proves the link gone. The data still there after an event means another deletion's event: wait for the next one.
-     * Any other answer proves nothing. At most [MAX_LINK_PLANS] questions, all within [waitMs] + [LINK_PLAN_TIMEOUT_MS].
-     */
-    private fun linkGoneOnRelay(shortLink: String, events: LinkedBlockingQueue<Boolean>, waitMs: Long): String? {
-        val waitEnd = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
-        val end = waitEnd + TimeUnit.MILLISECONDS.toNanos(LINK_PLAN_TIMEOUT_MS)
-        val msLeft = { until: Long -> TimeUnit.NANOSECONDS.toMillis(until - System.nanoTime()) }
-        repeat(MAX_LINK_PLANS) {
-            val event = events.poll(msLeft(waitEnd), TimeUnit.MILLISECONDS) != null
-            if (msLeft(end) <= 0) return "relay_unclear"
-            val answer = awaitResult<AddressJson.LinkProbe>(msLeft(end)) { askRelayAboutLink(shortLink, it) }
-            when ((answer as? SecuredResult.Ok)?.value ?: AddressJson.LinkProbe.UNKNOWN) {
-                AddressJson.LinkProbe.GONE -> return null
-                AddressJson.LinkProbe.UNKNOWN -> return "relay_unclear"
-                AddressJson.LinkProbe.STILL_THERE -> if (!event) return "relay_still_has_it"
-            }
-        }
-        return "relay_still_has_it"
     }
 
     /** Engine thread, RUNNING: `/_connect plan` for [shortLink] (already checked: our relay) on the network thread. */
     private fun askRelayAboutLink(shortLink: String, callback: SecuredCallback<AddressJson.LinkProbe>) = post(callback) {
         if (!ensureRunning(callback)) return@post
         sendNetAsync(Commands.connectPlan(userId, shortLink), callback) { r -> ok(callback, AddressJson.linkProbe(r)) }
-    }
-
-    private fun linkNotRemoved(why: String): MyLinkRemoval {
-        SecuredLog.w(Ev.RESET, "my_link_not_removed_$why")
-        return MyLinkRemoval.FAILED
     }
 
     /**
@@ -4653,6 +4594,9 @@ internal class SimplexSecuredEngine internal constructor(
         setOnline(true)
     }
 
+    /** Any thread: what the watch reports, applied on the engine thread ([applyNetwork]). Tests report through here too. */
+    internal fun onNetworkReport(info: NetInfo) = post { applyNetwork(info) }
+
     /**
      * A real change from the watch (offline already held back a few seconds): tell the core, then the screens. When the
      * phone moves to another network, or a network comes back, relay connections opened on the old one can go silent
@@ -5458,10 +5402,8 @@ internal class SimplexSecuredEngine internal constructor(
         const val LINK_STEP_TIMEOUT_MS = 30_000L
         /** How long "Delete Secured profile" waits for the relay to confirm the personal link's queue is gone. */
         const val LINK_CONFIRM_TIMEOUT_MS = 20_000L
-        /** D8: the time a last question to our relay about the deleted personal link may take ([linkGoneOnRelay]). */
+        /** D8: the time a last question to our relay about the deleted personal link may take ([DeleteLinkStep]). */
         const val LINK_PLAN_TIMEOUT_MS = 10_000L
-        /** D8: questions to our relay at most, so the step's wait stays bounded. */
-        const val MAX_LINK_PLANS = 3
         /** How long findBackup's download is kept for the restore that follows (sealed bytes only). */
         const val FOUND_CACHE_MS = 10L * 60 * 1000
         /** A restored phone's upload counter starts this far above the restored copy's (R6.2 part B). */
