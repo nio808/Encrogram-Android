@@ -2048,7 +2048,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         if (c == null) return;
         final StringBuilder sb = new StringBuilder();
         for (SecuredMessage m : list) {
-            if (m.getDeleted() || m.getText().isEmpty()) continue;   // a media message without a caption has no text
+            if (m.getDeleted() || m.getBlockedSender() || m.getText().isEmpty()) continue;   // no caption, or a blocked sender: no text to copy
             if (sb.length() > 0) sb.append("\n\n");
             sb.append(m.getDisplayText());
         }
@@ -2603,7 +2603,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
 
     private void showMessageMenu(View cell, SecuredMessage m) {
         if (getParentActivity() == null || openMenu != null && openMenu.isShown()) return;
-        final boolean deleted = m.getDeleted();
+        final boolean deleted = m.getDeleted() || m.getBlockedSender();   // P9: a blocked sender's row offers no content actions
         final boolean ready = chatReady();
         // Media in v1: Copy only when there is a caption; no Forward (the engine's forward path is not checked
         // for files); no Edit (canEdit is false for media).
@@ -3277,7 +3277,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
             boolean allLive = true;
             for (SecuredMessage m : selectedMessages()) {
                 if (m.getDeleted() || m.getMedia() != null) allLive = false;   // no Forward for media in v1
-                if (!m.getDeleted() && !m.getText().isEmpty()) anyText = true;
+                if (!m.getDeleted() && !m.getBlockedSender() && !m.getText().isEmpty()) anyText = true;
             }
             // AR11: Reply for exactly one live message, when you can post here.
             final List<SecuredMessage> picked = selectedMessages();
@@ -3575,7 +3575,8 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         if (old.message == null || old.message.getEvent() != null) return false;
         // A media message is one row (its caption is drawn inside it): rebuild only if it stops being media.
         if ((updated.getMedia() != null || old.message.getMedia() != null)
-                && (old.kind != ROW_MEDIA || updated.getMedia() == null || updated.getDeleted())) return false;
+                && (old.kind != ROW_MEDIA || updated.getMedia() == null || updated.getDeleted()
+                    || updated.getBlockedSender() != old.message.getBlockedSender())) return false;
         patchRow(i, updated);
         return true;
     }
@@ -3639,13 +3640,13 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
                 next.add(new Row(ROW_EVENT, m.getMessageId() * 4 + 3, m, sec));
                 continue;
             }
-            if (m.getMedia() != null && !m.getDeleted()) {
+            if (m.getMedia() != null && !m.getDeleted() && !m.getBlockedSender()) {   // P9: a blocked sender's media never binds
                 // One bubble: the media with its caption inside, as Telegram draws it (AGENTS.md "Media v1").
                 next.add(new Row(ROW_MEDIA, m.getMessageId() * 4, m, sec));
             } else {
                 next.add(new Row(ROW_MESSAGE, m.getMessageId() * 4 + 1, m, sec));
             }
-            if (!notes && !m.getDeleted() && !m.getReactions().isEmpty()) {
+            if (!notes && !m.getDeleted() && !m.getBlockedSender() && !m.getReactions().isEmpty()) {
                 next.add(new Row(ROW_REACTIONS, m.getMessageId() * 4 + 2, m, sec));
             }
         }
