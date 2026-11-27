@@ -47,6 +47,19 @@ internal object NameRules {
 
     // ---- MyName: Off -> NoLink -> None -> (the record) Requested | Active | Elsewhere ----------------------------------
     // [MyName.Off] is decided first, from the config alone (before the engine even has to run); then these two steps.
+    //
+    // The stored label goes with one flag, whether this phone ever saw its record point at the link
+    // ([RequestedNameStore.Entry.seenActive]). The record of the label, as read:
+    //
+    // | record                      | seen active before | MyName      | stored label          |
+    // |-----------------------------|--------------------|-------------|-----------------------|
+    // | points at my link           | no                 | Active      | marked seen active    |
+    // | points at my link           | yes                | Active      | kept                  |
+    // | not found                   | no                 | Requested   | kept (not approved)   |
+    // | not found                   | yes                | None        | forgotten (removed)   |
+    // | points at another link      | either             | Elsewhere   | kept                  |
+    // | refused by [check]          | either             | Elsewhere   | kept                  |
+    // | no usable answer            | either             | (an error)  | kept                  |
 
     /** Where [beforeRecord] leaves [MyName]: settled, or waiting for the record of [ReadRecord.label]. */
     sealed class MyNameStep {
@@ -67,15 +80,41 @@ internal object NameRules {
         else -> MyNameStep.ReadRecord(label)
     }
 
+    /** The record of the stored label as [afterRecord] reads it. A lookup with no usable answer never gets here. */
+    sealed class Record {
+        /** The host answered "not found": nobody has the label. */
+        object Free : Record()
+
+        /** A record [check] accepts, pointing at [link]. */
+        class Points(val link: String) : Record() {
+            override fun toString() = "NameRules.Record.Points"
+        }
+
+        /** A record [check] refuses: it doesn't validly point at anyone's link, so not at mine. */
+        object Refused : Record()
+    }
+
+    /** What [afterRecord] does to the stored label. */
+    enum class LabelChange { KEEP, MARK_SEEN_ACTIVE, FORGET }
+
+    data class AfterRecord(val state: MyName, val change: LabelChange)
+
     /**
-     * Once the record of [label] is read: nobody has it ([recordLink] null) is [MyName.Requested]; it points at
-     * [myLink] (the same short link, [LinkChecker.sameShortLink]) is [MyName.Active]; it points anywhere else, or this
-     * phone's link has no short form on our relay ([myLink] null), is [MyName.Elsewhere].
+     * Once the record of [label] is read (the table above): it points at [myLink] (the same short link,
+     * [LinkChecker.sameShortLink]) is [MyName.Active], remembered as seen; nobody has it is [MyName.Requested] while it
+     * was never seen active, and [MyName.None] with the label forgotten once it was (an approved name since removed);
+     * anything else, or this phone's link has no short form on our relay ([myLink] null), is [MyName.Elsewhere].
      */
-    fun afterRecord(label: String, myLink: String?, recordLink: String?): MyName = when {
-        recordLink == null -> MyName.Requested(label)
-        LinkChecker.sameShortLink(recordLink, myLink) -> MyName.Active(label)
-        else -> MyName.Elsewhere(label)
+    fun afterRecord(label: String, seenActive: Boolean, myLink: String?, record: Record): AfterRecord = when (record) {
+        Record.Free ->
+            if (seenActive) AfterRecord(MyName.None, LabelChange.FORGET) else AfterRecord(MyName.Requested(label), LabelChange.KEEP)
+        is Record.Points ->
+            if (LinkChecker.sameShortLink(record.link, myLink)) {
+                AfterRecord(MyName.Active(label), if (seenActive) LabelChange.KEEP else LabelChange.MARK_SEEN_ACTIVE)
+            } else {
+                AfterRecord(MyName.Elsewhere(label), LabelChange.KEEP)
+            }
+        Record.Refused -> AfterRecord(MyName.Elsewhere(label), LabelChange.KEEP)
     }
 
     /** The log word of a [MyName] state: never its label. */

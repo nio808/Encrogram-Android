@@ -31,7 +31,16 @@ internal class NameResolver private constructor(
         /** Nobody has the label (the host answered "not found"). */
         object Free : Resolution()
 
-        /** No usable answer: [error] is readable. */
+        /**
+         * The host served a record for the label that [NameRules.check] refuses: [error] is readable. `lookUpName` fails
+         * closed on it; for `myName` it doesn't validly point at the user's link ([NameRules.Record.Refused]).
+         */
+        class Refused(val error: SecuredError) : Resolution()
+
+        /**
+         * No usable answer: no answer, busy, a server error, or a body that isn't a record or is too large. [error] is
+         * readable.
+         */
         class Failed(val error: SecuredError) : Resolution()
     }
 
@@ -55,7 +64,7 @@ internal class NameResolver private constructor(
             }
             is NameRules.Check.Refused -> {
                 SecuredLog.w(Ev.NAMES, "lookup_fail_" + c.why.name.lowercase())
-                Resolution.Failed(ErrorMapper.nameRecordInvalid())
+                Resolution.Refused(ErrorMapper.nameRecordInvalid())
             }
         }
     }

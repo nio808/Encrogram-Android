@@ -248,17 +248,28 @@ Fork branch `encrogram/v1`. New in `internal/`:
   requests (`/_accept incognito=off`, `/_reject ... notify=off`). Auto-accept is always turned off: a link that comes
   back with it on is fixed before it is shown.
 - `Retention`: Keep messages through the core's chat item TTL (`/_ttl <user> <seconds>`, 0 = forever, at most 3650 days).
-- `SecuredDelete`: "Delete Secured profile" in order: the personal link on our relay (offline or refused: stop, nothing
-  deleted), this phone's server backup copy, backup off, old copies, reset.
+- `SecuredDelete`: "Delete Secured profile" in order: the personal link on our relay (`DeleteLinkStep`; not proven gone:
+  `LINK_NOT_CONFIRMED`, nothing else deleted, unless the user chose "Delete anyway", `linkMayStay`), old copies, this
+  phone's server backup copy, backup off, reset. What stayed is said in two slots, the link's and the backup copies'.
 - Backup size: `BackupStore.Meta.sizeBytes`, and `BackupState.sizeBytes`, `limitBytes`, `tooLarge` (limit
   `BACKUP_LIMIT_BYTES`, 20 MB).
 
 983 JVM tests at `edcd5b86` (`FormattedTextParserTest`, `SafetyEngineTest`, `MyLinkEngineTest`, `MyLinkDeleteEngineTest`,
 `RetentionTest`, `RetentionEngineTest`, `SecuredDeleteTest`, among others).
 
-Delete order after the reviews of 28 November: the personal link (read locally; our relay must answer `/_server test`;
-gone only when the core reports `agentRcvQueuesDeleted` with no error), then older copies a past "turn off backup"
-queued, then this phone's copy, backup off, reset. Any step that fails stops it before anything on the phone goes.
+Delete order after the reviews of 28 November: the personal link, then older copies a past "turn off backup" queued, then
+this phone's copy, backup off, reset. Any step that fails stops it before anything on the phone goes.
+
+Delete's link step is one decision table, `DeleteLinkStep` (its class comment has the rows; `DeleteLinkStepTest` tests
+each). Inputs: the engine (running, no profile, or a profile that can't be read) and the link on this phone, read in one
+engine-thread hop; the remembered delete (`PendingLinkDelete`, one line), judged against the current config each time it
+is read; online; `/_server test` on our relays; our relay's answers. Outcomes: `NONE`, `DELETED` (our relay answered
+AUTH to `/_connect plan`), `NOT_CONFIRMED`. Every delete is remembered before it is sent, a link that can't be asked
+about too, and forgotten only once proven gone. A remembered link is asked about first; a live one after the core's
+queue-deletion events (no proof by themselves: they name no address). Only links on our current relays are ever asked
+about. A profile that can't be read, a memory that can't be read or a link that can't be asked about is `NOT_CONFIRMED`,
+never `NONE`. The finished "Delete anyway" says `ErrorMapper.MY_LINK_STAYED` (ENGINE), or a backup copy's note followed
+by `MY_LINK_ALSO_STAYED`.
 A quote of a blocked member carries no text (`CoreQuote.blockedSender`), and edit history hides secret runs.
 
 ## @names (route A)
@@ -275,7 +286,7 @@ serves: infra runbook 14.4. Contract: `api/SecuredNames.kt` (`SecuredNames`, `Na
 | `NamesClient.kt` | Status and body: 200 is a record (`name` and `simplexContact[0]`; strict UTF-8 JSON, 16 KB cap), 404 not found, 429 busy, anything else (3xx included) a server error, no answer network. Builds the path only from an exact label and a DNS-name suffix. |
 | `NameRules.kt` | Pure: names on only with a valid base (the backup address rules) and suffix; a record is usable only with exactly `label.<suffix>` as its `name` and a short contact link (`/a#`, https or `simplex:`) that `checkLink` approves, with a whole key; the `MyName` steps. |
 | `NameResolver.kt` | The one step both `lookUpName` and `myName` use: GET, then the rules. |
-| `RequestedNameStore.kt` | The label this phone asked for: `noBackupFilesDir/encrogram-secured/requested_name`, deleted by "Reset Secured" and "Delete Secured profile". |
+| `RequestedNameStore.kt` | The label this phone asked for and whether its record was ever seen pointing at this phone's link (a second line, `active`, written in the same rename): `noBackupFilesDir/encrogram-secured/requested_name`, deleted by "Reset Secured" and "Delete Secured profile". |
 
 `LinkChecker.isShortContactLink` and `LinkChecker.sameShortLink` (same kind, key and host set, so the https and
 `simplex:` forms of one link match) are the link pieces.
@@ -287,13 +298,19 @@ serves: infra runbook 14.4. Contract: `api/SecuredNames.kt` (`SecuredNames`, `Na
   engine, network or backup thread. `lookUpName` needs no chat core and works in any engine state. `myName` reads the
   personal link (`/_show_address`, local) and the label on the engine thread, and needs the engine running. Answers are
   posted to the main thread.
-- **`myName`:** `Off` (from the config alone) -> `NoLink` -> `None` -> GET: not found `Requested`, the same link
-  `Active`, another link `Elsewhere`. Only the last three contact the host.
+- **`myName`:** `Off` (from the config alone) -> `NoLink` -> `None` -> GET, then the table in `NameRules`: the same link
+  `Active` (and the label marked seen active); not found `Requested` while never seen active, `None` with the label
+  forgotten once it was (an approved name the owner removed); another link, or a record the rules refuse, `Elsewhere`.
+  Only the last four contact the host. The label change is written on the engine thread, only while the engine runs and
+  the label is still the one looked up.
 - **Errors:** not a label, or a record that breaks the rules (wrong name, not a contact link, another relay, cut-off key,
-  over 16 KB, not a record): `INVALID_LINK`; no answer, 429 or a server error: `NETWORK`; names off: `NOT_ALLOWED`.
+  over 16 KB, not a record): `INVALID_LINK`; no answer, 429 or a server error: `NETWORK`; names off: `NOT_ALLOWED`. In
+  `myName` a record the rules refuse (`NameRules.check`) is `Elsewhere` instead; over 16 KB or not a record stays an error.
 - **Logs:** `NAMES` with fixed words (`lookup_found`, `lookup_free`, `lookup_fail_<kind>`, `my_name_<state>`,
-  `requested_set`, `requested_forgotten`), HTTP status as the count. Never a label, name, link or record.
-- **Tests:** `NamesClientTest`, `NameRulesTest`, `SameShortLinkTest`, `NamesEngineTest` (fake host through the harness).
+  `requested_set`, `requested_forgotten`, `requested_seen_active`, `requested_removed`), HTTP status as the count. Never a
+  label, name, link or record.
+- **Tests:** `NamesClientTest`, `NameRulesTest`, `RequestedNameStoreTest`, `SameShortLinkTest`, `NamesEngineTest` (fake
+  host through the harness).
 - **Not verified:** the real HTTPS path against our host (14.4 isn't deployed), and on a device.
 
 ## Fetching the native libraries

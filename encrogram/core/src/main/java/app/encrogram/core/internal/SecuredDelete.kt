@@ -37,19 +37,6 @@ internal enum class ServerCopy {
     }
 }
 
-/** What became of the personal link (P14b) when the profile was to be deleted. */
-internal enum class MyLinkRemoval {
-    /** There was none (or the engine isn't running, so there is no profile to read it from). */
-    NONE,
-    /**
-     * Deleted, and proven gone (D8): our relay answers that it has no such link any more; for a link on a relay we don't
-     * run, the core reported its queue deleted.
-     */
-    DELETED,
-    /** Not proven gone: offline, our relay not answering, refused, or no proof in time. Nothing else may be deleted. */
-    FAILED,
-}
-
 /** Older server copies a past "turn off backup" queued for deletion, when the profile was to be deleted. */
 internal enum class OldCopies {
     /** None queued, or all gone (deleted, already gone, or another phone's and left alone). */
@@ -69,9 +56,10 @@ internal enum class OldCopies {
  * The order of "Delete Secured profile" ([app.encrogram.core.api.SecuredEngine.deleteSecured], product v1, P11), run
  * on the backup thread, where uploads also run, so none can slip in between:
  *
- * 1. the personal link first ([Steps.removeMyLink], review 28 Nov 2026): it carries the user's name and photo on our
- *    relay, and a profile deleted while it stays would leave a door with their name on it that nobody answers. If it
- *    can't be deleted, or our relay doesn't confirm it, stop: nothing else is touched;
+ * 1. the personal link first ([Steps.removeMyLink], [DeleteLinkStep]): it carries the user's name and photo on our
+ *    relay, and a profile deleted while it stays would leave a door with their name on it that nobody answers. When it
+ *    isn't proven gone, stop with [SecuredError.Kind.LINK_NOT_CONFIRMED] and nothing else touched, unless the user chose
+ *    "Delete anyway" (`linkMayStay`): then go on, and the result says the link may stay;
  * 2. older copies a past "turn off backup" couldn't delete ([Steps.removeOldCopies], review 28 Nov 2026): the reset
  *    deletes the list that remembers them, so they go now or the deletion stops, like step 3;
  * 3. with backup on, delete this phone's copy on our server first ([Steps.removeServerCopy], the same delete as
@@ -83,7 +71,8 @@ internal enum class OldCopies {
  * A server copy this phone can't delete for a reason the network won't fix (another phone's copy, or the key that
  * names it is gone for good) doesn't stop the deletion: the phone is wiped and the result says what stayed
  * ([ServerCopy.stayed], the sentences "turn off backup" uses). A Keystore failure that may pass stops it like a network
- * failure, with its own sentence (D5). Pure: the engine supplies the steps, tests supply their own.
+ * failure, with its own sentence (D5). What stayed is kept in two slots, the link's and the backup copies', and a
+ * finished Delete says both ([Stayed]). Pure: the engine supplies the steps, tests supply their own.
  */
 internal class SecuredDelete(private val steps: Steps) {
 
@@ -100,10 +89,14 @@ internal class SecuredDelete(private val steps: Steps) {
         fun reset(done: (SecuredError?) -> Unit)
     }
 
-    /** [done] runs exactly once: null when the profile is gone and nothing stayed behind, else the error. */
-    fun run(done: (SecuredError?) -> Unit) {
-        if (steps.removeMyLink() == MyLinkRemoval.FAILED) {
-            return done(SecuredError(SecuredError.Kind.NETWORK, ErrorMapper.DELETE_MY_LINK_FAILED))
+    /**
+     * [done] runs exactly once: null when the profile is gone and nothing stayed behind, else the error ([linkMayStay]:
+     * the user chose "Delete anyway", so a link not proven gone doesn't stop it).
+     */
+    fun run(linkMayStay: Boolean, done: (SecuredError?) -> Unit) {
+        val linkStayed = when (steps.removeMyLink()) {
+            MyLinkRemoval.NONE, MyLinkRemoval.DELETED -> false
+            MyLinkRemoval.NOT_CONFIRMED -> if (linkMayStay) true else return done(ErrorMapper.linkNotConfirmed())
         }
         val old = steps.removeOldCopies()
         when (old) {
@@ -111,7 +104,8 @@ internal class SecuredDelete(private val steps: Steps) {
             OldCopies.KEY_BUSY -> return done(ErrorMapper.keystoreBusy())
             OldCopies.NONE_LEFT, OldCopies.LEFT_FOR_GOOD -> Unit
         }
-        var stayed: SecuredError? =
+        // The backup copies' slot: the current copy's note wins over the older copies' (one sentence about saved data).
+        var copyStayed: SecuredError? =
             if (old == OldCopies.LEFT_FOR_GOOD) SecuredError(SecuredError.Kind.ENGINE, ErrorMapper.OLD_COPY_STAYED) else null
         if (steps.backupOn()) {
             val copy = steps.removeServerCopy()
@@ -120,11 +114,30 @@ internal class SecuredDelete(private val steps: Steps) {
                     return done(SecuredError(SecuredError.Kind.NETWORK, ErrorMapper.DELETE_SERVER_COPY_FAILED))
                 ServerCopy.KEY_BUSY -> return done(ErrorMapper.keystoreBusy())
                 ServerCopy.NOT_CONFIGURED -> return done(ErrorMapper.notAllowed(ErrorMapper.BACKUP_NOT_CONFIGURED))
-                else -> stayed = copy.stayed() ?: stayed
+                else -> copyStayed = copy.stayed() ?: copyStayed
             }
-            steps.turnOffBackup(stayed)
+            steps.turnOffBackup(copyStayed)
         }
-        val left = stayed
+        val left = Stayed(linkStayed, copyStayed).note()
         steps.reset { error -> done(error ?: left) }
+    }
+}
+
+/**
+ * What a finished Delete left on our server, in two slots so neither hides the other: whether the personal link may
+ * stay ([linkStayed], the user chose "Delete anyway") and the backup copies' note ([copy], [ServerCopy.stayed] or
+ * [ErrorMapper.OLD_COPY_STAYED]).
+ */
+internal class Stayed(private val linkStayed: Boolean, private val copy: SecuredError?) {
+
+    /**
+     * Null when nothing stayed; else one error whose message says each: the copy's note, then a sentence about the link.
+     * The link alone is ENGINE, like [ErrorMapper.OLD_COPY_STAYED]: never NETWORK (a screen may show its own network text
+     * instead of the message) and never LINK_NOT_CONFIRMED (that is a stopped Delete).
+     */
+    fun note(): SecuredError? = when {
+        !linkStayed -> copy
+        copy == null -> SecuredError(SecuredError.Kind.ENGINE, ErrorMapper.MY_LINK_STAYED)
+        else -> SecuredError(copy.kind, copy.message + " " + ErrorMapper.MY_LINK_ALSO_STAYED)
     }
 }

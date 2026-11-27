@@ -3,9 +3,14 @@ package app.encrogram.core.internal
 import app.encrogram.core.api.SecuredError
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** "Delete Secured profile" (P11): the server copy first, nothing touched when that fails, then backup off and the reset. */
+/**
+ * "Delete Secured profile" (P11): the personal link first (stopped when it isn't proven gone, unless the user chose
+ * "Delete anyway"), the server copy next, nothing touched when that fails, then backup off and the reset. What stayed is
+ * said in two slots: the link's and the backup copies'.
+ */
 class SecuredDeleteTest {
 
     private class Steps(
@@ -41,10 +46,10 @@ class SecuredDeleteTest {
         }
     }
 
-    private fun delete(steps: Steps): Pair<Int, SecuredError?> {
+    private fun delete(steps: Steps, linkMayStay: Boolean = false): Pair<Int, SecuredError?> {
         var calls = 0
         var result: SecuredError? = null
-        SecuredDelete(steps).run { calls++; result = it }
+        SecuredDelete(steps).run(linkMayStay) { calls++; result = it }
         return calls to result
     }
 
@@ -57,13 +62,74 @@ class SecuredDeleteTest {
     }
 
     @Test
-    fun aLinkThatCantBeRemovedDeletesNothing() {
-        val s = Steps(on = true, link = MyLinkRemoval.FAILED)
+    fun aLinkNotProvenGoneDeletesNothing() {
+        val s = Steps(on = true, link = MyLinkRemoval.NOT_CONFIRMED)
         val (calls, error) = delete(s)
         assertEquals("only the link step ran", listOf("link"), s.log)
         assertEquals(1, calls)
-        assertEquals(SecuredError.Kind.NETWORK, error!!.kind)
-        assertEquals(ErrorMapper.DELETE_MY_LINK_FAILED, error.message)
+        assertEquals(SecuredError.Kind.LINK_NOT_CONFIRMED, error!!.kind)
+        assertEquals(ErrorMapper.LINK_NOT_CONFIRMED, error.message)
+        assertEquals(ErrorMapper.linkNotConfirmed(), error)
+    }
+
+    @Test
+    fun deleteAnywayGoesOnAndSaysTheLinkMayStay() {
+        for (on in listOf(true, false)) {
+            val s = Steps(on = on, link = MyLinkRemoval.NOT_CONFIRMED)
+            val (calls, error) = delete(s, linkMayStay = true)
+            assertEquals(if (on) listOf("link", "old_copies", "server", "backup_off", "reset") else listOf("link", "old_copies", "reset"), s.log)
+            assertEquals(1, calls)
+            assertEquals(ErrorMapper.MY_LINK_STAYED, error!!.message)
+            // A finished Delete: never the stopped Delete's kind, never NETWORK (a screen may replace that text).
+            assertEquals(SecuredError.Kind.ENGINE, error.kind)
+            assertNull("the backup state hears only about backup copies", s.stayed)
+        }
+    }
+
+    @Test
+    fun deleteAnywayChangesNothingForALinkProvenGoneOrNone() {
+        for (link in listOf(MyLinkRemoval.NONE, MyLinkRemoval.DELETED)) {
+            assertNull(delete(Steps(on = true, link = link), linkMayStay = true).second)
+        }
+    }
+
+    @Test
+    fun deleteAnywayDoesntSkipTheBackupStops() {
+        val s = Steps(on = true, link = MyLinkRemoval.NOT_CONFIRMED, copy = ServerCopy.FAILED)
+        assertEquals(ErrorMapper.DELETE_SERVER_COPY_FAILED, delete(s, linkMayStay = true).second!!.message)
+        assertEquals(listOf("link", "old_copies", "server"), s.log)
+        val old = Steps(on = false, link = MyLinkRemoval.NOT_CONFIRMED, old = OldCopies.KEY_BUSY)
+        assertEquals(ErrorMapper.keystoreBusy(), delete(old, linkMayStay = true).second)
+    }
+
+    @Test
+    fun aLinkAndABackupCopyThatStayedAreBothSaid() {
+        // Before: one slot, so the copy's note hid the link's (or the other way round).
+        val kept = Steps(on = true, copy = ServerCopy.KEPT, link = MyLinkRemoval.NOT_CONFIRMED)
+        val (_, error) = delete(kept, linkMayStay = true)
+        assertEquals(ErrorMapper.SERVER_COPY_KEPT + " " + ErrorMapper.MY_LINK_ALSO_STAYED, error!!.message)
+        assertEquals(SecuredError.Kind.NOT_ALLOWED, error.kind)
+        assertEquals("backup off with the copy's note only", ServerCopy.KEPT.stayed(), kept.stayed)
+
+        val old = delete(Steps(on = false, old = OldCopies.LEFT_FOR_GOOD, link = MyLinkRemoval.NOT_CONFIRMED), linkMayStay = true).second!!
+        assertEquals(ErrorMapper.OLD_COPY_STAYED + " " + ErrorMapper.MY_LINK_ALSO_STAYED, old.message)
+        assertEquals(SecuredError.Kind.ENGINE, old.kind)
+    }
+
+    @Test
+    fun aFailedResetWinsOverTheLinkNote() {
+        val failed = SecuredError(SecuredError.Kind.STORAGE, ErrorMapper.RESET_INCOMPLETE)
+        assertEquals(failed, delete(Steps(on = false, resetError = failed, link = MyLinkRemoval.NOT_CONFIRMED), linkMayStay = true).second)
+    }
+
+    @Test
+    fun whatStayedInTwoSlots() {
+        assertNull(Stayed(false, null).note())
+        assertEquals(ServerCopy.UNREADABLE.stayed(), Stayed(false, ServerCopy.UNREADABLE.stayed()).note())
+        assertEquals(SecuredError(SecuredError.Kind.ENGINE, ErrorMapper.MY_LINK_STAYED), Stayed(true, null).note())
+        val both = Stayed(true, ServerCopy.UNREADABLE.stayed()).note()!!
+        assertEquals(ErrorMapper.SERVER_COPY_UNREACHABLE + " " + ErrorMapper.MY_LINK_ALSO_STAYED, both.message)
+        assertTrue(both.message.endsWith("."))
     }
 
     @Test

@@ -146,13 +146,26 @@ internal object ErrorMapper {
 
     enum class Op { START, PROFILE, INVITE, CONNECT, SEND, LOAD, READ, EDIT, DELETE, REACT, FORWARD, CHAT, VERIFY, OTHER }
 
-    /** A refusal by our own rules or the protocol's (time limits, the reaction set). [message] is a fixed sentence. */
-    /** P14b review: "Delete Secured profile" stops before anything is deleted when the personal link can't be removed. */
-    const val DELETE_MY_LINK_FAILED = "Your link couldn't be removed, so your profile wasn't deleted. Connect to the internet and try again."
+    /**
+     * "Delete Secured profile" stopped before deleting anything else: the personal link couldn't be proven gone from our
+     * relay ([DeleteLinkStep]). The screen offers "Try again" and "Delete anyway".
+     */
+    const val LINK_NOT_CONFIRMED =
+        "Couldn't confirm that your personal link was removed from Encrogram's server, so your profile wasn't deleted. " +
+            "Connect to the internet and try again."
+
+    /** A Delete the user finished with "Delete anyway" while the personal link wasn't proven gone ([Stayed]). */
+    const val MY_LINK_STAYED = "Removed from this phone, but your personal link may still be on Encrogram's server."
+
+    /** The same, after a backup copy's own note ([Stayed]): the second sentence. */
+    const val MY_LINK_ALSO_STAYED = "Your personal link may also still be on Encrogram's server."
+
+    fun linkNotConfirmed(): SecuredError = SecuredError(Kind.LINK_NOT_CONFIRMED, LINK_NOT_CONFIRMED)
 
     /** B7: "Keep messages" takes a number of days from one up, or "forever". */
     const val RETENTION_RANGE = "Choose how long to keep messages: a number of days, or forever."
 
+    /** A refusal by our own rules or the protocol's (time limits, the reaction set). [message] is a fixed sentence. */
     fun notAllowed(message: String): SecuredError = SecuredError(Kind.NOT_ALLOWED, message)
 
     /** Malformed input from the UI (empty, too long, bad page). */
