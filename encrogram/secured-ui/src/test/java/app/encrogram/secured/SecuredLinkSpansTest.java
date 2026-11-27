@@ -51,6 +51,27 @@ public class SecuredLinkSpansTest {
         assertTrue("scheme case", allowed(URLSpan.class, "HTTPS://EXAMPLE.COM"));
     }
 
+    /**
+     * P9: our TL_messageEntityTextUrl (a titled link) becomes Telegram's URLSpanReplacement in every state. It stays only
+     * with a web address; the chat screen's "Open link?" shows that real address (getURL), not the title.
+     */
+    @Test
+    public void ourTitledLinkStaysOnlyWithAWebAddress() {
+        assertTrue(allowed(URLSpanReplacement.class, "https://example.com/docs"));
+        assertTrue(allowed(URLSpanReplacement.class, "http://example.com"));
+        assertFalse("Telegram's email entity", allowed(URLSpanReplacement.class, "mailto:someone@example.com"));
+        assertFalse(allowed(URLSpanReplacement.class, "javascript:alert(1)"));
+        assertFalse(allowed(URLSpanReplacement.class, "tg://resolve?domain=durov"));
+        assertFalse(allowed(URLSpanReplacement.class, null));
+    }
+
+    /** P9: inline code is restyled to a plain monospace TextStyleSpan; Telegram's pressable URLSpanMono never stays. */
+    @Test
+    public void codeIsStyleNotAPressableSpan() {
+        assertTrue(allowed(TextStyleSpan.class, null));
+        assertFalse(allowed(URLSpanMono.class, null));
+    }
+
     @Test
     public void nonWebAddressesAreRefusedEvenOnAllowedClasses() {
         assertFalse(allowed(URLSpan.class, "tg://resolve?domain=durov"));
@@ -71,7 +92,6 @@ public class SecuredLinkSpansTest {
         assertFalse(allowed(URLSpanNoUnderline.class, web));
         assertFalse(allowed(URLSpanUserMention.class, web));
         assertFalse(allowed(URLSpanBotCommand.class, web));
-        assertFalse("text url shows one address and opens another", allowed(URLSpanReplacement.class, web));
         assertFalse(allowed(FormattedDateSpan.class, web));
         assertFalse("tap to copy", allowed(URLSpanMono.class, null));
         assertFalse("Telegram emoji documents", allowed(AnimatedEmojiSpan.class, null));
