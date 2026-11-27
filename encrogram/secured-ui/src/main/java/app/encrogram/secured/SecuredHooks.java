@@ -20,6 +20,7 @@ import androidx.annotation.NonNull;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.EncrogramHooks;
+import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.SharedConfig;
 import org.telegram.messenger.UserConfig;
 import org.telegram.tgnet.ConnectionsManager;
@@ -367,6 +368,38 @@ final class SecuredHooks implements EncrogramHooks.Hooks {
         if (push != null) {
             debugLog("push released");
             push.run();   // Telegram's initPushServices, now unheld
+        }
+        ensureBackgroundDelivery();   // also when nothing was held; wrapChats and externalActionClosed both come through here
+    }
+
+    private boolean backgroundDeliveryDone;   // UI thread only
+
+    /**
+     * P4b: Telegram's own "Background connection" setting, switched on once for a signed-in user.
+     * Why: our build has no working Firebase config, so Telegram's FCM pushes never arrive, and Telegram's network
+     * pauses a few seconds after its last screen pauses. With the setting on, tgnet keeps its own push session
+     * (token type 7, no Google involved) and wakes on updatesTooLong. This relies on Secured's foreground service
+     * keeping the process alive. The user's own toggle wins: once the "pushConnection" key exists, we never touch it.
+     * Never runs with no Telegram account or while Telegram is asleep, so the L3 rule (no Telegram network without
+     * an account) is untouched. UI thread. Never throws.
+     */
+    private void ensureBackgroundDelivery() {
+        try {
+            if (backgroundDeliveryDone || !accountActivated() || telegramAsleep()) return;
+            backgroundDeliveryDone = true;
+            // Global notification prefs = account 0's file, the same one Telegram's toggle and isPushConnectionEnabled read.
+            final android.content.SharedPreferences prefs = MessagesController.getGlobalNotificationsSettings();
+            if (prefs.contains("pushConnection")) return;   // the user's choice, on or off
+            prefs.edit().putBoolean("pushConnection", true).apply();
+            for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                if (UserConfig.getInstance(a).isClientActivated()) {
+                    // Safe before the account's config loaded: the native call only stores the flag when it has no datacenter yet.
+                    ConnectionsManager.getInstance(a).setPushConnectionEnabled(true);
+                }
+            }
+            debugLog("background connection on");
+        } catch (Throwable t) {
+            fail("backgroundDelivery", t);
         }
     }
 
