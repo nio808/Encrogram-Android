@@ -323,6 +323,38 @@ interface SecuredEngine {
     /** Rejects a request quietly: the sender isn't told. */
     fun rejectRequest(requestId: Long, callback: SecuredCallback<Unit>) = notYet(callback)
 
+    // ---- @names, route A ([SecuredNames], research/names.md section 3) -------------------------------------------
+    // A name is a public record on our own web host that points at a personal link on our relay. Lookups are one
+    // HTTPS GET to that host from the engine's network side: never a relay, never Telegram. Off ([namesEnabled]
+    // false) when the build has no names host or suffix; every entry point is then hidden.
+
+    /** True when this build has a names host and suffix. Cheap; never contacts a server. */
+    fun namesEnabled(): Boolean = false
+
+    /** The suffix of full names in this build (`label.<suffix>`), or null when names are off. Never contacts a server. */
+    fun namesSuffix(): String? = null
+
+    /**
+     * Looks up what the user typed ([SecuredNames.label]) on our names host. The record must carry exactly that full
+     * name and point at a contact link that [checkLink] approves (our relay); anything else fails closed.
+     * Errors: not a name, or a record that breaks the rules: INVALID_LINK; names off: NOT_ALLOWED; no answer: NETWORK.
+     * Not found is not an error: [NameLookup.Free].
+     */
+    fun lookUpName(input: String, callback: SecuredCallback<NameLookup>) = notYet(callback)
+
+    /**
+     * Your `@name` ([MyName]): the label this phone asked for ([setRequestedName]), checked against the public record
+     * and your personal link. [MyName.Off], [MyName.NoLink] and [MyName.None] never contact a server. No answer from
+     * the names host: NETWORK.
+     */
+    fun myName(callback: SecuredCallback<MyName>) = notYet(callback)
+
+    /**
+     * Remembers [label] (a [SecuredNames.label]) as the name you asked for, or forgets it (null). Local only: in v1 the
+     * request itself goes to Encrogram by mail. Not a valid label: INVALID_LINK. Deleted with the Secured profile.
+     */
+    fun setRequestedName(label: String?, callback: SecuredCallback<Unit>) = notYet(callback)
+
     // ---- Message retention (B7) -------------------------------------------------------------------------------
 
     /** Days after which messages are deleted on this phone (the core's chat item TTL), or null to keep them all. */
