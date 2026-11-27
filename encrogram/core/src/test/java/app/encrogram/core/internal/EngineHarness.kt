@@ -77,6 +77,7 @@ internal class EngineHarness(
 
     fun startRunning() {
         engine.addListener(listener)
+        awaitIdle()   // addListener's first call lands before start (SecuredEngine.addListener)
         engine.start()
         awaitIdle()
         assertEquals(EngineState.RUNNING, engine.state())

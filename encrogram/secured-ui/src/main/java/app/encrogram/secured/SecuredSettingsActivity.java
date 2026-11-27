@@ -209,7 +209,7 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
                     if (!wiped) {
                         if (destroyed) return;
                         if (((SecuredResult.Err) result).getError().getKind() == SecuredError.Kind.LINK_NOT_CONFIRMED) {
-                            confirmLinkMayStay(c);   // nothing was deleted: the user picks again or deletes anyway
+                            confirmLinkMayStay(c);   // the profile wasn't deleted: the user picks again or deletes anyway
                         } else {
                             toast(c.getString(R.string.secsafe_delete_failed, why));
                         }
