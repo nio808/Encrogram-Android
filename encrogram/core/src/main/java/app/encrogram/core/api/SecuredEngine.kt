@@ -267,7 +267,62 @@ interface SecuredEngine {
 
     /** False while the phone has no usable network; screens then say "Waiting for network…" like Telegram's. */
     fun isOnline(): Boolean = true
+
+    // ---- safety (product v1, research/product-readiness-v1.md A4, A6) --------------------------------------------
+    // One-to-one "block" is ChatAction.Delete(notifyContact = false): SimpleX has no user ids, so a deleted contact
+    // can't reach you again without a new invite. Groups use the core's own member block and moderator reports.
+
+    /**
+     * Groups: hides ([blocked] = true) or shows again this member's messages on this phone only. Other members still see
+     * them, and the member isn't told. Their messages arrive as [SecuredMessage.blockedSender] rows. Not for moderators
+     * and up (the core refuses: NOT_ALLOWED) and not for yourself.
+     */
+    fun blockMemberForMe(chatId: Long, memberId: Long, blocked: Boolean, callback: SecuredCallback<Unit>) = notYet(callback)
+
+    /**
+     * Groups, moderators and up: hides ([blocked] = true) or shows again this member's messages for every member
+     * ("blocked by admin"). Their new messages stop reaching others. Else NOT_ALLOWED.
+     */
+    fun blockMemberForAll(chatId: Long, memberId: Long, blocked: Boolean, callback: SecuredCallback<Unit>) = notYet(callback)
+
+    /**
+     * Groups: reports someone else's message to the group's moderators, admins and owners only. The report travels
+     * end-to-end encrypted like any message; Encrogram and the relays can't read it. [comment] may be empty (up to 1024
+     * characters). Your own messages, service rows and Saved Messages: NOT_ALLOWED.
+     */
+    fun reportMessage(chatId: Long, messageId: Long, reason: ReportReason, comment: String, callback: SecuredCallback<Unit>) =
+        notYet(callback)
+
+    /**
+     * Settings, "Delete Secured profile": deletes the backup copy on our server (when backup is on; a failure stops here
+     * with NETWORK, nothing deleted), then everything [resetSecured] deletes. Ends in [EngineState.NEEDS_PROFILE].
+     * Contacts aren't told; their chats with you stop working. Telegram's files are never touched. Can't be undone.
+     */
+    fun deleteSecured(callback: SecuredCallback<Unit>) = notYet(callback)
 }
+
+/** Why a message is reported (SimpleX's report reasons; the wire names are spam, content, community, profile, other). */
+enum class ReportReason { SPAM, ILLEGAL_CONTENT, COMMUNITY_RULES, PROFILE, OTHER }
+
+/**
+ * A message as the core's own markdown parser reads it (SimpleX formattedText). [text] is what to show: the markers are
+ * gone (`*bold*` shows as "bold"). [spans] style ranges of [text], UTF-16 offsets, start inclusive, end exclusive,
+ * never overlapping and in order. User content: never logged.
+ */
+data class FormattedText(val text: String, val spans: List<TextSpan>) {
+    override fun toString() = "FormattedText(${spans.size} spans)"
+}
+
+/**
+ * [url] is set for [TextStyle.LINK] only: the real address. A titled link ("[docs](https://…)") shows its title in
+ * [FormattedText.text] and keeps the address here; the UI must show this address before opening it.
+ */
+data class TextSpan @JvmOverloads constructor(val start: Int, val end: Int, val style: TextStyle, val url: String? = null) {
+    override fun toString() = "TextSpan($start-$end, $style)"
+}
+
+/** Styles Secured shows. SimpleX's colours, small text and commands show as plain text; mentions use [SecuredMessage.mentions]. */
+enum class TextStyle { BOLD, ITALIC, STRIKE, CODE, SECRET, LINK }
 
 /** Groups start here so their chat ids never collide with contacts (small positive) or Saved Messages (-1). */
 const val GROUP_CHAT_ID_BASE: Long = 1L shl 40
@@ -331,6 +386,10 @@ data class GroupMember @JvmOverloads constructor(
     val foreignRelay: Boolean = false,
     /** Their profile photo, untrusted: decode with bounds. */
     val avatar: MediaPreview? = null,
+    /** You hid this member's messages on this phone ([SecuredEngine.blockMemberForMe]). */
+    val blockedByMe: Boolean = false,
+    /** A moderator hid this member's messages for everyone ([SecuredEngine.blockMemberForAll]). */
+    val blockedByAdmin: Boolean = false,
 )
 
 /** A service row. [memberName] is who it is about (null when it is you or the group itself). */
@@ -492,6 +551,18 @@ data class SecuredMessage @JvmOverloads constructor(
     val mentionsMe: Boolean = false,
     /** Received and not yet read when this copy was made (the core's rcvNew, not history): the chat opens at the first one, under "Unread messages". */
     val unread: Boolean = false,
+    /**
+     * The text as the core's markdown parser read it, or null when it has no formatting (show [text] as it is).
+     * For captions too. Never set for deleted messages or service rows.
+     */
+    val formatted: FormattedText? = null,
+    /**
+     * Groups: a member's report about another message, shown only to moderators and up. [text] is the reporter's comment
+     * (may be empty); [replyTo] quotes the reported message.
+     */
+    val report: ReportReason? = null,
+    /** Groups: the sender is blocked (by you, or by an admin for everyone). The UI shows a collapsed row, not the text. */
+    val blockedSender: Boolean = false,
 ) {
     /** Ids and status only: text and quotes are user content and must never reach a log. */
     override fun toString() = "SecuredMessage($chatId/$messageId, $status${media?.let { ", $it" } ?: ""})"
