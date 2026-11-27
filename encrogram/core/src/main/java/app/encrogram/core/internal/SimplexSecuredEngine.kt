@@ -1042,6 +1042,33 @@ internal class SimplexSecuredEngine internal constructor(
 
     override fun mediaRetentionDays(): Int? = media.retentionDays()
 
+    /** B7, "Keep messages": the core's chat item TTL for this profile ([Retention]). */
+    override fun messageRetentionDays(callback: SecuredCallback<Int?>) = post(callback) {
+        if (!ensureRunning(callback)) return@post
+        when (val r = send(Retention.getCommand(userId))) {
+            is CoreReply.Result ->
+                if (r.type == "chatItemTTL") ok(callback, Retention.daysOf(r.body)) else err(callback, unexpected(r))
+            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.CHAT))
+            CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
+        }
+    }
+
+    /** B7: a shorter time deletes what is already older at once (the core expires inside the command). */
+    override fun setMessageRetentionDays(days: Int?, callback: SecuredCallback<Unit>) = post(callback) {
+        if (!Retention.valid(days)) return@post err(callback, ErrorMapper.notAllowed(ErrorMapper.RETENTION_RANGE))
+        if (!ensureRunning(callback)) return@post
+        when (val r = send(Retention.setCommand(userId, days))) {
+            is CoreReply.Result -> {
+                if (r.type != "cmdOk") return@post err(callback, unexpected(r))
+                SecuredLog.i(Ev.CHAT_ACTION, "retention")
+                ok(callback, Unit)
+                refreshChats(notify = true)   // older messages may be gone from every chat
+            }
+            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.CHAT))
+            CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
+        }
+    }
+
     /** Saved at once; while running, what is already older goes now (and its shown messages are sent again). */
     override fun setMediaRetention(days: Int?, callback: SecuredCallback<Unit>) = post(callback) {
         media.setRetentionDays(days)?.let { return@post err(callback, it) }
@@ -1754,6 +1781,8 @@ internal class SimplexSecuredEngine internal constructor(
             lastError = ErrorMapper.backupErrorText(meta.error),
             running = false,
             otherPhone = meta.otherPhone,
+            sizeBytes = meta.sizeBytes,
+            tooLarge = meta.error == BackupStore.TOO_LARGE,
         )
     }
 
@@ -2136,12 +2165,15 @@ internal class SimplexSecuredEngine internal constructor(
                 backupStore.update {
                     it.copy(
                         lastBackupMs = ex.createdAtMs, error = null, failures = 0, otherPhone = false, unconditional = false,
-                        urgent = it.urgent && stillOwed,
+                        urgent = it.urgent && stillOwed, sizeBytes = sealed.size.toLong(),
                     )
                 }
             }
             SecuredLog.i(Ev.BACKUP_UPLOADED, count = sealed.size / 1024)
-            publishBackupState { it.copy(running = false, lastBackupMs = ex.createdAtMs, lastError = null, otherPhone = false) }
+            publishBackupState {
+                it.copy(running = false, lastBackupMs = ex.createdAtMs, lastError = null, otherPhone = false,
+                    sizeBytes = sealed.size.toLong(), tooLarge = false)   // B7: the size the warning compares with the limit
+            }
             callback?.let { ok(it, Unit) }
             endAttempt()
         } catch (e: BackupClient.HttpFailure) {
@@ -2171,7 +2203,10 @@ internal class SimplexSecuredEngine internal constructor(
      */
     private fun failAttempt(callback: SecuredCallback<Unit>?, error: SecuredError, code: String?, manual: Boolean) {
         if (code != null) backupStore.update { it.copy(dirty = true, error = code, failures = if (manual) it.failures else it.failures + 1) }
-        publishBackupState { it.copy(running = false, lastError = if (code != null) ErrorMapper.backupErrorText(code) else it.lastError) }
+        publishBackupState {
+            it.copy(running = false, lastError = if (code != null) ErrorMapper.backupErrorText(code) else it.lastError,
+                tooLarge = if (code != null) code == BackupStore.TOO_LARGE else it.tooLarge)   // B7: stopped for size
+        }
         callback?.let { err(it, error) }
         endAttempt()
     }

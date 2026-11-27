@@ -143,6 +143,9 @@ internal object ErrorMapper {
     enum class Op { START, PROFILE, INVITE, CONNECT, SEND, LOAD, READ, EDIT, DELETE, REACT, FORWARD, CHAT, VERIFY, OTHER }
 
     /** A refusal by our own rules or the protocol's (time limits, the reaction set). [message] is a fixed sentence. */
+    /** B7: "Keep messages" takes a number of days from one up, or "forever". */
+    const val RETENTION_RANGE = "Choose how long to keep messages: a number of days, or forever."
+
     fun notAllowed(message: String): SecuredError = SecuredError(Kind.NOT_ALLOWED, message)
 
     /** Malformed input from the UI (empty, too long, bad page). */
