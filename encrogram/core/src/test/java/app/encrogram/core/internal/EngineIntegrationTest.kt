@@ -49,7 +49,10 @@ class EngineIntegrationTest {
     fun startReachesRunningOnlyAfterTheConfigurationIsReadBack() {
         h.startRunning()
 
-        assertEquals(listOf(EngineState.STARTING, EngineState.RUNNING), h.listener.states.filter { it != EngineState.NOT_STARTED })
+        // The first call after addListener reads the live state, so STARTING may be heard twice (SecuredEngine.addListener).
+        val states = h.listener.states.filter { it != EngineState.NOT_STARTED }
+        val heard = states.filterIndexed { i, s -> i == 0 || s != states[i - 1] }
+        assertEquals(listOf(EngineState.STARTING, EngineState.RUNNING), heard)
         assertEquals(listOf(5L), h.engine.chats().map { it.chatId })
         // Fail closed: network set and read back, operators off, chat started, our servers set and read back, then the list.
         val order = listOf("/_network {", "/network", "/_operators [", "/_start", "/_servers 1 [", "/_get chats 1").map { cmd ->

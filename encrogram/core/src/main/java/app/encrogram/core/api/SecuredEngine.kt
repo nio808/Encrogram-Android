@@ -23,6 +23,11 @@ interface SecuredEngine {
 
     fun state(): EngineState
 
+    /**
+     * Adds [listener] and then tells it the current state on the main thread. That first call reads the state when it
+     * runs, so a listener added while the engine is changing state may hear the same state twice in a row, never an
+     * older one after a newer one. Treat [SecuredListener.onStateChanged] as "the state is now", not "it just changed".
+     */
     fun addListener(listener: SecuredListener)
     fun removeListener(listener: SecuredListener)
 
