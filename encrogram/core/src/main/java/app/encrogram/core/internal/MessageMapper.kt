@@ -69,7 +69,7 @@ internal object MessageMapper {
         if (item.text.isEmpty() && file != null && MediaMapper.kindOf(item) == MediaKind.FILE) {
             return MediaMapper.displayName(file.name)
         }
-        return item.formatted?.text ?: item.text   // as it shows: no markdown markers in the list
+        return item.formatted?.textWithSecretsHidden() ?: item.text   // as it shows: no markers, secrets hidden
     }
 
     /** The media kind of an item shown as a row's last message; null for text, deleted items and a null item. */

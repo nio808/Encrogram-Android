@@ -351,6 +351,22 @@ enum class ReportReason { SPAM, ILLEGAL_CONTENT, COMMUNITY_RULES, PROFILE, OTHER
  * never overlapping and in order. User content: never logged.
  */
 data class FormattedText(val text: String, val spans: List<TextSpan>) {
+    /**
+     * [text] with every secret run drawn as "▒" (whitespace kept): for one-line places that can't reveal on tap, such
+     * as chat-list previews and quotes. Each UTF-16 unit is replaced, so no half of an emoji survives.
+     */
+    fun textWithSecretsHidden(): String {
+        if (spans.none { it.style == TextStyle.SECRET }) return text
+        val b = StringBuilder(text)
+        for (span in spans) {
+            if (span.style != TextStyle.SECRET) continue
+            for (i in span.start.coerceAtLeast(0) until span.end.coerceAtMost(b.length)) {
+                if (!b[i].isWhitespace()) b.setCharAt(i, '\u2592')
+            }
+        }
+        return b.toString()
+    }
+
     override fun toString() = "FormattedText(${spans.size} spans)"
 }
 

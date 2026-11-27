@@ -3604,7 +3604,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         if (m.getMedia() != null && m.getText().isEmpty() && getContext() != null) {
             return MediaText.kind(getContext(), m.getMedia().getKind());
         }
-        return m.getDisplayText();
+        return m.getFormatted() != null ? m.getFormatted().textWithSecretsHidden() : m.getText();   // one line: secrets stay hidden
     }
 
     private static long senderKey(SecuredMessage m) {

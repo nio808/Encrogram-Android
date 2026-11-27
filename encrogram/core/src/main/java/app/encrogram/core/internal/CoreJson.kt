@@ -1195,9 +1195,9 @@ internal object CoreJson {
         val author = if (group) q.optJSONObject("chatDir")?.optJSONObject("groupMember")?.str("memberId")?.ifEmpty { null } else null
         val shared = if (group) q.str("sharedMsgId")?.ifEmpty { null } else null
         val content = q.optJSONObject("content")
-        // A quote shows its text as the core read it (markers removed, link titles shown, P8): quotes are plain lines.
+        // A quote shows its text as the core read it (markers removed, link titles shown, secrets hidden, P8): one plain line.
         val raw = content?.str("text").orEmpty()
-        val shown = if (raw.isEmpty()) raw else FormattedTextParser.parse(q.optJSONArray("formattedText"), raw)?.text ?: raw
+        val shown = if (raw.isEmpty()) raw else FormattedTextParser.parse(q.optJSONArray("formattedText"), raw)?.textWithSecretsHidden() ?: raw
         return CoreQuote(itemId, shown, outgoing, author, shared, tagOf(content))
     }
 
