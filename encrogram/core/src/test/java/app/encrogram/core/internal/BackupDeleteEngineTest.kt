@@ -155,6 +155,20 @@ class BackupDeleteEngineTest {
     }
 
     @Test
+    fun aDeleteQueueTheKeystoreCannotOpenJustNowStopsTheDelete() {
+        // D5: an unreadable queue is not an empty one; Delete going on would forget the old copies it holds.
+        start()
+        assertTrue(store.addPendingDelete(OLD_ID, "\"tag-1\""))
+        box.openFailure = java.security.ProviderException("keystore")
+
+        assertEquals(ErrorMapper.keystoreBusy(), deleteProfile().error())
+        assertTrue(server.calls.isEmpty())
+        assertEquals(EngineState.RUNNING, h.engine.state())
+        box.openFailure = null
+        assertEquals("still queued", listOf(OLD_ID), store.pendingDeletes())
+    }
+
+    @Test
     fun turningBackupOffWithAKeyTheKeystoreCannotReadJustNowChangesNothing() {
         start(keys = WELL_FORMED)
         val a = Answer<Unit>()
@@ -214,8 +228,12 @@ internal class FakeBackupServer : BackupServer {
     }
 }
 
-/** A box that seals nothing: the JVM has no Android Keystore. Test files only. */
+/** A box that seals nothing: the JVM has no Android Keystore. Test files only. [openFailure]: what open throws, when set. */
 internal class PlainBox : BackupStore.Box {
+    @Volatile var openFailure: Exception? = null
     override fun seal(plain: ByteArray): ByteArray = plain.copyOf()
-    override fun open(sealed: ByteArray): ByteArray = sealed.copyOf()
+    override fun open(sealed: ByteArray): ByteArray {
+        openFailure?.let { throw it }
+        return sealed.copyOf()
+    }
 }

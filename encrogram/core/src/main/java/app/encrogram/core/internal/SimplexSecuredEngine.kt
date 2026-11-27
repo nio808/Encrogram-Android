@@ -2417,7 +2417,10 @@ internal class SimplexSecuredEngine internal constructor(
      * kept. The current backup's id is never deleted. Stops at the first network failure; the next attempt tries again.
      */
     private fun retryPendingDeletes(): OldCopies {
-        val entries = backupStore.pendingDeleteEntries()
+        val queue = backupStore.deleteQueue()
+        // D5: a queue the Keystore can't open just now isn't an empty one: Delete waits rather than forget old copies.
+        if (queue.busy) return OldCopies.KEY_BUSY
+        val entries = queue.entries
         if (entries.isEmpty()) return OldCopies.NONE_LEFT
         val client = backupClient ?: return OldCopies.LEFT_FOR_GOOD
         var left = false
