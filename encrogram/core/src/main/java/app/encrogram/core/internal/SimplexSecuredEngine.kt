@@ -145,6 +145,8 @@ internal class SimplexSecuredEngine internal constructor(
     @Volatile private var chatSnapshot: List<ChatSummary> = emptyList()
     /** Contact requests waiting for the user, newest first, as of the last chat list load ([publishRequests]). */
     @Volatile private var requestSnapshot: List<ContactRequest> = emptyList()
+    /** Requests announced as new ([announceRequest]) and not yet answered: each is announced once. Engine thread. */
+    private val announcedRequests = HashSet<Long>()
     /** [System.nanoTime] when the state last became STARTING (engine thread). */
     private var startingAtNs = 0L
 
@@ -820,10 +822,22 @@ internal class SimplexSecuredEngine internal constructor(
 
     /** Engine thread: the requests as of the last list load; listeners hear of every change. */
     private fun publishRequests(requests: List<ContactRequest>) {
+        announcedRequests.retainAll(requests.mapTo(HashSet()) { it.requestId })
         if (requests == requestSnapshot) return
         requestSnapshot = requests
         SecuredLog.i(Ev.EVENT, "contact_requests", requests.size)
         tellListeners { it.onContactRequestsChanged() }
+    }
+
+    /**
+     * D12: a receivedContactRequest's [requestId], told to listeners as new when the last list load didn't have it, once.
+     * A repeat of a listed request (it came again with a new name or photo) isn't news, nor are the requests a start
+     * finds waiting (they come with the list, never as this event). Runs before the event's list reload. Engine thread.
+     */
+    private fun announceRequest(requestId: Long?) {
+        if (requestId == null || requestSnapshot.any { it.requestId == requestId } || !announcedRequests.add(requestId)) return
+        SecuredLog.i(Ev.EVENT, "contact_request_new")
+        tellListeners { it.onContactRequestReceived(requestId) }
     }
 
     override fun sendText(chatId: Long, text: String, callback: SecuredCallback<SecuredMessage>) =
@@ -4442,6 +4456,13 @@ internal class SimplexSecuredEngine internal constructor(
                 }
                 // File states and progress: onMessageChanged / onMediaProgress only, never a new message or notification.
                 in MediaCoordinator.EVENTS -> media.onEvent(reply.type, reply.body)
+                // P14b: a request arrived, or came again with a new name or photo: the list load reads it. D12: a new
+                // one is announced first, while the last list still tells it apart from a repeat.
+                "receivedContactRequest" -> {
+                    SecuredLog.i(Ev.EVENT, reply.type)
+                    announceRequest(AddressJson.receivedRequestId(reply.body))
+                    refreshSoon()
+                }
                 in CHAT_LIST_EVENTS -> {
                     SecuredLog.i(Ev.EVENT, reply.type)
                     refreshSoon()
@@ -5321,8 +5342,7 @@ internal class SimplexSecuredEngine internal constructor(
         val CHAT_LIST_EVENTS = setOf(
             "contactConnecting", "contactConnected", "contactSndReady", "contactUpdated", "contactDeletedByContact",
             "contactAnotherClient", "contactDisabled", "contactRatchetSync", "acceptingContactRequest",
-            // P14b: a request arrived (or came again with a new name or photo): the list load reads it.
-            "receivedContactRequest",
+            // receivedContactRequest reloads the list too, from its own branch (it may announce a new request first, D12).
             "chatInfoUpdated", "chatCleared",
             "receivedGroupInvitation", "userJoinedGroup", "joinedGroupMember", "joinedGroupMemberConnecting",
             "connectedToGroupMember", "memberAcceptedByOther", "acceptingGroupJoinRequestMember", "memberRole",

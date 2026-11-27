@@ -8,7 +8,7 @@ package app.encrogram.core.background
 internal class NotifyBurst {
     private var pending = false
 
-    /** A message arrived. True when this one starts a burst, so the caller must schedule a flush after [WINDOW_MS]. */
+    /** A message (or a contact request, D12) arrived. True when this one starts a burst, so the caller must schedule a flush after [WINDOW_MS]. */
     @Synchronized fun onMessage(): Boolean {
         if (pending) return false
         pending = true

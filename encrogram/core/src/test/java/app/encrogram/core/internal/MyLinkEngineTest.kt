@@ -46,13 +46,18 @@ class MyLinkEngineTest {
     private val core get() = h.core
     private val logs = CopyOnWriteArrayList<String>()
 
-    /** Counts onContactRequestsChanged, with the thread each came on. */
+    /** Counts onContactRequestsChanged, with the thread each came on, and the requests announced as new (D12). */
     private class Requests : SecuredListener {
         val changes = AtomicInteger()
         val threads = CopyOnWriteArrayList<String>()
+        val announced = CopyOnWriteArrayList<Long>()
         override fun onContactRequestsChanged() {
             threads.add(Thread.currentThread().name)
             changes.incrementAndGet()
+        }
+        override fun onContactRequestReceived(requestId: Long) {
+            threads.add(Thread.currentThread().name)
+            announced.add(requestId)
         }
     }
 
@@ -251,6 +256,47 @@ class MyLinkEngineTest {
         assertEquals(listOf(5L), h.engine.chats().map { it.chatId })
         assertTrue(requests.changes.get() > before)
         assertTrue("never accepted on its own", core.sent("/_accept").isEmpty())
+    }
+
+    @Test
+    fun aNewRequestIsAnnouncedOnceForTheNotification() {
+        // D12: the background counts it in the one combined notification; a repeat with a new name is not news.
+        start()
+        core.chats = chats(bob, row(requestContact(9, 7, "Eve")))
+        core.push(MyLinkSamples.received(9, 7, "Eve"))
+        h.awaitIdle()
+        assertEquals(listOf(7L), requests.announced)
+        core.chats = chats(bob, row(requestContact(9, 7, "Eve Two")))
+        core.push(MyLinkSamples.received(9, 7, "Eve Two"))
+        h.awaitIdle()
+        assertEquals(listOf(7L), requests.announced)
+        assertEquals(setOf("test-main"), requests.threads.toSet())
+        assertTrue("names never reach a log line", logs.none { it.contains("Eve") })
+
+        // Rejected, then a new request (a new id) from someone: announced.
+        core.prefix("/_reject ") {
+            core.chats = chats(bob)
+            result("contactRequestRejected")
+        }
+        answer<Unit> { h.engine.rejectRequest(7, it) }.value()
+        core.chats = chats(bob, row(requestContact(10, 8, "Eve")))
+        core.push(MyLinkSamples.received(10, 8, "Eve"))
+        h.awaitIdle()
+        assertEquals(listOf(7L, 8L), requests.announced)
+    }
+
+    @Test
+    fun requestsWaitingAtStartAreNeverAnnounced() {
+        core.chats = chats(bob, row(requestContact(9, 7, "Eve")))
+        start()
+        assertEquals(listOf(7L), h.engine.contactRequests().map { it.requestId })
+        core.push(MyLinkSamples.received(9, 7, "Eve"))
+        h.awaitIdle()
+        assertTrue(requests.announced.isEmpty())
+        // An event with no readable id announces nothing either.
+        core.push("""{"result":{"type":"receivedContactRequest","user":$USER,"contactRequest":{}}}""")
+        h.awaitIdle()
+        assertTrue(requests.announced.isEmpty())
     }
 
     @Test

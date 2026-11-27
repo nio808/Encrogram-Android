@@ -147,6 +147,13 @@ internal object AddressJson {
         return byId.values.sortedWith(compareByDescending<ContactRequest> { it.receivedAtMs }.thenByDescending { it.requestId })
     }
 
+    /**
+     * `receivedContactRequest` body {user, contactRequest: UserContactRequest, chat_} (Controller.hs:945) -> its
+     * contactRequestId, the id [requests] lists it by. Nothing else of it is read: the profile is the requester's.
+     */
+    fun receivedRequestId(body: JSONObject): Long? =
+        body.optJSONObject("contactRequest")?.optLong("contactRequestId", 0L)?.takeIf { it > 0L }
+
     /** [row]: the Contact or UserContactRequest (both have localDisplayName and createdAt), [profile] its LocalProfile. */
     private fun request(id: Long, row: JSONObject, profile: JSONObject?): ContactRequest? {
         if (id <= 0L) return null
