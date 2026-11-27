@@ -41,6 +41,7 @@ public class EncrogramApplication extends ApplicationLoader {
         // Before Telegram reads its cached language packs: our app name must not come back as "Telegram".
         BrandStrings.stripCachedPacks();
         SecuredUi.install(this, EngineBootstrap::create);
+        SecuredUi.setReportAddress(BuildConfig.SECURED_ABUSE_EMAIL);
         SecuredBackground.install(this, SecuredUi::engine, new NotificationConfig(
                 R.drawable.notification, Color.parseColor("#4A4FD6"), this::openChatIntent));
         try {

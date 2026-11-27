@@ -23,6 +23,7 @@ import org.telegram.ui.Cells.TextSettingsCell;
 import org.telegram.ui.Components.AvatarDrawable;
 import org.telegram.ui.Components.BulletinFactory;
 import org.telegram.ui.Components.LayoutHelper;
+import org.telegram.ui.Components.RadialProgressView;
 
 import app.encrogram.core.api.MediaPreview;
 import app.encrogram.core.api.MediaStorage;
@@ -43,6 +44,7 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
     private String error;
     private boolean photoBusy;
     private boolean deleting;
+    private AlertDialog deleteProgress;   // D8: shown from the final Delete until the engine answers, on every outcome
     private MediaPreview shownPreview;
     private Bitmap shownBitmap;
     private String storageText;   // null while loading
@@ -137,6 +139,13 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
         licences.setOnClickListener(v -> presentFragment(new SecuredLicencesActivity()));
         content.addView(licences);
 
+        if (SecuredAbuseSheet.available()) {   // opens the user's mail app; hidden while the build has no report address
+            final TextSettingsCell feedback = new TextSettingsCell(c, rp);
+            feedback.setText(c.getString(R.string.secabuse_feedback_row), true);
+            feedback.setOnClickListener(v -> SecuredAbuseSheet.showFeedback(this));
+            content.addView(feedback);
+        }
+
         final TextSettingsCell version = new TextSettingsCell(c, rp);
         version.setTextAndValue(c.getString(R.string.secsafe_set_version), versionText(c), false);
         content.addView(version);
@@ -165,7 +174,7 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
 
     /** Step one: what is deleted. Step two: a second "Delete". Then the engine; on success back to the Secured list. */
     private void confirmDeleteProfile(Context c) {
-        if (engine == null) return;
+        if (engine == null || deleting) return;   // a run is already going: the row does nothing
         final AlertDialog.Builder first = new AlertDialog.Builder(c, SecuredResourcesProvider.get());
         first.setTitle(c.getString(R.string.secsafe_delete_title));
         first.setMessage(c.getString(R.string.secsafe_delete_text));
@@ -185,12 +194,13 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
         dialog.redPositive();
     }
 
+    /** D8: the whole run is one pair, {@link #beginDelete} then {@link #endDelete}, so no path leaves the dialog up or the row locked. */
     private void deleteProfile(Context c) {
         if (engine == null || deleting) return;
-        deleting = true;
+        beginDelete(c);
         try {
             engine.deleteSecured(result -> ui(() -> {
-                deleting = false;
+                endDelete();
                 // P11: an error can still mean the profile is gone (only a copy on the server stayed, and the message
                 // says so). The engine's state decides, not the error: NEEDS_PROFILE means this phone is wiped.
                 final boolean wiped = engine.state() == app.encrogram.core.api.EngineState.NEEDS_PROFILE;
@@ -209,9 +219,61 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
                 if (!destroyed) finishFragment();   // the list below sees NEEDS_PROFILE and shows profile creation
             }));
         } catch (Throwable t) {
-            deleting = false;
+            endDelete();
             toast(c.getString(R.string.secsafe_delete_failed, c.getString(R.string.sec_bk_err_unknown)));
         }
+    }
+
+    /** Locks the row and shows "Deleting... this can take up to a minute". Not cancelable: Back does nothing until it ends. */
+    private void beginDelete(Context c) {
+        deleting = true;
+        if (destroyed || getParentActivity() == null) return;
+        final LinearLayout row = new LinearLayout(c);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(24), dp(8), dp(24), dp(8));
+        final RadialProgressView spinner = new RadialProgressView(c, SecuredResourcesProvider.get());
+        spinner.setSize(dp(28));
+        spinner.setProgressColor(SecuredResourcesProvider.accentFill());
+        row.addView(spinner, LayoutHelper.createLinear(40, 40, 0, 0, 16, 0));
+        row.addView(Kit.text(c, c.getString(R.string.secsafe_deleting_text), 15, Kit.color(Theme.key_dialogTextBlack), false),
+                LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
+        final AlertDialog.Builder b = new AlertDialog.Builder(c, SecuredResourcesProvider.get());
+        b.setTitle(c.getString(R.string.secsafe_deleting_title));
+        b.setView(row);
+        final AlertDialog d = b.create();
+        d.setCanCancel(false);
+        d.setCancelable(false);
+        d.setCanceledOnTouchOutside(false);
+        deleteProgress = d;
+        Kit.show(this, d);
+    }
+
+    /** Safe to call more than once and from any outcome. */
+    private void endDelete() {
+        deleting = false;
+        final AlertDialog d = deleteProgress;
+        deleteProgress = null;
+        if (d != null) {
+            try {
+                d.dismiss();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    @Override
+    public void onFragmentDestroy() {
+        // Normally the engine's answer ends the run; if the screen goes first, the dialog must not outlive it.
+        final AlertDialog d = deleteProgress;
+        deleteProgress = null;
+        if (d != null) {
+            try {
+                d.dismiss();
+            } catch (Throwable ignored) {
+            }
+        }
+        super.onFragmentDestroy();
     }
 
     // ---- profile photo ---------------------------------------------------------------------------------------

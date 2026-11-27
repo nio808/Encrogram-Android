@@ -394,6 +394,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         @Override
         public void onChatsChanged() {
             updateHeader();
+            refreshIfBlockChanged();   // D2: the chat list changed after a block or unblock (also covers a split-screen tablet)
         }
 
         @Override
@@ -2630,6 +2631,11 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         options.addIf(groupChat && !m.getOutgoing() && m.getEvent() == null && !deleted && m.getReport() == null && !m.getBlockedSender() && ready && !notes,
                 org.telegram.messenger.R.drawable.msg_report, getContext().getString(R.string.secsafe_report_title),
                 () -> SecuredReportSheet.show(this, engine, chatId, m.getMessageId()));
+        // Play's user-content rule: a report the developer can act on, in every chat (1:1 too). Opens the user's mail app.
+        options.addIf(SecuredAbuseSheet.available() && !m.getOutgoing() && m.getEvent() == null && !deleted && m.getReport() == null && !m.getBlockedSender() && !notes,
+                org.telegram.messenger.R.drawable.msg_report, getContext().getString(R.string.secabuse_report_row),
+                () -> SecuredAbuseSheet.showForMessage(this, m.getFormatted(), m.getText(), !m.getText().isEmpty(),
+                        m.getSender() != null ? m.getSender().getDisplayName() : name));
         options.add(org.telegram.messenger.R.drawable.msg_select, tg(org.telegram.messenger.R.string.Select), () -> toggleSelection(m));
         options.add(org.telegram.messenger.R.drawable.msg_delete, tg(org.telegram.messenger.R.string.Delete), true, () -> confirmDelete(Collections.singletonList(m)));
         options.addIf(!deleted && m.getEvent() == null && !notes, org.telegram.messenger.R.drawable.msg_info, getContext().getString(R.string.sec_r2i_details_title),
@@ -2749,6 +2755,65 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         clearSelection();
         messages.clear();
         messages.addAll(page);
+    }
+
+    // ---- D2: a block or unblock changes rows that are already loaded --------------------------------------------
+
+    /** The block counter this chat last caught up with; {@link SecuredUi#markBlockChanged} moves it on. */
+    private int seenBlockEpoch = SecuredUi.blockEpoch();
+
+    /**
+     * A member was blocked or unblocked in group info: their rows, and other people's quotes of them, are stale in the
+     * loaded window until the next page load. One explicit flag (the epoch), consumed here on resume and on the
+     * engine's chat-changed signal. Not while a search shows its results: it is tried again at the next resume.
+     */
+    private void refreshIfBlockChanged() {
+        final int now = SecuredUi.blockEpoch();
+        if (now == seenBlockEpoch || destroyed || engine == null || !groupChat) return;
+        if (!initialLoaded || messages.isEmpty()) {   // nothing loaded yet (the first load reads fresh) or nothing to refresh
+            seenBlockEpoch = now;
+            return;
+        }
+        if (resultsShown()) return;
+        seenBlockEpoch = now;
+        refreshLoadedRows();
+    }
+
+    /**
+     * Re-reads the loaded window in place: same window, same scroll position, flags untouched. The page is centred on the
+     * oldest loaded id (a cursor we know exists) and is twice as long as the window, so it covers it; only messages that
+     * are already loaded are replaced. A newly blocked sender's media is closed and forgotten as when it is deleted.
+     */
+    private void refreshLoadedRows() {
+        final int ep = epoch;
+        final int want = Math.min(500, messages.size() * 2 + 2);
+        try {
+            engine.messages(chatId, new MessagePage(want, null, null, messages.get(0).getMessageId(), null), result -> {
+                if (destroyed || ep != epoch || resultsShown() || !(result instanceof SecuredResult.Ok)) return;
+                final List<SecuredMessage> page = ((SecuredResult.Ok<List<SecuredMessage>>) result).getValue();
+                boolean changed = false;
+                for (SecuredMessage fresh : page) {
+                    final int idx = indexOf(fresh.getMessageId());
+                    if (idx < 0) continue;
+                    final SecuredMessage old = messages.get(idx);
+                    if (old.equals(fresh)) continue;
+                    if (old.getMedia() != null && fresh.getBlockedSender() && !old.getBlockedSender()) {
+                        SecuredMediaViewer.closeFor(chatId, java.util.Collections.singletonList(fresh.getMessageId()));
+                        if (bitmaps != null) bitmaps.forget(chatId, fresh.getMessageId());
+                        if (audio != null && audio.isCurrent(chatId, fresh.getMessageId())) audio.release();
+                    }
+                    messages.set(idx, fresh);
+                    if (replyingTo != null && replyingTo.getMessageId() == fresh.getMessageId()) {
+                        if (SecuredMessageMapper.isCollapsed(fresh)) cancelStrip();
+                        else replyingTo = fresh;
+                    }
+                    changed = true;
+                }
+                if (changed) rebuildRows(false);
+            });
+        } catch (Throwable ignored) {
+            // The next resume or chat change tries again only if another block happens; the rows stay as they were.
+        }
     }
 
     private void loadNewest() {
@@ -3871,6 +3936,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         Kit.reassertSecure(getParentActivity());
         AndroidUtilities.requestAdjustResize(getParentActivity(), classGuid);
         if (engine != null) engine.markRead(chatId);
+        refreshIfBlockChanged();   // D2: back from group info after a block or unblock
         SecuredBackground.setOpenChat(chatId);
         SecuredBackground.clearChat(chatId);
         updateHeader();

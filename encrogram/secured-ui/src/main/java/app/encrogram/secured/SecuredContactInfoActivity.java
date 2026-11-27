@@ -46,7 +46,7 @@ import app.encrogram.core.api.SecuredResult;
 final class SecuredContactInfoActivity extends SecuredGroupScreen {
 
     private static final int T_PROFILE = 0, T_SHADOW = 1, T_ACTION = 2, T_CHECK = 3, T_INFO = 4;
-    private static final int A_SECURITY = 1, A_MUTE = 2, A_DISAPPEAR = 3, A_CLEAR = 4, A_DELETE = 5, A_BLOCK = 6;
+    private static final int A_SECURITY = 1, A_MUTE = 2, A_DISAPPEAR = 3, A_CLEAR = 4, A_DELETE = 5, A_BLOCK = 6, A_REPORT = 7;
 
     private static final class Row {
         final int type, id;
@@ -128,6 +128,7 @@ final class SecuredContactInfoActivity extends SecuredGroupScreen {
         rows.add(new Row(T_ACTION, A_DISAPPEAR));
         rows.add(new Row(T_SHADOW, 0));
         rows.add(new Row(T_ACTION, A_CLEAR));
+        if (SecuredAbuseSheet.available()) rows.add(new Row(T_ACTION, A_REPORT));
         rows.add(new Row(T_ACTION, A_BLOCK));
         rows.add(new Row(T_ACTION, A_DELETE));
         rows.add(new Row(T_INFO, 0));
@@ -168,6 +169,9 @@ final class SecuredContactInfoActivity extends SecuredGroupScreen {
                 break;
             case A_BLOCK:
                 confirmBlockAndDelete();
+                break;
+            case A_REPORT:
+                SecuredAbuseSheet.showForChat(this, false, name());
                 break;
             default:
                 break;
@@ -384,6 +388,9 @@ final class SecuredContactInfoActivity extends SecuredGroupScreen {
                             cell.setTextAndValueAndIcon(c.getString(R.string.sec_r2i_disappearing),
                                     ttlLabel(c, summary != null ? summary.getDisappearingTtlSeconds() : null),
                                     org.telegram.messenger.R.drawable.msg_autodelete, nextIsRow);
+                            cell.setColors(Theme.key_windowBackgroundWhiteGrayIcon, Theme.key_windowBackgroundWhiteBlackText);
+                        } else if (r.id == A_REPORT) {
+                            cell.setTextAndIcon(c.getString(R.string.secabuse_report_row), org.telegram.messenger.R.drawable.msg_report, nextIsRow);
                             cell.setColors(Theme.key_windowBackgroundWhiteGrayIcon, Theme.key_windowBackgroundWhiteBlackText);
                         } else {
                             cell.setTextAndIcon(c.getString(r.id == A_CLEAR ? R.string.sec_r2i_clear : r.id == A_BLOCK ? R.string.secsafe_block_delete : R.string.sec_r2i_delete),

@@ -137,6 +137,8 @@ android {
         buildConfigField 'String', 'SECURED_XFTP_SERVER', q((localProps.getProperty('SECURED_XFTP_SERVER') ?: '').trim())
         // Where encrypted 12-word backups go (public, from encrogram/secured.properties).
         buildConfigField 'String', 'SECURED_BACKUP_URL', q((securedProps.getProperty('SECURED_BACKUP_BASE_URL') ?: '').trim())
+        // Where "Report to Encrogram" and "Send feedback" open the mail app (public; empty hides them).
+        buildConfigField 'String', 'SECURED_ABUSE_EMAIL', q((securedProps.getProperty('SECURED_ABUSE_EMAIL') ?: '').trim())
     }
 
     buildTypes {

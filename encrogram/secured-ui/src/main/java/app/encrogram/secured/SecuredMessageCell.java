@@ -7,6 +7,7 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeProvider;
 
 import org.telegram.messenger.LocaleController;
+import org.telegram.messenger.MessageObject;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.Cells.ChatMessageCell;
 import org.telegram.messenger.ChatMessageSharedResources;
@@ -42,7 +43,7 @@ final class SecuredMessageCell extends ChatMessageCell {
     @Override
     public AccessibilityNodeProvider getAccessibilityNodeProvider() {
         final AccessibilityNodeProvider base = super.getAccessibilityNodeProvider();
-        if (base == null || status == null) return base;
+        if (base == null) return base;   // always wrapped: incoming messages need their secret text hidden too (D1)
         return new AccessibilityNodeProvider() {
             @Override
             public AccessibilityNodeInfo createAccessibilityNodeInfo(int virtualViewId) {
@@ -71,6 +72,38 @@ final class SecuredMessageCell extends ChatMessageCell {
     }
 
     private void fix(AccessibilityNodeInfo info) {
+        final CharSequence text = info.getText();
+        if (text == null) return;
+        final CharSequence hidden = hideSecrets(text);
+        if (hidden != text) {
+            info.setText(hidden);
+            if (status == null) return;
+        }
+        fixStatus(info);
+    }
+
+    /**
+     * D1: the bubble draws a secret run as a spoiler, but the cell's spoken text carries it in clear. Reuses the media
+     * cell's mask (spoiler spans of the mapper's text, one character for one) and blanks it in the spoken line.
+     */
+    private CharSequence hideSecrets(CharSequence spoken) {
+        final MessageObject mo = getMessageObject();
+        final CharSequence original = mo != null ? mo.messageText : null;
+        if (original == null || original.length() == 0) return spoken;
+        final String o = original.toString();
+        final String masked = SecuredMediaCell.maskSecrets(original).toString();
+        if (o.equals(masked)) return spoken;   // no secret run in this message
+        final String hidden = SecuredSpokenText.hide(spoken.toString(), o, masked);
+        if (hidden == null) return getContext().getString(R.string.secabuse_a11y_hidden);   // fail closed
+        if (hidden.equals(spoken.toString())) return spoken;
+        final SpannableStringBuilder out = new SpannableStringBuilder(spoken);   // same length: other spans (links) stay
+        for (int i = 0; i < hidden.length(); i++) {
+            if (hidden.charAt(i) != out.charAt(i)) out.replace(i, i + 1, String.valueOf(hidden.charAt(i)));
+        }
+        return out;
+    }
+
+    private void fixStatus(AccessibilityNodeInfo info) {
         final CharSequence text = info.getText();
         if (text == null) return;
         final SpannableStringBuilder out = new SpannableStringBuilder(text);
