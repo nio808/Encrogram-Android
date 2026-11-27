@@ -289,16 +289,28 @@ class SafetyEngineTest {
         assertFalse(logs.any { it.contains("pills") })
     }
 
-    @Test
-    fun aReportNeverReachesAMemberThroughAReactionEither() {
-        startAs("member")
+    /** A chatItemReaction event on report row 21 (a reaction is the one changed-row path without its own gate). */
+    private fun reactionOnAReport() {
         val row = item(21, report("x"), from = carol, quoted = quote(10, "buy pills", from = bobHidden))
         core.push("""{"result":{"type":"chatItemReaction","user":${FakeCore.USER},"added":true,"reaction":{
             "chatInfo":${SafetySamples.chatInfo(info)},"chatReaction":{"chatDir":{"type":"groupRcv","groupMember":$carol},
             "chatItem":$row,"sentAt":"2026-11-08T10:00:00Z","reaction":{"type":"emoji","emoji":"👍"}}}}}""")
         h.awaitIdle()
+    }
+
+    @Test
+    fun aReportNeverReachesAMemberThroughAReactionEither() {
+        startAs("member")
+        reactionOnAReport()
         assertFalse(h.listener.log.any { it.startsWith("changed:") })
         assertTrue(h.listener.received.isEmpty())
+    }
+
+    @Test
+    fun aReactionOnAReportStillReachesAModerator() {
+        startAs("moderator")
+        reactionOnAReport()
+        assertTrue(h.listener.log.contains("changed:21"))
     }
 
     @Test
