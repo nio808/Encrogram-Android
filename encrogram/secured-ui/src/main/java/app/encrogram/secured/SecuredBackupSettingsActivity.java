@@ -120,7 +120,10 @@ final class SecuredBackupSettingsActivity extends SecuredBackupScreen {
         showStep(title, lp(last, 12), lp(size, 12), lp(error, 8), lp(now, nowShown ? 20 : 0), lp(show, 12), lp(off, 12));
     }
 
-    /** B7: size of the last saved copy against the limit; a calm warning from 70 %; a plain "stopped" once refused. */
+    /**
+     * B7: silent while there is room (wallet wording: no sizes or dates in the normal state); a calm warning from 70 %
+     * of the limit; a plain "only up to <date>" once a backup was refused for size.
+     */
     private static TextView sizeNote(Context c, BackupState s) {
         final String limit = AndroidUtilities.formatFileSize(s.getLimitBytes());
         final Long at = s.getLastBackupMs();
@@ -129,15 +132,11 @@ final class SecuredBackupSettingsActivity extends SecuredBackupScreen {
         if (s.getOtherPhone()) {
             // Restored elsewhere: this phone's numbers say nothing about the account now.
         } else if (s.getTooLarge()) {
-            sb.append(c.getString(at != null ? R.string.seckeep_stopped_when : R.string.seckeep_stopped_never, limit, at != null ? when(c, at) : ""));
+            sb.append(at != null ? c.getString(R.string.seckeep_stopped_when, limit, when(c, at))
+                    : c.getString(R.string.seckeep_stopped_never, limit));
             sb.append("\n\n").append(c.getString(R.string.seckeep_stopped_todo));
-        } else if (bytes != null) {
-            final String used = AndroidUtilities.formatFileSize(bytes);
-            sb.append(at != null ? c.getString(R.string.seckeep_size_line_when, used, limit, when(c, at))
-                    : c.getString(R.string.seckeep_size_line, used, limit));
-            if (s.getLimitBytes() > 0 && bytes >= s.getLimitBytes() * 7 / 10) {
-                sb.append("\n\n").append(c.getString(R.string.seckeep_near_full));
-            }
+        } else if (bytes != null && s.getLimitBytes() > 0 && bytes >= s.getLimitBytes() * 7 / 10) {
+            sb.append(c.getString(R.string.seckeep_near_full, AndroidUtilities.formatFileSize(bytes), limit));
         }
         final TextView t = para(c, sb.toString());
         t.setVisibility(sb.length() == 0 ? View.GONE : View.VISIBLE);
