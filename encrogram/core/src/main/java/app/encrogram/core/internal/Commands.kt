@@ -485,6 +485,58 @@ internal object Commands {
         return "/_connect $userId $fullLink" + if (shortLink != null) " $shortLink" else ""
     }
 
+    // ---- Personal link and contact requests (product v1, P14b). Sources: simplex-chat v7.1.4 (the shipped core). ----
+
+    /**
+     * APICreateMyAddress (`/_address <userId>`, Commands.hs:7017; handler :2487-2511) -> `userContactLinkCreated
+     * {connLinkContact {connFullLink, connShortLink?}}` (Controller.hs:920). Makes the address queue and its short link
+     * (`https://<relay>/a#<key>?p=..&c=..`) on our relay. One per user: a second one fails with errorStore
+     * duplicateContactLink before anything is made (:2488-2491). No server and no pq_ratchet: as the official app.
+     */
+    fun createMyAddress(userId: Long): String = "/_address $userId"
+
+    /**
+     * APIShowMyAddress (`/_show_address <userId>`, :7021; handler :2527-2528) -> `userContactLink {contactLink}`
+     * (Controller.hs:884); none: errorStore userContactLinkNotFound. Local only.
+     */
+    fun showMyAddress(userId: Long): String = "/_show_address $userId"
+
+    /**
+     * APIDeleteMyAddress (`/_delete_address <userId>`, :7019; handler :2514-2524) -> `userContactLinkDeleted`
+     * (Controller.hs:921). The address queue goes asynchronously (deleteAgentConnectionAsync): the link stops working.
+     * Requests already received stay (contact_requests.user_contact_link_id ON DELETE SET NULL) and can still be
+     * accepted (APIAcceptContact's "address was deleted" branch, :1472-1476). None: errorStore userContactLinkNotFound.
+     */
+    fun deleteMyAddress(userId: Long): String = "/_delete_address $userId"
+
+    /**
+     * APISetAddressSettings (`/_address_settings <userId> <AddressSettings json>`, :7027; handler :2547-2558) ->
+     * `userContactLinkUpdated {contactLink}` (Controller.hs:885). [settings] is the WHOLE AddressSettings (the core
+     * replaces it): build it with [AddressJson.manualSettings]. With short link data set it rewrites the link's data on
+     * the relay first (setMyAddressData, :2557), so it reaches the network.
+     */
+    fun setAddressSettings(userId: Long, settings: JSONObject): String = "/_address_settings $userId " + asciiJson(settings.toString())
+
+    /**
+     * APIAcceptContact (`/_accept incognito=off <contactRequestId>`, :6786, incognitoOnOffP :7111; handler :1465-1503)
+     * -> `acceptingContactRequest {contact}` (Controller.hs:922). Joins the sender's queue and sends our profile
+     * (acceptContact, Internal.hs:990-1020), so it reaches the network. Never incognito.
+     */
+    fun acceptContact(contactRequestId: Long): String {
+        require(contactRequestId > 0) { "request id" }
+        return "/_accept incognito=off $contactRequestId"
+    }
+
+    /**
+     * APIRejectContact (`/_reject <contactRequestId> notify=off`, :6787; handler :1504-1521) -> `contactRequestRejected`
+     * (Controller.hs:886). Quiet: with notify off nothing is sent to the sender (simplexmq Agent.hs:1772-1776 sends a
+     * reply only with a reason); the request, its contact and the agent's invitation are deleted on this phone.
+     */
+    fun rejectContact(contactRequestId: Long): String {
+        require(contactRequestId > 0) { "request id" }
+        return "/_reject $contactRequestId notify=off"
+    }
+
     // ---- Safety: member block and reports (product v1, P11). Sources: reference/simplex-chat at 7.0.0.12. ----------
 
     /**

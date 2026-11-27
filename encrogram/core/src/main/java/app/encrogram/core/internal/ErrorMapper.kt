@@ -76,6 +76,40 @@ internal object ErrorMapper {
     const val REPORT_NO_RECIPIENTS = "This group has no admins or moderators who can receive reports right now."
     const val CANT_FORWARD = "This message can't be forwarded."
 
+    // ---- personal link and contact requests (product v1, P14b) ----
+    const val MY_LINK_EXISTS = "You already have a personal link. Delete it first to make a new one."
+    /** The core made the link on a server we don't run: deleted at once, never handed out. */
+    const val MY_LINK_ELSEWHERE = "Your personal link wasn't made on Encrogram's server, so it was deleted. Try again."
+    /** The stored link isn't on our relay (not one this app made): never handed out. */
+    const val MY_LINK_NOT_OURS = "Your personal link isn't on Encrogram's server, so it can't be shared. Delete it and make a new one."
+    /** The link was set to accept people automatically and couldn't be switched back: never handed out like that. */
+    const val MY_LINK_AUTO_ACCEPT = "Your personal link couldn't be set to wait for your approval. Check your internet connection and try again."
+    const val REQUEST_GONE = "This request is no longer available."
+    /**
+     * Accepting failed on the private-routing proxy: with smp-proxy=unknown only a queue on a relay not in our list is
+     * reached through a proxy (Commands.NETWORK_CONFIG), and our relays don't forward to others.
+     */
+    const val REQUEST_FOREIGN = "This person uses a server Encrogram doesn't use, so their request can't be accepted."
+    /** Our request to someone's personal link is still waiting: not sent again (the core would repeat it). */
+    const val REQUEST_SENT = "You already sent a request to this person. They appear in your chats once they accept."
+
+    /** A failure of the personal link's commands: one already there is NOT_ALLOWED, the rest as any command. */
+    fun fromMyLink(e: CoreError): SecuredError =
+        if (e.type == "errorStore" && e.detail == "duplicateContactLink") notAllowed(MY_LINK_EXISTS) else fromCore(e, Op.OTHER)
+
+    fun requestGone(): SecuredError = SecuredError(Kind.ENGINE, REQUEST_GONE)
+
+    /** A failure to accept or reject a request ([REQUEST_GONE], [REQUEST_FOREIGN]), else as any command. */
+    fun fromRequest(e: CoreError): SecuredError = when {
+        e.type == "errorStore" && e.detail in REQUEST_GONE_ERRORS -> requestGone()
+        e.type == "errorAgent" && (e.detail == "PROXY" || (e.detail == "SMP" && e.subDetail == "PROXY")) ->
+            SecuredError(Kind.UNAPPROVED_RELAY, REQUEST_FOREIGN)
+        else -> fromCore(e, Op.OTHER)
+    }
+
+    /** StoreError tags of a request (or its contact) that is gone (Store/Shared.hs:96, SEContactNotFound). */
+    private val REQUEST_GONE_ERRORS = setOf("contactRequestNotFound", "contactNotFound")
+
     // ---- "Delete Secured profile" (product v1, P11) ----
     /** The server copy couldn't be deleted: nothing else was deleted either. */
     const val DELETE_SERVER_COPY_FAILED =
@@ -266,6 +300,10 @@ internal object ErrorMapper {
         // request does). Never sent twice: the admin's core would add us twice (Subscriber.hs:1607, review #3).
         "groupLink.connectingProhibit", "groupLink.connectingConfirmReconnect" -> SecuredError(Kind.INVALID_LINK, ALREADY_JOINING)
         "groupLink.noRelays", "groupLink.updateRequired" -> notAllowed(UNSUPPORTED_GROUP_LINK)
+        // Our request to this personal link is still waiting (CAPConnectingConfirmReconnect, Controller.hs:1191-1197).
+        // The core would send it again (connectionPlanProceed, :1245), and a quietly rejected request would come back
+        // as a new one each time: sent once only (P14b).
+        "contactAddress.connectingConfirmReconnect" -> SecuredError(Kind.INVALID_LINK, REQUEST_SENT)
         else -> null
     }
 
@@ -397,7 +435,7 @@ internal object ErrorMapper {
     /** A `connectionPlan` reply means the engine refused to proceed with this link. */
     fun fromConnectionPlan(planTag: String): SecuredError = when (planTag) {
         "invitationLink.ownLink", "contactAddress.ownLink" -> ownLink()
-        "invitationLink.connecting", "contactAddress.connectingProhibit", "contactAddress.connectingConfirmReconnect" ->
+        "invitationLink.connecting", "contactAddress.connectingProhibit" ->
             SecuredError(Kind.INVALID_LINK, "You're already connecting with this contact.")
         "invitationLink.known", "contactAddress.known", "contactAddress.contactViaAddress" ->
             SecuredError(Kind.INVALID_LINK, "You're already connected with this contact.")
