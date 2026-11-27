@@ -42,6 +42,7 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
 
     private String error;
     private boolean photoBusy;
+    private boolean deleting;
     private MediaPreview shownPreview;
     private Bitmap shownBitmap;
     private String storageText;   // null while loading
@@ -104,6 +105,95 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
         diag.setText(c.getString(R.string.sec_r2d_row), false);
         diag.setOnClickListener(v -> presentFragment(new SecuredDiagnosticsActivity()));
         content.addView(diag);
+
+        addAbout(c, rp);
+    }
+
+    // ---- terms, licences, version, delete profile -------------------------------------------------------------
+
+    private void addAbout(Context c, Theme.ResourcesProvider rp) {
+        final HeaderCell h = new HeaderCell(c, rp);
+        h.setText(c.getString(R.string.secsafe_set_about));
+        content.addView(h);
+
+        final TextSettingsCell terms = new TextSettingsCell(c, rp);
+        terms.setText(c.getString(R.string.secsafe_set_terms), true);
+        terms.setOnClickListener(v -> SecuredTermsSheet.showReadOnly(this));
+        content.addView(terms);
+
+        final TextSettingsCell licences = new TextSettingsCell(c, rp);
+        licences.setText(c.getString(R.string.secsafe_set_licences), true);
+        licences.setOnClickListener(v -> presentFragment(new SecuredLicencesActivity()));
+        content.addView(licences);
+
+        final TextSettingsCell version = new TextSettingsCell(c, rp);
+        version.setTextAndValue(c.getString(R.string.secsafe_set_version), versionText(c), false);
+        content.addView(version);
+
+        final TextInfoPrivacyCell gap = new TextInfoPrivacyCell(c, rp);
+        gap.setText("");
+        content.addView(gap);
+
+        final TextSettingsCell delete = new TextSettingsCell(c, rp);
+        delete.setText(c.getString(R.string.secsafe_delete_row), false);
+        delete.setTextColor(Kit.color(Theme.key_text_RedBold));
+        delete.setOnClickListener(v -> confirmDeleteProfile(c));
+        content.addView(delete);
+    }
+
+    /** Version name and code of our own package, read from the package manager (no Telegram call). */
+    private static String versionText(Context c) {
+        try {
+            final android.content.pm.PackageInfo info = c.getPackageManager().getPackageInfo(c.getPackageName(), 0);
+            final long code = android.os.Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
+            return c.getString(R.string.secsafe_version_value, info.versionName != null ? info.versionName : "", code);
+        } catch (Throwable t) {
+            return c.getString(R.string.sec_r2s_unknown);
+        }
+    }
+
+    /** Step one: what is deleted. Step two: a second "Delete". Then the engine; on success back to the Secured list. */
+    private void confirmDeleteProfile(Context c) {
+        if (engine == null) return;
+        final AlertDialog.Builder first = new AlertDialog.Builder(c, SecuredResourcesProvider.get());
+        first.setTitle(c.getString(R.string.secsafe_delete_title));
+        first.setMessage(c.getString(R.string.secsafe_delete_text));
+        first.setNegativeButton(c.getString(R.string.sec_bs_cancel), null);
+        first.setPositiveButton(c.getString(R.string.secsafe_delete_continue), (d, w) -> {
+            final AlertDialog.Builder second = new AlertDialog.Builder(c, SecuredResourcesProvider.get());
+            second.setTitle(c.getString(R.string.secsafe_delete_confirm_title));
+            second.setMessage(c.getString(R.string.secsafe_delete_confirm_text));
+            second.setNegativeButton(c.getString(R.string.sec_bs_cancel), null);
+            second.setPositiveButton(c.getString(R.string.secsafe_delete_confirm), (d2, w2) -> deleteProfile(c));
+            final AlertDialog dialog2 = second.create();
+            Kit.show(this, dialog2);
+            dialog2.redPositive();
+        });
+        final AlertDialog dialog = first.create();
+        Kit.show(this, dialog);
+        dialog.redPositive();
+    }
+
+    private void deleteProfile(Context c) {
+        if (engine == null || deleting) return;
+        deleting = true;
+        try {
+            engine.deleteSecured(result -> ui(() -> {
+                deleting = false;
+                if (result instanceof SecuredResult.Err) {
+                    if (!destroyed) toast(c.getString(R.string.secsafe_delete_failed, errorText(c, ((SecuredResult.Err) result).getError())));
+                    return;
+                }
+                // The UI's own per-profile traces go with the data, as after "Reset Secured".
+                SecuredBackupUi.forget(c);
+                SecuredEmojiPanel.forgetRecents(c);
+                SecuredUi.clearDrafts();
+                if (!destroyed) finishFragment();   // the list below sees NEEDS_PROFILE and shows profile creation
+            }));
+        } catch (Throwable t) {
+            deleting = false;
+            toast(c.getString(R.string.secsafe_delete_failed, c.getString(R.string.sec_bk_err_unknown)));
+        }
     }
 
     // ---- profile photo ---------------------------------------------------------------------------------------
