@@ -317,7 +317,8 @@ internal data class CoreQuote(
     /**
      * The quoted message is a blocked member's ([SafetyJson.blockedByMe] or [SafetyJson.blockedByAdmin] on the quote's
      * chatDir.groupMember, the flags [CoreItem.blockedSender] reads). [text], [shownText] and [msgContentType] are then
-     * empty, as a blocked row's are: the UI words the quote as that row does.
+     * empty, as a blocked row's are: the UI words the quote as that row does. Never set on a report's quote, which keeps
+     * the reported message for the moderators it reaches (D13).
      */
     val blockedSender: Boolean = false,
 )
@@ -815,7 +816,8 @@ internal object CoreJson {
                 FileStatusMapper.cappedStatus(StatusMapper.map(statusTag, outgoing, status?.str("sndProgress"), group), file, outgoing),
             unread = !local && !outgoing && statusTag == "rcvNew" && !history && !blocked && report == null,
             msgContentType = tagOf(msgContent),
-            quote = if (hidden) null else parseQuote(item.optJSONObject("quotedItem")),
+            // A report quotes what it reports, for the moderators it reaches ([ReportRows]): evidence, kept (D13).
+            quote = if (hidden) null else parseQuote(item.optJSONObject("quotedItem"), evidence = report != null),
             edited = meta.optBoolean("itemEdited", false),
             deleted = deleted,
             editable = !hidden && meta.optBoolean("editable", false),
@@ -1245,8 +1247,12 @@ internal object CoreJson {
      * now (toGroupQuote joins group_members, Store/Messages.hs:2349-2384). So a quote of a blocked member's message carries
      * none of it while the block lasts, exactly like their own rows ([SafetyJson.blockOf]); its raw text isn't kept for
      * [GroupRules.markOwnHistory] either, since their rows never are, and the quote then simply stays someone else's.
+     *
+     * [evidence]: the quote is a report's (D13), the message a member reported. Reports reach moderators and up only
+     * ([ReportRows.visibleTo], on pages and events alike), and they need the reported text to judge it, so a blocked
+     * member's message is kept there and read like any other quote. Every other quote of it stays blank.
      */
-    private fun parseQuote(q: JSONObject?): CoreQuote? {
+    private fun parseQuote(q: JSONObject?, evidence: Boolean = false): CoreQuote? {
         if (q == null) return null
         val itemId = if (present(q, "itemId")) q.optLong("itemId") else null
         val dir = tagOf(q.opt("chatDir"))
@@ -1259,7 +1265,7 @@ internal object CoreJson {
         val member = if (group) q.optJSONObject("chatDir")?.optJSONObject("groupMember") else null
         val author = member?.str("memberId")?.ifEmpty { null }
         val shared = if (group) q.str("sharedMsgId")?.ifEmpty { null } else null
-        if (SafetyJson.blockedByMe(member) || SafetyJson.blockedByAdmin(member)) {
+        if (!evidence && (SafetyJson.blockedByMe(member) || SafetyJson.blockedByAdmin(member))) {
             return CoreQuote(itemId, "", outgoing, author, shared, msgContentType = null, shownText = "", blockedSender = true)
         }
         val content = q.optJSONObject("content")

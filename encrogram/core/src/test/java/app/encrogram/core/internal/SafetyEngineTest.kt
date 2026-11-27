@@ -271,6 +271,37 @@ class SafetyEngineTest {
     }
 
     @Test
+    fun aReportShowsModeratorsTheBlockedMembersMessageItReports() {
+        // D13: the report keeps its evidence; an ordinary reply quoting the same message still doesn't.
+        startAs("moderator")
+        val eve = SafetySamples.member(8, "Eve")
+        val evidence = quote(10, "buy pills", from = bobHidden)
+        core.push(newItems(aChatItem(info, item(23, report("selling", "content"), from = eve, quoted = evidence), scope = true)))
+        core.push(newItems(aChatItem(info, item(24, text("agree"), from = eve, quoted = evidence))))
+        h.awaitIdle()
+        val (r, reply) = h.listener.received.toList()
+        assertEquals(23L, r.messageId)
+        assertFalse(r.replyTo!!.blockedSender)
+        assertEquals("buy pills", r.replyTo!!.text)
+        assertEquals(24L, reply.messageId)
+        assertTrue(reply.replyTo!!.blockedSender)
+        assertEquals("", reply.replyTo!!.text)
+        assertFalse(logs.any { it.contains("pills") })
+    }
+
+    @Test
+    fun aReportNeverReachesAMemberThroughAReactionEither() {
+        startAs("member")
+        val row = item(21, report("x"), from = carol, quoted = quote(10, "buy pills", from = bobHidden))
+        core.push("""{"result":{"type":"chatItemReaction","user":${FakeCore.USER},"added":true,"reaction":{
+            "chatInfo":${SafetySamples.chatInfo(info)},"chatReaction":{"chatDir":{"type":"groupRcv","groupMember":$carol},
+            "chatItem":$row,"sentAt":"2026-11-08T10:00:00Z","reaction":{"type":"emoji","emoji":"👍"}}}}}""")
+        h.awaitIdle()
+        assertFalse(h.listener.log.any { it.startsWith("changed:") })
+        assertTrue(h.listener.received.isEmpty())
+    }
+
+    @Test
     fun aReportRowIsNeverRepliedToReactedToOrForwarded() {
         startAs("moderator")
         core.exact("/_get chat #3 around=20 count=1", apiChat(info, item(20, report("selling"), from = bob, quoted = quote(10, "buy pills"))))

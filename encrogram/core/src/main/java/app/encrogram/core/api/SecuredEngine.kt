@@ -646,7 +646,8 @@ data class SecuredMessage @JvmOverloads constructor(
 /**
  * [mediaKind]: the quoted message carries media (the UI shows "Photo"... when [text] is empty). [blockedSender]: groups,
  * the quoted message is a blocked member's ([SecuredMessage.blockedSender]); [text] is then empty and [mediaKind] null,
- * and the UI shows the wording of a blocked member's row, never their content.
+ * and the UI shows the wording of a blocked member's row, never their content. A report's quote (moderators only) is
+ * never marked: it shows the reported message as evidence.
  */
 data class QuotePreview @JvmOverloads constructor(
     val messageId: Long?,

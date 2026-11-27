@@ -4930,8 +4930,9 @@ internal class SimplexSecuredEngine internal constructor(
         }
     }
 
+    /** [items] as changed rows, to the open chat. A report only where we may see it ([ReportRows]), whichever path it came by. */
     private fun emitChanged(items: List<CoreItem>) {
-        val messages = localView(items).filter { it.shown }.map { MessageMapper.toMessage(it, roleIn(it.chatId)) }
+        val messages = localView(withoutHiddenReports(items)).filter { it.shown }.map { MessageMapper.toMessage(it, roleIn(it.chatId)) }
         if (messages.isEmpty()) return
         markChanged()
         main.post { for (m in messages) SafeDelivery.each(listeners) { it.onMessageChanged(m) } }
