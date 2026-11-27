@@ -99,11 +99,13 @@ final class SecuredBackupSettingsActivity extends SecuredBackupScreen {
         final TextView title = heading(c, c.getString(R.string.sec_bs_on));
         final TextView last = bodyText(c, c.getString(s.getOtherPhone() ? R.string.sec_bs_other_phone : R.string.sec_bs_on_text));
         final TextView error = errorView(c);
-        final String shown = actionError != null ? actionError
+        final boolean stopped = s.getTooLarge() && !s.getOtherPhone();
+        // Stopped for size: the size note says why and what to do. A generic connection error, or "something went wrong"
+        // after a "Try again" that was refused for size, would point the wrong way (review 28 Nov 2026).
+        final String shown = stopped ? null : actionError != null ? actionError
                 : s.getLastError() != null && !s.getOtherPhone() ? c.getString(R.string.sec_bs_error) : null;
         setError(error, shown);
         final boolean running = s.getRunning() || busy;
-        final boolean stopped = s.getTooLarge() && !s.getOtherPhone();
         final TextView size = sizeNote(c, s);
         final int nowLabel = running ? R.string.sec_bs_now_busy : stopped ? R.string.seckeep_update_now : R.string.sec_bs_now_take_over;
         final TextView now = Kit.button(c, c.getString(nowLabel), true);

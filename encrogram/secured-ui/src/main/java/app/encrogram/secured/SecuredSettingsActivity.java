@@ -345,7 +345,7 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
         content.addView(clear);
 
         final TextInfoPrivacyCell info = new TextInfoPrivacyCell(c, rp);
-        info.setText(c.getString(R.string.sec_r2s_keep_info));
+        info.setText(c.getString(msgKeepState != MSG_UNAVAILABLE ? R.string.seckeep_storage_info : R.string.sec_r2s_keep_info));
         content.addView(info);
         loadStorage(c);
     }

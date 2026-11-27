@@ -16,7 +16,11 @@ import org.telegram.ui.ActionBar.BottomSheet;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.Components.LayoutHelper;
 
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import app.encrogram.core.api.ContactRequest;
 import app.encrogram.core.api.SecuredEngine;
@@ -29,6 +33,11 @@ import app.encrogram.core.api.SecuredResult;
  * one line, ellipsized, never a link, drawn through Emoji like other Secured names. Plain views on Telegram's
  * BottomSheet; all data goes through the engine. No avatars in this sheet (a name is enough to decide, and it keeps
  * untrusted images out of the list).
+ * <p>
+ * Each request on screen is in one state: waiting for the user, busy (an Accept or Reject is on its way: both buttons
+ * locked), or failed (the engine's reason under it, buttons back). The sheet keeps that per request id and draws every
+ * row from it, so rebuilding the list after another row's Reject never unlocks a row that is still busy, and a failure
+ * that comes back after a rebuild still shows (review 28 Nov 2026).
  */
 final class SecuredRequestsSheet {
 
@@ -39,29 +48,43 @@ final class SecuredRequestsSheet {
 
     private static final int NAME_MAX = Kit.NAME_MAX_CHARS;
 
-    private SecuredRequestsSheet() {}
+    private final BaseFragment fragment;
+    private final Context context;
+    private final SecuredEngine engine;
+    private final OpenChat openChat;
+    private final LinearLayout box;
+    private final BottomSheet sheet;
+    /** Requests with an Accept or Reject on its way. */
+    private final Set<Long> busy = new HashSet<>();
+    /** Requests whose last Accept or Reject failed, with the reason to show. */
+    private final Map<Long, String> failed = new HashMap<>();
 
-    static void show(BaseFragment fragment, SecuredEngine engine, OpenChat openChat) {
-        final Context context = fragment.getParentActivity();
-        if (context == null || engine == null) return;
-
-        final LinearLayout box = new LinearLayout(context);
+    private SecuredRequestsSheet(BaseFragment fragment, Context context, SecuredEngine engine, OpenChat openChat) {
+        this.fragment = fragment;
+        this.context = context;
+        this.engine = engine;
+        this.openChat = openChat;
+        box = new LinearLayout(context);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(20), dp(20), dp(20), dp(24));
         final ScrollView scroll = new ScrollView(context);
         scroll.addView(box);
-
         final BottomSheet.Builder builder = new BottomSheet.Builder(context, false, SecuredResourcesProvider.get());
         builder.setCustomView(scroll);
-        final BottomSheet sheet = builder.create();
-        fill(fragment, context, sheet, engine, box, openChat);
-        if (box.getChildCount() == 0) return;   // nothing waiting
-        Kit.show(fragment, sheet);
+        sheet = builder.create();
     }
 
-    /** Rebuilds the column from the engine's current list; closes the sheet when none are left. */
-    private static void fill(BaseFragment fragment, Context context, BottomSheet sheet, SecuredEngine engine, LinearLayout box,
-                             OpenChat openChat) {
+    static void show(BaseFragment fragment, SecuredEngine engine, OpenChat openChat) {
+        final Context context = fragment.getParentActivity();
+        if (context == null || engine == null) return;
+        final SecuredRequestsSheet s = new SecuredRequestsSheet(fragment, context, engine, openChat);
+        s.fill();
+        if (s.box.getChildCount() == 0) return;   // nothing waiting
+        Kit.show(fragment, s.sheet);
+    }
+
+    /** Rebuilds the column from the engine's current list and each request's state; closes the sheet when none are left. */
+    private void fill() {
         box.removeAllViews();
         List<ContactRequest> requests;
         try {
@@ -77,12 +100,15 @@ final class SecuredRequestsSheet {
         final TextView note = Kit.text(context, context.getString(R.string.secmy_req_note), 13, Kit.color(Theme.key_windowBackgroundWhiteGrayText), false);
         box.addView(note, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 8, 0, 4));
         for (ContactRequest r : requests) {
-            box.addView(row(fragment, context, sheet, engine, box, r, openChat));
+            box.addView(row(r));
         }
     }
 
-    private static LinearLayout row(BaseFragment fragment, Context context, BottomSheet sheet, SecuredEngine engine, LinearLayout box,
-                                    ContactRequest r, OpenChat openChat) {
+    private void refill() {
+        if (sheet.isShowing()) fill();
+    }
+
+    private LinearLayout row(ContactRequest r) {
         final LinearLayout row = new LinearLayout(context);
         row.setOrientation(LinearLayout.VERTICAL);
         row.setPadding(0, dp(14), 0, dp(4));
@@ -101,9 +127,7 @@ final class SecuredRequestsSheet {
         meta.setText(context.getString(R.string.secmy_req_unverified, when));
         row.addView(meta, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
 
-        final TextView error = Kit.text(context, "", 13, Kit.color(Theme.key_text_RedBold), false);
-        error.setVisibility(android.view.View.GONE);
-
+        final long id = r.getRequestId();
         final LinearLayout buttons = new LinearLayout(context);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
         final TextView reject = Kit.button(context, context.getString(R.string.secmy_req_reject), false);
@@ -111,40 +135,54 @@ final class SecuredRequestsSheet {
         buttons.addView(reject, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 6, 0));
         buttons.addView(accept, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 6, 0, 0, 0));
         row.addView(buttons, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 10, 0, 0));
-        row.addView(error, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 6, 0, 0));
+        lock(accept, reject, !busy.contains(id));
 
-        final long id = r.getRequestId();
-        accept.setOnClickListener(v -> {
-            lock(accept, reject, false);
-            try {
+        final String why = failed.get(id);
+        if (why != null) {
+            final TextView error = Kit.text(context, context.getString(R.string.secmy_req_failed, why), 13, Kit.color(Theme.key_text_RedBold), false);
+            row.addView(error, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 6, 0, 0));
+        }
+
+        accept.setOnClickListener(v -> start(id, true));
+        reject.setOnClickListener(v -> start(id, false));
+        return row;
+    }
+
+    /** Accept or Reject [id]: busy until the engine answers; every answer redraws the list from the states. */
+    private void start(long id, boolean accept) {
+        if (!busy.add(id)) return;
+        failed.remove(id);
+        refill();
+        try {
+            if (accept) {
                 engine.acceptRequest(id, result -> AndroidUtilities.runOnUIThread(() -> {
+                    busy.remove(id);
                     if (result instanceof SecuredResult.Ok) {
                         final long chatId = ((SecuredResult.Ok<Long>) result).getValue();
                         if (sheet.isShowing()) sheet.dismiss();
                         if (fragment.getParentActivity() != null) openChat.open(chatId);
                     } else {
-                        fail(context, error, accept, reject, ((SecuredResult.Err) result).getError());
+                        failed.put(id, reason(((SecuredResult.Err) result).getError()));
+                        refill();
                     }
                 }));
-            } catch (Throwable t) {
-                fail(context, error, accept, reject, null);
-            }
-        });
-        reject.setOnClickListener(v -> {
-            lock(accept, reject, false);
-            try {
+            } else {
                 engine.rejectRequest(id, result -> AndroidUtilities.runOnUIThread(() -> {
-                    if (result instanceof SecuredResult.Ok) {
-                        if (sheet.isShowing()) fill(fragment, context, sheet, engine, box, openChat);
-                    } else {
-                        fail(context, error, accept, reject, ((SecuredResult.Err) result).getError());
-                    }
+                    busy.remove(id);
+                    if (result instanceof SecuredResult.Err) failed.put(id, reason(((SecuredResult.Err) result).getError()));
+                    refill();
                 }));
-            } catch (Throwable t) {
-                fail(context, error, accept, reject, null);
             }
-        });
-        return row;
+        } catch (Throwable t) {
+            busy.remove(id);
+            failed.put(id, reason(null));
+            refill();
+        }
+    }
+
+    private String reason(SecuredError e) {
+        return e == null || e.getMessage() == null || e.getMessage().isEmpty()
+                ? context.getString(R.string.sec_bk_err_unknown) : e.getMessage();
     }
 
     private static void lock(TextView accept, TextView reject, boolean enabled) {
@@ -152,14 +190,6 @@ final class SecuredRequestsSheet {
         reject.setEnabled(enabled);
         accept.setAlpha(enabled ? 1f : 0.5f);
         reject.setAlpha(enabled ? 1f : 0.5f);
-    }
-
-    private static void fail(Context context, TextView view, TextView accept, TextView reject, SecuredError e) {
-        lock(accept, reject, true);
-        final String m = e == null || e.getMessage() == null || e.getMessage().isEmpty()
-                ? context.getString(R.string.sec_bk_err_unknown) : e.getMessage();
-        view.setText(context.getString(R.string.secmy_req_failed, m));
-        view.setVisibility(android.view.View.VISIBLE);
     }
 
     /** One line, no line breaks, capped; empty becomes "someone". The result is only ever drawn as text. */

@@ -17,4 +17,6 @@
     <string name="seckeep_stopped_never">Your recovery phrase can\'t bring back your chats yet: they are larger than %1$s, the most it can hold.</string>
     <string name="seckeep_stopped_todo">To fix this, set Keep messages to a shorter time in Settings, or remove large photos and videos from your chats. Then tap Try again.</string>
     <string name="seckeep_update_now">Try again</string>
+    <!-- Footer under the storage rows when Keep messages is shown (review 28 Nov 2026): says which row deletes what. -->
+    <string name="seckeep_storage_info">Keep media removes older photos, videos, voice messages and files from this phone; their messages stay. Keep messages deletes older messages from this phone.</string>
 </resources>
