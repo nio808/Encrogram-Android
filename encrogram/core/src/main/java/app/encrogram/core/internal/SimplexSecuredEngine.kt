@@ -3199,8 +3199,10 @@ internal class SimplexSecuredEngine internal constructor(
         val from = refOf(chatId) ?: return err(callback, ErrorMapper.chatGone())
         val to = refOf(toChatId) ?: return err(callback, ErrorMapper.chatGone())
         val current = ids.map { id -> mediaHost.currentItem(chatId, id) }
-        // A report goes to moderators only, and a blocked member's message stays hidden (P11): neither is passed on.
-        if (current.any { it != null && (it.report != null || it.blockedSender) }) return refuse(callback, "forward_hidden", ErrorMapper.CANT_FORWARD)
+        // A report goes to moderators only, and a blocked member's message stays hidden (P11): neither is passed on. Nor is
+        // a row that can't be read as a message now (D3): the core drops deleted rows itself (forwardMsgContent,
+        // Commands.hs:4919-4923) but would copy one hidden only by our block, so an unknown row could be one.
+        if (current.any { it == null || it.report != null || it.blockedSender }) return refuse(callback, "forward_hidden", ErrorMapper.CANT_FORWARD)
         // A file that retention or "clear media" removed: the core would fail to copy it and refuse the whole forward.
         if (current.any { it != null && media.fileGone(it) }) {
             return refuse(callback, "forward_gone", ErrorMapper.MEDIA_GONE_FORWARD)

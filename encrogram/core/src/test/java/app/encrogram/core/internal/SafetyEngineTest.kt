@@ -290,6 +290,42 @@ class SafetyEngineTest {
     // ---- blocked members' rows ---------------------------------------------------------------------------------------
 
     @Test
+    fun aBlockedMembersRowIsNeverForwarded() {
+        // D3: hidden on this phone only, the core still holds the text and would copy it; an admin's block is a placeholder.
+        startAs("member")
+        core.exact("/_get chat #3 around=30 count=1", apiChat(info, item(30, text("buy now"), from = bobHidden)))
+        core.exact("/_get chat #3 around=31 count=1", apiChat(info, item(31, SafetySamples.RCV_BLOCKED, from = SafetySamples.bobBlockedByAdmin)))
+        for (id in listOf(30L, 31L)) {
+            val forward = answer<Unit> { h.engine.itemAction(chat, listOf(id), ItemAction.ForwardTo(5), it) }
+            assertEquals(Kind.NOT_ALLOWED, forward.error().kind)
+            assertEquals(ErrorMapper.CANT_FORWARD, forward.error().message)
+        }
+        // Not even beside a message that may be passed on.
+        core.exact("/_get chat #3 around=32 count=1", apiChat(info, item(32, text("hello"))))
+        val mixed = answer<Unit> { h.engine.itemAction(chat, listOf(32L, 30L), ItemAction.ForwardTo(5), it) }
+        assertEquals(ErrorMapper.CANT_FORWARD, mixed.error().message)
+        assertTrue(core.sent("/_forward ").isEmpty())
+    }
+
+    @Test
+    fun aRowThatCannotBeReadNowIsNeverForwarded() {
+        // D3: fail closed. Without the row the engine can't tell it isn't a blocked member's.
+        startAs("member")
+        val forward = answer<Unit> { h.engine.itemAction(chat, listOf(33L), ItemAction.ForwardTo(5), it) }
+        assertEquals(ErrorMapper.CANT_FORWARD, forward.error().message)
+        assertTrue(core.sent("/_forward ").isEmpty())
+    }
+
+    @Test
+    fun anOrdinaryGroupMessageStillForwards() {
+        startAs("member")
+        core.exact("/_get chat #3 around=32 count=1", apiChat(info, item(32, text("hello"))))
+        core.prefix("/_forward ", FakeCore.newItems(5, 50))
+        assertEquals(Unit, answer<Unit> { h.engine.itemAction(chat, listOf(32L), ItemAction.ForwardTo(5), it) }.value())
+        assertEquals(listOf("/_forward @5 #3 32 ttl=default"), core.sent("/_forward ").map { it.cmd })
+    }
+
+    @Test
     fun aHiddenMembersMessageArrivesCollapsedReadAndSilent() {
         startAs("member")
         core.push(newItems(aChatItem(info, item(30, text("buy now"), from = bobHidden, itemText = "buy now", deleted = "blocked"))))
