@@ -35,15 +35,19 @@ final class SecuredReportSheet {
 
     static final int MAX_COMMENT = 1024;
 
+    /** The reasons and their labels, shared with {@link SecuredAbuseSheet} (same list, same order). */
+    static final ReportReason[] REASONS = {ReportReason.SPAM, ReportReason.ILLEGAL_CONTENT, ReportReason.COMMUNITY_RULES, ReportReason.PROFILE, ReportReason.OTHER};
+    static final int[] REASON_LABELS = {R.string.secsafe_reason_spam, R.string.secsafe_reason_illegal, R.string.secsafe_reason_rules,
+            R.string.secsafe_reason_profile, R.string.secsafe_reason_other};
+
     private SecuredReportSheet() {}
 
     static void show(BaseFragment fragment, SecuredEngine engine, long chatId, long messageId) {
         final Context c = fragment != null ? fragment.getParentActivity() : null;
         if (c == null || engine == null) return;
 
-        final ReportReason[] reasons = {ReportReason.SPAM, ReportReason.ILLEGAL_CONTENT, ReportReason.COMMUNITY_RULES, ReportReason.PROFILE, ReportReason.OTHER};
-        final int[] labels = {R.string.secsafe_reason_spam, R.string.secsafe_reason_illegal, R.string.secsafe_reason_rules,
-                R.string.secsafe_reason_profile, R.string.secsafe_reason_other};
+        final ReportReason[] reasons = REASONS;
+        final int[] labels = REASON_LABELS;
         final int[] chosen = {-1};
 
         final LinearLayout box = new LinearLayout(c);

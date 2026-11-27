@@ -54,7 +54,7 @@ final class SecuredGroupInfoActivity extends SecuredGroupScreen {
     private static final int T_PROFILE = 0, T_SHADOW = 1, T_ACTION = 2, T_INFO = 3, T_HEADER = 4, T_MEMBER = 5;
     private static final int A_ADD = 1, A_LINK = 2, A_LEAVE = 3, A_DELETE = 4;
     private static final int I_FACTS = 1, I_MEMBERS_ERROR = 2, I_PAUSED = 3;
-    private static final int A_PHOTO = 5, A_PHOTO_REMOVE = 6, REQUEST_PHOTO = 0x5EC4;
+    private static final int A_PHOTO = 5, A_PHOTO_REMOVE = 6, A_REPORT = 8, REQUEST_PHOTO = 0x5EC4;
 
     private static final class Row {
         final int type;
@@ -200,6 +200,7 @@ final class SecuredGroupInfoActivity extends SecuredGroupScreen {
             for (int i = 0; i < members.size(); i++) rows.add(new Row(T_MEMBER, i));
         }
         rows.add(new Row(T_SHADOW, 0));
+        if (SecuredAbuseSheet.available()) rows.add(new Row(T_ACTION, A_REPORT));
         rows.add(new Row(T_ACTION, A_LEAVE));
         if (owner()) rows.add(new Row(T_ACTION, A_DELETE));
         rows.add(new Row(T_SHADOW, 0));
@@ -288,6 +289,8 @@ final class SecuredGroupInfoActivity extends SecuredGroupScreen {
             presentFragment(new SecuredNewGroupActivity(chatId, channel()));
         } else if (id == A_LINK) {
             SecuredGroupLinkSheet.show(this, engine, chatId, channel());
+        } else if (id == A_REPORT) {
+            SecuredAbuseSheet.showForChat(this, true, displayName());
         } else if (id == A_LEAVE) {
             confirmLeaveOrDelete(false);
         } else if (id == A_DELETE) {
@@ -415,6 +418,7 @@ final class SecuredGroupInfoActivity extends SecuredGroupScreen {
         b.setPositiveButton(c.getString(confirm), (d, w) -> {
             try {
                 call.accept(result -> ui(() -> {
+                    SecuredUi.markBlockChanged();   // D2: open chats reload their loaded rows (even on an error: state may have changed)
                     if (destroyed) return;
                     if (result instanceof SecuredResult.Err) {
                         showError(c.getString(R.string.secsafe_action_failed, errorText((SecuredResult.Err) result)));
@@ -581,6 +585,9 @@ final class SecuredGroupInfoActivity extends SecuredGroupScreen {
                         } else if (r.id == A_LINK) {
                             cell.setTextAndIcon(c.getString(R.string.secgroup_invite_link), org.telegram.messenger.R.drawable.msg_link2, nextIsAction);
                             cell.setColors(Theme.key_windowBackgroundWhiteBlueIcon, Theme.key_windowBackgroundWhiteBlueText4);
+                        } else if (r.id == A_REPORT) {
+                            cell.setTextAndIcon(c.getString(R.string.secabuse_report_row), org.telegram.messenger.R.drawable.msg_report, nextIsAction);
+                            cell.setColors(Theme.key_windowBackgroundWhiteGrayIcon, Theme.key_windowBackgroundWhiteBlackText);
                         } else {
                             final int label = r.id == A_LEAVE ? (ch ? R.string.secgroup_leave_row_channel : R.string.secgroup_leave_row_group)
                                     : (ch ? R.string.secgroup_delete_row_channel : R.string.secgroup_delete_row_group);

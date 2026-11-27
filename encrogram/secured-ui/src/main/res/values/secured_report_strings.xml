@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Report to Encrogram and Send feedback: a draft in the user's own mail app (Play's user-content rule) -->
+    <string name="secabuse_report_row">Report to Encrogram</string>
+    <string name="secabuse_feedback_row">Send feedback</string>
+    <string name="secabuse_report_title">Report to Encrogram</string>
+    <string name="secabuse_feedback_title">Send feedback</string>
+    <string name="secabuse_info">This opens your email app with a draft addressed to Encrogram. You see everything in it and choose whether to send it. Email isn\'t end-to-end encrypted, and Encrogram will see your email address and whatever you include. Secured sends nothing by itself.</string>
+    <string name="secabuse_comment_hint">Add a comment (optional)</string>
+    <string name="secabuse_feedback_hint">What would you like to tell us?</string>
+    <string name="secabuse_include_text">Include the message text</string>
+    <string name="secabuse_include_text_note">Hidden (secret) text stays hidden. Photos, files and voice messages are never included.</string>
+    <string name="secabuse_include_name">Include the name \"%1$s\"</string>
+    <string name="secabuse_open_mail">Open email app</string>
+    <string name="secabuse_no_mail">No email app found on this phone. Set one up and try again.</string>
+
+    <!-- Delete Secured profile: progress while our relay confirms (D8) -->
+    <string name="secsafe_deleting_title">Deleting Secured profile</string>
+    <string name="secsafe_deleting_text">Deleting… this can take up to a minute. Please keep the app open.</string>
+
+    <!-- Screen readers: a bubble whose secret text could not be blanked in the spoken line (D1) -->
+    <string name="secabuse_a11y_hidden">Message with hidden text</string>
+</resources>

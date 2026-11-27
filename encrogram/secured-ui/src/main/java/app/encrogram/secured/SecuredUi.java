@@ -66,6 +66,40 @@ public final class SecuredUi {
         hooks.watchActivities(application);
     }
 
+    // ---- report to Encrogram (Play's user-content rule) -------------------------------------------------------
+
+    private static String reportAddress;
+
+    /**
+     * The developer's public report address (a build setting, not a secret), handed over once at start. Empty or not a
+     * plain address: "Report to Encrogram" and "Send feedback" stay hidden.
+     */
+    public static void setReportAddress(String address) {
+        reportAddress = SecuredAbuseReport.validAddress(address);
+    }
+
+    /** The validated address, or null: every report and feedback entry gates on this. */
+    static String reportAddress() {
+        return reportAddress;
+    }
+
+    static boolean reportEnabled() {
+        return reportAddress != null;
+    }
+
+    // ---- block changes (D2) -----------------------------------------------------------------------------------
+
+    private static int blockEpoch;
+
+    /** Group info blocked or unblocked a member: open chats reload their loaded rows (see {@link #blockEpoch()}). */
+    static synchronized void markBlockChanged() {
+        blockEpoch++;
+    }
+
+    static synchronized int blockEpoch() {
+        return blockEpoch;
+    }
+
     /** The engine, or null when it cannot be created ({@link #engineError()} then says why). */
     public static synchronized SecuredEngine engine() {
         if (engine == null && provider != null && app != null) {
