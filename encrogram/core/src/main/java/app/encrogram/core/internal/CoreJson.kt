@@ -166,7 +166,8 @@ internal data class CoreItem(
     val mentionsMe: Boolean = false,
     /**
      * chatItem.formattedText read by [FormattedTextParser] (P8): [text] as it shows, with styles and checked links; null
-     * when the core found no formatting, and for deleted items, service rows and empty text. User content: never logged.
+     * when the core found no formatting, and for deleted items, service rows and empty text. A list that can't be read
+     * gives [text] with every possible secret run hidden (D4, [SecretRuns]). User content: never logged.
      */
     val formatted: FormattedText? = null,
     /**

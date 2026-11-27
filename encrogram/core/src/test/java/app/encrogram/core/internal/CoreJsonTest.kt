@@ -29,6 +29,24 @@ class CoreJsonTest {
     }
 
     @Test
+    fun formattingThatCannotBeReadNeverShowsASecretInClear() {
+        // D4: the bubble, the row's preview and a quote of it alike, when the core's list can't be read.
+        val raw = "pin #12 34# now"
+        val broken = """[{"text":"pin "},3]"""
+        val item = org.json.JSONObject(Samples.chatItem(41, "directRcv", "rcvMsgContent", raw, "rcvNew")).put("formattedText", org.json.JSONArray(broken))
+        item.put("quotedItem", org.json.JSONObject("""{"chatDir":{"type":"directRcv"},"itemId":40,"sentAt":"2026-11-07T10:00:00Z",
+            "content":{"type":"text","text":"$raw"},"formattedText":$broken}"""))
+        val parsed = CoreJson.parseChatItem(5, item)!!
+
+        val bubble = parsed.formatted!!
+        assertEquals(raw, bubble.text)
+        assertEquals("pin ▒▒▒ ▒▒▒ now", bubble.textWithSecretsHidden())
+        assertEquals("pin ▒▒▒ ▒▒▒ now", parsed.quote!!.shownText)
+        val bob = CoreJson.parseContact(org.json.JSONObject(Samples.contact(5, "Bob", "ready")))!!
+        assertEquals("pin ▒▒▒ ▒▒▒ now", MessageMapper.summaryOf(CoreChat(bob, parsed, 1), archived = false).lastMessageText)
+    }
+
+    @Test
     fun activeUser() {
         val r = result(Samples.ACTIVE_USER)
         assertEquals("activeUser", r.type)

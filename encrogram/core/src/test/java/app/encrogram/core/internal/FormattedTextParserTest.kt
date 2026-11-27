@@ -320,6 +320,43 @@ class FormattedTextParserTest {
         assertEquals("https://пример.рф/путь", single(fmt("uri"), "https://пример.рф/путь")!!.spans.single().url)
     }
 
+    // ---- D4: a list that can't be read fails closed -----------------------------------------------------------------
+
+    @Test
+    fun anUnreadableListHidesEverySecretRunInsteadOfShowingIt() {
+        val plain = "pin #12 34# and *bold*"
+        val unreadable = listOf(
+            arr(seg("pin "), 3),                                                    // a segment that isn't an object
+            arr(seg("pin "), JSONObject().put("format", fmt("secret"))),            // no text
+            arr(seg("x".repeat(FormattedTextParser.MAX_TEXT + 1))),                 // over the text cap
+            arr(seg("voice message 0:12; "), seg("12 34", fmt("secret"))),          // not the text we show
+            JSONArray().also { a -> repeat(FormattedTextParser.MAX_SEGMENTS + 1) { a.put(seg("p")) } },
+        )
+        for (list in unreadable) {
+            val r = parse(list, plain)!!
+            assertEquals("the raw text, as it was", plain, r.text)
+            assertEquals(listOf(TextSpan(4, 11, TextStyle.SECRET)), r.spans)
+            assertEquals("pin ▒▒▒ ▒▒▒ and *bold*", r.textWithSecretsHidden())
+        }
+        val hostile = object : JSONArray() {
+            override fun length() = 3
+            override fun opt(index: Int): Any? = throw IllegalStateException("boom")
+        }
+        assertEquals(listOf(TextSpan(4, 11, TextStyle.SECRET)), FormattedTextParser.parse(hostile, plain)!!.spans)
+    }
+
+    @Test
+    fun anUnreadableListWithNoPossibleSecretShowsTheRawText() {
+        assertNull(parse(arr(seg("a"), 3), "C# and F# *bold*"))
+    }
+
+    @Test
+    fun noListIsTheCoreFindingNoFormattingSoNothingIsHidden() {
+        // The core parses every text (no size limit): no list means no secret, so "a#b#" stays as typed.
+        assertNull(parse(null, "a#b# and #x #"))
+        assertNull(parse(JSONArray(), "a#b#"))
+    }
+
     // ---- safety ----------------------------------------------------------------------------------------------------
 
     @Test
