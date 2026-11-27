@@ -13,6 +13,7 @@ class SecuredDeleteTest {
         private val copy: ServerCopy = ServerCopy.DELETED,
         private val resetError: SecuredError? = null,
         private val link: MyLinkRemoval = MyLinkRemoval.NONE,
+        private val old: OldCopies = OldCopies.NONE_LEFT,
     ) : SecuredDelete.Steps {
         val log = ArrayList<String>()
         var stayed: SecuredError? = null
@@ -30,8 +31,9 @@ class SecuredDeleteTest {
             log.add("backup_off")
             this.stayed = stayed
         }
-        override fun retryOldDeletes() {
+        override fun removeOldCopies(): OldCopies {
             log.add("old_copies")
+            return old
         }
         override fun reset(done: (SecuredError?) -> Unit) {
             log.add("reset")
@@ -50,7 +52,7 @@ class SecuredDeleteTest {
     fun thePersonalLinkGoesBeforeAnything() {
         val s = Steps(on = true, link = MyLinkRemoval.DELETED)
         val (_, error) = delete(s)
-        assertEquals(listOf("link", "server", "backup_off", "old_copies", "reset"), s.log)
+        assertEquals(listOf("link", "old_copies", "server", "backup_off", "reset"), s.log)
         assertNull(error)
     }
 
@@ -68,7 +70,7 @@ class SecuredDeleteTest {
     fun withBackupOnTheServerCopyGoesFirst() {
         val s = Steps(on = true)
         val (calls, error) = delete(s)
-        assertEquals(listOf("server", "backup_off", "old_copies", "reset"), s.log)
+        assertEquals(listOf("old_copies", "server", "backup_off", "reset"), s.log)
         assertEquals(1, calls)
         assertNull(error)
         assertNull(s.stayed)
@@ -79,14 +81,14 @@ class SecuredDeleteTest {
         for (failure in listOf(ServerCopy.FAILED, ServerCopy.FAILED_QUEUED)) {
             val s = Steps(on = true, copy = failure)
             val (calls, error) = delete(s)
-            assertEquals("only the server step ran", listOf("server"), s.log)
+            assertEquals("nothing after the server step ran", listOf("old_copies", "server"), s.log)
             assertEquals(1, calls)
             assertEquals(SecuredError.Kind.NETWORK, error!!.kind)
             assertEquals(ErrorMapper.DELETE_SERVER_COPY_FAILED, error.message)
         }
         val s = Steps(on = true, copy = ServerCopy.NOT_CONFIGURED)
         assertEquals(ErrorMapper.BACKUP_NOT_CONFIGURED, delete(s).second!!.message)
-        assertEquals(listOf("server"), s.log)
+        assertEquals(listOf("old_copies", "server"), s.log)
     }
 
     @Test
@@ -103,12 +105,35 @@ class SecuredDeleteTest {
         for ((copy, kind) in listOf(ServerCopy.KEPT to SecuredError.Kind.NOT_ALLOWED, ServerCopy.UNREADABLE to SecuredError.Kind.ENGINE)) {
             val s = Steps(on = true, copy = copy)
             val (_, error) = delete(s)
-            assertEquals(listOf("server", "backup_off", "old_copies", "reset"), s.log)
+            assertEquals(listOf("old_copies", "server", "backup_off", "reset"), s.log)
             assertEquals(kind, error!!.kind)
             assertEquals(copy.stayed(), error)
             assertEquals(copy.stayed(), s.stayed)
         }
         assertNull(delete(Steps(on = true, copy = ServerCopy.NONE)).second)
+    }
+
+    @Test
+    fun anOldCopyThatCantGoYetDeletesNothing() {
+        for (on in listOf(true, false)) {
+            val s = Steps(on = on, old = OldCopies.LEFT_FOR_NOW)
+            val (calls, error) = delete(s)
+            assertEquals("only the old copies were tried", listOf("old_copies"), s.log)
+            assertEquals(1, calls)
+            assertEquals(SecuredError.Kind.NETWORK, error!!.kind)
+            assertEquals(ErrorMapper.DELETE_SERVER_COPY_FAILED, error.message)
+        }
+    }
+
+    @Test
+    fun anOldCopyNoServerCanReachDoesntStopItButIsSaid() {
+        val s = Steps(on = false, old = OldCopies.LEFT_FOR_GOOD)
+        val (_, error) = delete(s)
+        assertEquals(listOf("old_copies", "reset"), s.log)
+        assertEquals(ErrorMapper.OLD_COPY_STAYED, error!!.message)
+        // The current copy's own note wins when there is one; the old one stands when the current copy went.
+        assertEquals(ServerCopy.KEPT.stayed(), delete(Steps(on = true, copy = ServerCopy.KEPT, old = OldCopies.LEFT_FOR_GOOD)).second)
+        assertEquals(ErrorMapper.OLD_COPY_STAYED, delete(Steps(on = true, old = OldCopies.LEFT_FOR_GOOD)).second!!.message)
     }
 
     @Test

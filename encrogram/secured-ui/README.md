@@ -16,6 +16,14 @@ All Secured screens and the "Telegram | Secured" control live here. Telegram's o
 - `SecuredResourcesProvider` - Encro Indigo overrides, Secured screens only. `Kit` - small view helpers.
 - Strings: `res/values/secured_strings.xml` (plain Android resources).
 
+### Product v1 additions (28 November 2026, fork branch `encrogram/v1`)
+- Formatting: `SecuredTextEntities` turns the engine's `FormattedText` into bubble entities (titled links go through "Open link?" with the real address; secret runs use Telegram's spoiler drawing, also in media captions and the viewer). `SecuredMarkdownWriter` plus the menu in `SecuredComposerEditText` send SimpleX markdown. An edit restores the styles only when they round-trip to the sent text, and the Create-link dialog is our own secured one.
+- Safety: `SecuredReportSheet` (report a group message to its moderators), block items in `SecuredGroupInfoActivity` (hide for me, block for everyone) and "Block and delete" in `SecuredContactInfoActivity`, `SecuredTermsSheet` (once, before the first create, restore, connect or join), "Delete Secured profile" plus `SecuredLicencesActivity` and the version row in `SecuredSettingsActivity`.
+- `SecuredMyLinkActivity` (create, copy, share, QR, delete the personal link) and `SecuredRequestsSheet` (accept or reject each contact request; nothing is accepted on its own).
+- `SecuredQrSheet` for invites and group links. Keep messages, plus the backup size against its limit, in `SecuredSettingsActivity` and `SecuredBackupSettingsActivity`.
+- Strings: `secured_format_strings.xml`, `secured_safety_strings.xml`, `secured_mylink_strings.xml`, `secured_qr_strings.xml`, `secured_retention_strings.xml`. The recovery phrase keeps its wallet-style wording (no server, upload or backup-time words).
+- Known limits: no notification for a new contact request; screen readers read secret text in bubbles.
+
 ## How it connects
 `:Encrogram_App` -> `EncrogramApplication.onCreate` -> `SecuredUi.install` -> `EncrogramHooks.install(SecuredHooks)`.
 Upstream hooks (see `encrogram/app/README.md` for file:line list) call `wrapChats`, `chatsTitle`, `routeTitleOverlay`, `storiesTitleView`, `storiesTitleVisibility`.

@@ -35,6 +35,17 @@ class AddressJsonTest {
     // ---- commands (Commands.hs:6786-6787, :7017-7027) ------------------------------------------------------------------
 
     @Test
+    fun queueDeletionIsCleanOnlyWithNoErrorAnywhere() {
+        val q = """{"agentConnId":"YWJj","server":"smp://fp@encrogram.nytmanager.com:5223","agentQueueId":"cXVl"}"""
+        val err = """{"agentConnId":"YWJj","server":"smp://fp@encrogram.nytmanager.com:5223","agentQueueId":"cXVl","agentError_":{"type":"BROKER","brokerErr":{"type":"NETWORK"}}}"""
+        assertTrue(AddressJson.queuesDeletedCleanly(JSONObject("""{"deletedRcvQueues":[$q]}""")))
+        assertFalse(AddressJson.queuesDeletedCleanly(JSONObject("""{"deletedRcvQueues":[$q,$err]}""")))
+        assertFalse(AddressJson.queuesDeletedCleanly(JSONObject("""{"deletedRcvQueues":[]}""")))
+        assertFalse(AddressJson.queuesDeletedCleanly(JSONObject("""{}""")))
+        assertFalse(AddressJson.queuesDeletedCleanly(JSONObject("""{"deletedRcvQueues":[1]}""")))
+    }
+
+    @Test
     fun commandStrings() {
         assertEquals("/_address 1", Commands.createMyAddress(1))
         assertEquals("/_show_address 1", Commands.showMyAddress(1))

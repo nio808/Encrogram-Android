@@ -67,6 +67,7 @@ import app.encrogram.core.internal.media.prep.android.ContentInputOpener
 import org.json.JSONObject
 import java.io.File
 import java.security.SecureRandom
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -75,6 +76,7 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
@@ -191,6 +193,12 @@ internal class SimplexSecuredEngine internal constructor(
     /** Bumped for each network change, so only the last one of a burst reconnects ([applyNetwork]). */
     private var reconnectGen = 0L
     @Volatile private var online = true
+
+    /**
+     * Set only while "Delete Secured profile" waits for its personal link to leave our relay ([removeMyLinkForDelete]);
+     * completed by the next `agentRcvQueuesDeleted`. Nothing else deletes queues during that step.
+     */
+    @Volatile private var linkQueueDeleted: CompletableFuture<Boolean>? = null
 
     /** "Keep media" checks ([startRetentionChecks]): bumped at each start and stop, so only the current chain runs. */
     private var retentionGen = 0L
@@ -2360,10 +2368,11 @@ internal class SimplexSecuredEngine internal constructor(
      * only copies this phone uploaded last ([deleteIfOurs], R6.3); another phone's copy is dropped from the queue and
      * kept. The current backup's id is never deleted. Stops at the first network failure; the next attempt tries again.
      */
-    private fun retryPendingDeletes() {
-        val client = backupClient ?: return
+    private fun retryPendingDeletes(): OldCopies {
         val entries = backupStore.pendingDeleteEntries()
-        if (entries.isEmpty()) return
+        if (entries.isEmpty()) return OldCopies.NONE_LEFT
+        val client = backupClient ?: return OldCopies.LEFT_FOR_GOOD
+        var left = false
         val current = try {
             vault.loadSecrets()
         } catch (e: KeyVault.Unavailable) {
@@ -2389,10 +2398,12 @@ internal class SimplexSecuredEngine internal constructor(
                 }
                 is DeleteOutcome.Failed -> {
                     SecuredLog.w(Ev.BACKUP_FAILED, "delete_queued_" + outcome.failure.name.lowercase(), outcome.code)
-                    if (outcome.failure == BackupClient.Failure.NETWORK || outcome.failure == BackupClient.Failure.BUSY) return
+                    left = true
+                    if (outcome.failure == BackupClient.Failure.NETWORK || outcome.failure == BackupClient.Failure.BUSY) break
                 }
             }
         }
+        return if (left) OldCopies.LEFT_FOR_NOW else OldCopies.NONE_LEFT
     }
 
     /** Backup thread: best effort for an old copy that couldn't be queued; only if it is still this phone's (R6.3). */
@@ -3462,7 +3473,7 @@ internal class SimplexSecuredEngine internal constructor(
             override fun backupOn() = backupState().enabled
             override fun removeServerCopy() = this@SimplexSecuredEngine.removeServerCopy(queueFailure = false)
             override fun turnOffBackup(stayed: SecuredError?) = turnOffBackupHere(stayed)
-            override fun retryOldDeletes() = retryPendingDeletes()
+            override fun removeOldCopies() = retryPendingDeletes()
             override fun reset(done: (SecuredError?) -> Unit) = resetSecured { r -> done((r as? SecuredResult.Err)?.error) }
         }).run { error ->
             SecuredLog.w(Ev.RESET, if (error == null) "delete_profile_done" else "delete_profile_stopped")
@@ -3471,21 +3482,82 @@ internal class SimplexSecuredEngine internal constructor(
     }
 
     /**
-     * Worker thread, "Delete Secured profile" step 0: the personal link, deleted on our relay through the same calls the
-     * UI uses. The core removes the relay's queue in the background after answering, so the engine keeps running for
-     * [LINK_DELETE_GRACE_MS] before the reset stops it. Offline or refused: FAILED, and nothing is deleted.
+     * Worker thread, "Delete Secured profile" step 1 ([SecuredDelete], reviews of 28 Nov 2026). The personal link carries the user's name on
+     * our relay, so it goes before anything else is deleted:
+     * 1. the link as stored, read on the engine thread: a local read that never waits behind a network call, and that
+     *    takes the link whatever its host or settings (a link [myLink] wouldn't show must still go);
+     * 2. none: [MyLinkRemoval.NONE], so a phone with no link deletes offline too;
+     * 3. offline, or our relay doesn't answer a queue test now: [MyLinkRemoval.FAILED], nothing deleted;
+     * 4. `/_delete_address`, then the core's word that the relay deleted the queue ([AddressJson.queuesDeletedCleanly])
+     *    within [confirmTimeoutMs]: [MyLinkRemoval.DELETED]. An error or no word in time: FAILED.
+     * After a FAILED at 4 the link is gone from this phone (a retry finds none), and the core keeps retrying the relay's
+     * delete while the app runs. Step 3 keeps that case to a relay lost within those few seconds.
      */
-    private fun removeMyLinkForDelete(): MyLinkRemoval {
-        if (state != EngineState.RUNNING) return MyLinkRemoval.NONE
-        val shown = awaitResult<SecuredInvite?>(LINK_STEP_TIMEOUT_MS) { myLink(it) } ?: return MyLinkRemoval.FAILED
-        if (shown is SecuredResult.Err) return MyLinkRemoval.FAILED
-        if ((shown as SecuredResult.Ok<SecuredInvite?>).value == null) return MyLinkRemoval.NONE
-        if (!online) return MyLinkRemoval.FAILED
-        val deleted = awaitResult<Unit>(LINK_STEP_TIMEOUT_MS) { deleteMyLink(it) }
-        if (deleted !is SecuredResult.Ok) return MyLinkRemoval.FAILED
-        sleepQuietly(LINK_DELETE_GRACE_MS)
+    internal fun removeMyLinkForDelete(confirmTimeoutMs: Long = LINK_CONFIRM_TIMEOUT_MS): MyLinkRemoval {
+        val stored = onEngineThread(LINK_STEP_TIMEOUT_MS) {
+            if (state != EngineState.RUNNING || ctrl == 0L) StoredLink.NONE
+            else when (val r = send(Commands.showMyAddress(userId), expected = NO_ADDRESS)) {
+                is CoreReply.Result -> if (r.type == "userContactLink") StoredLink.PRESENT else StoredLink.UNREADABLE
+                is CoreReply.Error -> if (isNoAddress(r.error)) StoredLink.NONE else StoredLink.UNREADABLE
+                CoreReply.Invalid -> StoredLink.UNREADABLE
+            }
+        } ?: StoredLink.UNREADABLE
+        if (stored == StoredLink.NONE) return MyLinkRemoval.NONE
+        if (stored == StoredLink.UNREADABLE || !online) return linkNotRemoved("unreadable_or_offline")
+        if (awaitResult<Unit>(LINK_STEP_TIMEOUT_MS) { relayAnswers(it) } !is SecuredResult.Ok) return linkNotRemoved("relay_unreachable")
+
+        val confirmed = CompletableFuture<Boolean>()
+        linkQueueDeleted = confirmed
+        try {
+            if (awaitResult<Unit>(LINK_STEP_TIMEOUT_MS) { deleteMyLink(it) } !is SecuredResult.Ok) return linkNotRemoved("delete_refused")
+            val clean = try {
+                confirmed.get(confirmTimeoutMs, TimeUnit.MILLISECONDS)
+            } catch (e: TimeoutException) {
+                false
+            }
+            if (!clean) return linkNotRemoved("relay_not_confirmed")
+        } finally {
+            linkQueueDeleted = null
+        }
         SecuredLog.w(Ev.RESET, "my_link_removed")
         return MyLinkRemoval.DELETED
+    }
+
+    private enum class StoredLink { NONE, PRESENT, UNREADABLE }
+
+    private fun linkNotRemoved(why: String): MyLinkRemoval {
+        SecuredLog.w(Ev.RESET, "my_link_not_removed_$why")
+        return MyLinkRemoval.FAILED
+    }
+
+    /**
+     * Engine thread, RUNNING: every relay of ours answers `/_server test` with no failure (network thread, one attempt
+     * each). Only our configured relays, which are where the personal link was made.
+     */
+    private fun relayAnswers(callback: SecuredCallback<Unit>) = post(callback) {
+        if (!ensureRunning(callback)) return@post
+        val uid = userId
+        onNetThread(config.smpServers.map { Commands.testServer(uid, it) }, retry = false, callback) { replies ->
+            val ok = replies.isNotEmpty() && replies.all {
+                it is CoreReply.Result && it.type == "serverTestResult" && !it.body.has("testFailure")
+            }
+            if (ok) ok(callback, Unit) else err(callback, ErrorMapper.engine("relay_test"))
+        }
+    }
+
+    /** Worker thread: [work] on the engine thread, waited for; null after [timeoutMs]. Never on the engine thread. */
+    private fun <T> onEngineThread(timeoutMs: Long, work: () -> T): T? {
+        val task = FutureTask(work)
+        try {
+            executor.execute(task)
+        } catch (e: RejectedExecutionException) {
+            return null
+        }
+        return try {
+            task.get(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (e: Exception) {
+            null
+        }
     }
 
     /** Waits on this (worker) thread for one engine call's answer; null after [timeoutMs]. Never on the engine thread. */
@@ -4304,6 +4376,8 @@ internal class SimplexSecuredEngine internal constructor(
                     SecuredLog.i(Ev.EVENT, reply.type)
                     refreshSoon()
                 }
+                // The relay finished deleting queues: the personal link's, while "Delete Secured profile" waits for it.
+                "agentRcvQueuesDeleted" -> linkQueueDeleted?.complete(AddressJson.queuesDeletedCleanly(reply.body))
                 "chatErrors" -> SecuredLog.w(Ev.EVENT_ERROR, "chatErrors", reply.body.optJSONArray("chatErrors")?.length())
                 "messageError" -> SecuredLog.w(Ev.EVENT_ERROR, "messageError")
                 else -> Unit
@@ -5133,7 +5207,8 @@ internal class SimplexSecuredEngine internal constructor(
         /** "Delete Secured profile": longest wait for the personal-link calls, and the time the core gets to delete the
          *  relay queue it removes in the background (deleteAgentConnectionAsync) before the reset stops it. */
         const val LINK_STEP_TIMEOUT_MS = 30_000L
-        const val LINK_DELETE_GRACE_MS = 3_000L
+        /** How long "Delete Secured profile" waits for the relay to confirm the personal link's queue is gone. */
+        const val LINK_CONFIRM_TIMEOUT_MS = 20_000L
         /** How long findBackup's download is kept for the restore that follows (sealed bytes only). */
         const val FOUND_CACHE_MS = 10L * 60 * 1000
         /** A restored phone's upload counter starts this far above the restored copy's (R6.2 part B). */

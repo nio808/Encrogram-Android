@@ -93,6 +93,8 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
     private String lastError;
     private String pendingLink;
     private Mode mode = Mode.STARTING;
+    /** This screen showed a running profile's list since set-up last showed: set-up must not keep that profile's name. */
+    private boolean profileRanHere;
 
     private FrameLayout root;
     private FrameLayout body;
@@ -896,8 +898,13 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
     }
 
     private void showMode(Mode m) {
-        // Back to profile set-up from a running profile (deleted or reset): the old name is a trace of that profile.
-        if (m == Mode.PROFILE && mode == Mode.LIST && nameInput != null) nameInput.setText("");
+        // A profile ran here, then set-up came back (deleted or reset, through STARTING): its old name is a trace of it.
+        if (m == Mode.LIST) {
+            profileRanHere = true;
+        } else if (m == Mode.PROFILE && profileRanHere) {
+            profileRanHere = false;
+            if (nameInput != null) nameInput.setText("");
+        }
         mode = m;
         if (m != Mode.LIST) clearSelection();
         if (fragmentView == null || startingView == null || failedView == null || profileView == null

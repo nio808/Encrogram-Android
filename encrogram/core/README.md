@@ -1,7 +1,7 @@
 # :encrogram-core — the Secured engine
 
 Implements `app.encrogram.core.api.SecuredEngine` over the embedded SimpleX chat core (simplex-chat
-7.0.0.12, from the official v7.0.4 release). Kotlin Android library. It has **no dependency on Telegram code**
+7.1.4.0, from the official v7.1.4 stable release; v7.0.4 before product v1). Kotlin Android library. It has **no dependency on Telegram code**
 (`:TMessagesProj`): it is meant to become the shared core.
 
 Scope (v2, text): one local profile, one-time invite links, 1:1 text chats with reply, edit, delete (for me and
@@ -233,14 +233,35 @@ All files under `noBackupFilesDir/encrogram-secured/backup/`. Config: `RelayConf
 - **Logs:** fixed event names only (`BACKUP_*`, `RESTORE_*`, `RATCHET_SYNC`, `QUEUE_SWITCH`), HTTP status as the count. Never words, id, key, URL, ETag, database key or archive.
 - **Not verified without a device:** Keystore behaviour (auth window, StrongBox RSA-OAEP, invalidation), real export/import/re-key with the prebuilt core, nginx answers.
 
+## Product v1 (28 November 2026)
+
+Fork branch `encrogram/v1`. New in `internal/`:
+
+- `FormattedTextParser`: the core's `formattedText` into the contract's `FormattedText` (bold, italic, strike, code,
+  secret, links with their real target). `FormattedText.textWithSecretsHidden()` masks secret runs for previews,
+  quotes and the reply strip. `CoreQuote.shownText` is the display text; `text` stays raw for `GroupRules`.
+- `SafetyJson`, `ReportRows`: hide a member for me (`/_member settings`), block for everyone (`/_block ... blocked=on`),
+  report to the group's moderators (`/_report ... reason=`), and the report and blocked-sender rows.
+- `AddressJson`: the personal link (`/_address`, `/_show_address`, `/_delete_address`, `/_address_settings`) and contact
+  requests (`/_accept incognito=off`, `/_reject ... notify=off`). Auto-accept is always turned off: a link that comes
+  back with it on is fixed before it is shown.
+- `Retention`: Keep messages through the core's chat item TTL (`/_ttl <user> <seconds>`, 0 = forever, at most 3650 days).
+- `SecuredDelete`: "Delete Secured profile" in order: the personal link on our relay (offline or refused: stop, nothing
+  deleted), this phone's server backup copy, backup off, old copies, reset.
+- Backup size: `BackupStore.Meta.sizeBytes`, and `BackupState.sizeBytes`, `limitBytes`, `tooLarge` (limit
+  `BACKUP_LIMIT_BYTES`, 20 MB).
+
+967 JVM tests at `0e0070ca` (`FormattedTextParserTest`, `SafetyEngineTest`, `MyLinkEngineTest`, `RetentionTest`,
+`RetentionEngineTest`, `SecuredDeleteTest`, among others).
+
 ## Fetching the native libraries
 
 ```bash
 encrogram/tools/fetch-simplex-libs.sh
 ```
 
-Downloads `simplex-aarch64.apk` from the simplex-chat v7.0.4 GitHub release, checks its SHA-256
-(`17966066…db29`) and the three library checksums, extracts only `libsimplex.so`, `libsupport.so` and
+Downloads `simplex-aarch64.apk` from the simplex-chat v7.1.4 GitHub release, checks its SHA-256
+(`6339d21c…df42`, pinned in the script) and the three library checksums, extracts only `libsimplex.so`, `libsupport.so` and
 `libapp-lib.so` into `src/main/jniLibs/arm64-v8a/` (git-ignored) and deletes the APK. arm64 only.
 
 ## Tests

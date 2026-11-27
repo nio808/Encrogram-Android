@@ -28,6 +28,22 @@ internal class CoreAddress(val fullLink: String?, val shortLink: String?, val se
  */
 internal object AddressJson {
 
+    /**
+     * `agentRcvQueuesDeleted {deletedRcvQueues: [{agentConnId, server, agentQueueId, agentError_?}]}` (Controller.hs:1019,
+     * :1038-1043; sent from Subscriber.hs:122-123 when the agent finished deleting queues on their relays): true when
+     * every queue in it went with no error. The agent sends nothing for a temporary error it will retry
+     * (Agent.hs:2610-2617), so no event at all means "not yet".
+     */
+    fun queuesDeletedCleanly(body: JSONObject): Boolean {
+        val qs = body.optJSONArray("deletedRcvQueues") ?: return false
+        if (qs.length() == 0) return false
+        for (i in 0 until qs.length()) {
+            val q = qs.optJSONObject(i) ?: return false
+            if (q.has("agentError_")) return false
+        }
+        return true
+    }
+
     /** `userContactLinkCreated` body -> the new address (its settings are the core's defaults: nothing automatic). */
     fun created(body: JSONObject): CoreAddress? = links(body.optJSONObject("connLinkContact"), settings = null)
 

@@ -510,6 +510,14 @@ internal object Commands {
     fun deleteMyAddress(userId: Long): String = "/_delete_address $userId"
 
     /**
+     * APITestProtoServer (`/_server test <userId> <server>`, Commands.hs:5519; handler :1652) -> `serverTestResult
+     * {testFailure?}` (Controller.hs:780): the core makes, secures and deletes one queue on [server]. "Delete Secured
+     * profile" uses it to know our relay answers before the personal link goes ([SimplexSecuredEngine]). [server] is
+     * one of our own configured relay addresses, never user text.
+     */
+    fun testServer(userId: Long, server: String): String = "/_server test $userId $server"
+
+    /**
      * APISetAddressSettings (`/_address_settings <userId> <AddressSettings json>`, :7027; handler :2547-2558) ->
      * `userContactLinkUpdated {contactLink}` (Controller.hs:885). [settings] is the WHOLE AddressSettings (the core
      * replaces it): build it with [AddressJson.manualSettings]. With short link data set it rewrites the link's data on

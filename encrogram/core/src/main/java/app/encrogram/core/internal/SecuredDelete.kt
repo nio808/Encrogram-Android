@@ -36,26 +36,36 @@ internal enum class ServerCopy {
 internal enum class MyLinkRemoval {
     /** There was none (or the engine isn't running, so there is no profile to read it from). */
     NONE,
-    /** Deleted on our relay. */
+    /** Deleted on our relay, and the core confirmed the relay deleted its queue. */
     DELETED,
-    /** Still there: offline, or the relay refused. Nothing else may be deleted. */
+    /** Not confirmed gone: offline, our relay not answering, refused, or no confirmation in time. Nothing else may be deleted. */
     FAILED,
+}
+
+/** Older server copies a past "turn off backup" queued for deletion, when the profile was to be deleted. */
+internal enum class OldCopies {
+    /** None queued, or all gone (deleted, already gone, or another phone's and left alone). */
+    NONE_LEFT,
+    /** A delete failed, as the current copy's can (step 3): nothing else may be deleted, and a retry may work. */
+    LEFT_FOR_NOW,
+    /** Queued, but this build has no backup server to ask: the deletion goes on, and the result says a copy may stay. */
+    LEFT_FOR_GOOD,
 }
 
 /**
  * The order of "Delete Secured profile" ([app.encrogram.core.api.SecuredEngine.deleteSecured], product v1, P11), run
  * on the backup thread, where uploads also run, so none can slip in between:
  *
- * 0. the personal link first ([Steps.removeMyLink], review 28 Nov 2026): it carries the user's name and photo on our
+ * 1. the personal link first ([Steps.removeMyLink], review 28 Nov 2026): it carries the user's name and photo on our
  *    relay, and a profile deleted while it stays would leave a door with their name on it that nobody answers. If it
- *    can't be deleted, stop: nothing is touched;
- * 1. with backup on, delete this phone's copy on our server first ([Steps.removeServerCopy], the same delete as
+ *    can't be deleted, or our relay doesn't confirm it, stop: nothing else is touched;
+ * 2. older copies a past "turn off backup" couldn't delete ([Steps.removeOldCopies], review 28 Nov 2026): the reset
+ *    deletes the list that remembers them, so they go now or the deletion stops, like step 3;
+ * 3. with backup on, delete this phone's copy on our server first ([Steps.removeServerCopy], the same delete as
  *    "turn off backup" but with nothing queued for later). If that fails, stop: nothing on this phone is touched;
- * 2. turn backup off on this phone ([Steps.turnOffBackup]: words, keys and state, as "turn off backup" does), so an
+ * 4. turn backup off on this phone ([Steps.turnOffBackup]: words, keys and state, as "turn off backup" does), so an
  *    upload already queued behind this task finds nothing to seal;
- * 3. one more try at older copies a past "turn off backup" couldn't delete ([Steps.retryOldDeletes], best effort): the
- *    reset deletes the list that remembers them;
- * 4. everything "Reset Secured" does ([Steps.reset]): ends in NEEDS_PROFILE.
+ * 5. everything "Reset Secured" does ([Steps.reset]): ends in NEEDS_PROFILE.
  *
  * A server copy this phone can't delete for a reason the network won't fix (another phone's copy, or the key that
  * names it is gone) doesn't stop the deletion: the phone is wiped and the result says what stayed ([ServerCopy.stayed],
@@ -70,8 +80,8 @@ internal class SecuredDelete(private val steps: Steps) {
         fun removeServerCopy(): ServerCopy
         /** [stayed]: what stayed on the server, for the backup state's last error (null: nothing). */
         fun turnOffBackup(stayed: SecuredError?)
-        /** Best effort; never stops the deletion. */
-        fun retryOldDeletes()
+        /** Every queued older copy, tried now ([OldCopies]). */
+        fun removeOldCopies(): OldCopies
         /** "Reset Secured"; [done] gets null when it finished, else why not. */
         fun reset(done: (SecuredError?) -> Unit)
     }
@@ -81,18 +91,22 @@ internal class SecuredDelete(private val steps: Steps) {
         if (steps.removeMyLink() == MyLinkRemoval.FAILED) {
             return done(SecuredError(SecuredError.Kind.NETWORK, ErrorMapper.DELETE_MY_LINK_FAILED))
         }
-        var stayed: SecuredError? = null
+        val old = steps.removeOldCopies()
+        if (old == OldCopies.LEFT_FOR_NOW) {
+            return done(SecuredError(SecuredError.Kind.NETWORK, ErrorMapper.DELETE_SERVER_COPY_FAILED))
+        }
+        var stayed: SecuredError? =
+            if (old == OldCopies.LEFT_FOR_GOOD) SecuredError(SecuredError.Kind.ENGINE, ErrorMapper.OLD_COPY_STAYED) else null
         if (steps.backupOn()) {
             val copy = steps.removeServerCopy()
             when (copy) {
                 ServerCopy.FAILED, ServerCopy.FAILED_QUEUED ->
                     return done(SecuredError(SecuredError.Kind.NETWORK, ErrorMapper.DELETE_SERVER_COPY_FAILED))
                 ServerCopy.NOT_CONFIGURED -> return done(ErrorMapper.notAllowed(ErrorMapper.BACKUP_NOT_CONFIGURED))
-                else -> stayed = copy.stayed()
+                else -> stayed = copy.stayed() ?: stayed
             }
             steps.turnOffBackup(stayed)
         }
-        steps.retryOldDeletes()
         val left = stayed
         steps.reset { error -> done(error ?: left) }
     }

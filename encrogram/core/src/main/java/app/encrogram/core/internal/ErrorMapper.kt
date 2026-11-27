@@ -113,7 +113,7 @@ internal object ErrorMapper {
     // ---- "Delete Secured profile" (product v1, P11) ----
     /** The server copy couldn't be deleted: nothing else was deleted either. */
     const val DELETE_SERVER_COPY_FAILED =
-        "Couldn't delete your account's saved data from Encrogram's server, so nothing was deleted. Check your internet connection and try again."
+        "Couldn't delete your account's saved data from Encrogram's server, so your profile wasn't deleted. Check your internet connection and try again."
 
     // ---- the database key lost, and "Reset Secured" (b3) ----
     const val KEY_LOST = "Secured's key on this phone can't be read, so its data can't be opened. If restarting the phone doesn't help, " +
@@ -144,7 +144,7 @@ internal object ErrorMapper {
 
     /** A refusal by our own rules or the protocol's (time limits, the reaction set). [message] is a fixed sentence. */
     /** P14b review: "Delete Secured profile" stops before anything is deleted when the personal link can't be removed. */
-    const val DELETE_MY_LINK_FAILED = "Your link couldn't be removed, so nothing was deleted. Connect to the internet and try again."
+    const val DELETE_MY_LINK_FAILED = "Your link couldn't be removed, so your profile wasn't deleted. Connect to the internet and try again."
 
     /** B7: "Keep messages" takes a number of days from one up, or "forever". */
     const val RETENTION_RANGE = "Choose how long to keep messages: a number of days, or forever."
@@ -343,6 +343,9 @@ internal object ErrorMapper {
         "Removed from this phone, but this phone's secure key storage failed, so your old recovery phrase can still restore " +
             "this account for up to 400 days. Keep it safe or destroy it."
     /** "Turn off" removed everything on this phone, but the server copy isn't provably this phone's, so it was kept (R6.3). */
+    /** "Delete Secured profile": an older copy was queued for deletion, but this build has no backup server to ask. */
+    const val OLD_COPY_STAYED =
+        "Removed from this phone, but an older copy of your account's saved data may still be on Encrogram's server."
     const val SERVER_COPY_KEPT =
         "Removed from this phone. Your account stays saved for the other phone that uses this recovery phrase, " +
             "so anyone with the phrase can still restore it."
