@@ -18,13 +18,14 @@ import org.telegram.ui.Components.LayoutHelper;
 
 import app.encrogram.core.api.SecuredError;
 import app.encrogram.core.api.SecuredInvite;
+import app.encrogram.core.api.SecuredNames;
 import app.encrogram.core.api.SecuredResult;
 
 /**
  * "My link" (P14b): one reusable link on our relay. Anyone who opens it sends a request; nothing is accepted here.
  * The states are explicit: LOADING (asking the engine), LOAD_FAILED (the engine's reason, "Try again", and "Delete
  * link" when a link exists that can't be shown: not on our relay, or found by a refused create), NO_LINK, CREATING,
- * HAS_LINK, DELETING. Every engine failure is shown as a readable line with a way out (review 28 Nov 2026: a failed
+ * HAS_LINK, DELETING. While HAS_LINK, {@link SecuredNameSection} draws "Your @name" (its own states, see there). Every engine failure is shown as a readable line with a way out (review 28 Nov 2026: a failed
  * load used to offer only "Create", which then failed because a link existed). The link itself is only ever drawn, copied (sensitive clip),
  * shared (Telegram's share target excluded) or shown as a QR code; it is never logged.
  * Reuse: SecuredBackupScreen's frame (level 2), Telegram's cells, SecuredSheets and SecuredQrSheet (level 1).
@@ -37,6 +38,7 @@ final class SecuredMyLinkActivity extends SecuredBackupScreen {
     private String link;        // only while HAS_LINK
     private boolean unusableLink;   // LOAD_FAILED only: a link exists here that can't be shown, so it can only be deleted
     private String error;       // last failure, shown until the next action
+    private SecuredNameSection names;   // "Your @name": its own state machine, drawn only while HAS_LINK
 
     @Override
     int titleRes() {
@@ -46,6 +48,7 @@ final class SecuredMyLinkActivity extends SecuredBackupScreen {
     @Override
     void onBuild(Context context) {
         content.setPadding(0, 0, 0, 0);
+        names = new SecuredNameSection(this, engine, () -> link, () -> !destroyed, this::render);
         render();
         load();
     }
@@ -57,6 +60,7 @@ final class SecuredMyLinkActivity extends SecuredBackupScreen {
             return;
         }
         error = null;
+        names.reset();
         state = State.LOADING;
         render();
         try {
@@ -186,6 +190,8 @@ final class SecuredMyLinkActivity extends SecuredBackupScreen {
         qr.setOnClickListener(v -> SecuredQrSheet.show(this, link, c.getString(R.string.secmy_qr_title)));
         content.addView(qr);
 
+        names.draw(content, c, rp);
+
         final TextInfoPrivacyCell info = new TextInfoPrivacyCell(c, rp);
         info.setText(c.getString(R.string.secmy_explain));
         content.addView(info);
@@ -218,6 +224,7 @@ final class SecuredMyLinkActivity extends SecuredBackupScreen {
                 if (destroyed) return;
                 if (result instanceof SecuredResult.Ok) {
                     link = ((SecuredResult.Ok<SecuredInvite>) result).getValue().getLink();
+                    names.reset();
                     state = State.HAS_LINK;
                 } else {
                     final SecuredError e = ((SecuredResult.Err) result).getError();
@@ -246,7 +253,9 @@ final class SecuredMyLinkActivity extends SecuredBackupScreen {
         if (engine == null || !deletable()) return;
         final AlertDialog.Builder b = new AlertDialog.Builder(c, SecuredResourcesProvider.get());
         b.setTitle(c.getString(R.string.secmy_delete_title));
-        b.setMessage(c.getString(R.string.secmy_delete_text));
+        final String activeName = names != null ? names.activeLabel() : null;
+        b.setMessage(activeName == null ? c.getString(R.string.secmy_delete_text)
+                : c.getString(R.string.secmy_delete_text) + "\n\n" + c.getString(R.string.secname_delete_note, SecuredNames.display(activeName)));
         b.setNegativeButton(c.getString(R.string.sec_bs_cancel), null);
         b.setPositiveButton(c.getString(R.string.secmy_delete_confirm), (d, w) -> delete());
         final AlertDialog dialog = b.create();
@@ -266,6 +275,7 @@ final class SecuredMyLinkActivity extends SecuredBackupScreen {
                 if (result instanceof SecuredResult.Ok) {
                     link = null;
                     unusableLink = false;
+                    names.reset();
                     state = State.NO_LINK;
                 } else {
                     error = failure(((SecuredResult.Err) result).getError());

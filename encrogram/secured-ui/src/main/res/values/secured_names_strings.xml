@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- @names (route A). Owner may reword. A name is a handle for finding someone's link; it never proves who a person is. -->
+
+    <!-- Connect sheet -->
+    <string name="secname_connect_hint">Paste a link or type an @name</string>
+    <string name="secname_invalid">That isn\'t a valid @name.</string>
+    <string name="secname_looking_up">Looking up %1$s…</string>
+    <string name="secname_free">No one has %1$s.</string>
+    <string name="secname_request_sent">Request sent to %1$s</string>
+
+    <!-- My link: the "Your @name" section -->
+    <string name="secname_header">Your @name</string>
+    <string name="secname_loading">Checking your @name…</string>
+    <string name="secname_none_text">An @name lets people find your link by typing it. It is a handle, not proof of who you are. Encrogram checks each request by hand.</string>
+    <string name="secname_get">Get an @name</string>
+    <string name="secname_requested">%1$s: waiting for approval</string>
+    <string name="secname_send_again">Send again</string>
+    <string name="secname_cancel_request">Cancel request</string>
+    <string name="secname_active">%1$s: people can find you by this name</string>
+    <string name="secname_copy">Copy %1$s</string>
+    <string name="secname_copied">Copied</string>
+    <string name="secname_remove">Ask to remove</string>
+    <string name="secname_elsewhere">%1$s now points to another link. Ask again, or pick another name.</string>
+    <string name="secname_forget">Forget</string>
+    <string name="secname_check_failed">Couldn\'t check your @name.</string>
+    <string name="secname_failed">Could not complete this: %1$s</string>
+    <string name="secname_delete_note">%1$s will stop working.</string>
+
+    <!-- Get an @name sheet -->
+    <string name="secname_sheet_title">Get an @name</string>
+    <string name="secname_sheet_info">Type the name you want. It is checked on Encrogram\'s name list. Nothing is sent from the app: you send the request from your email app.</string>
+    <string name="secname_sheet_hint">name</string>
+    <string name="secname_sheet_rules">Use 3 to 63 letters, digits or hyphens.</string>
+    <string name="secname_sheet_preview">It will appear as %1$s</string>
+    <string name="secname_check">Check</string>
+    <string name="secname_checking">Checking…</string>
+    <string name="secname_taken">%1$s is taken</string>
+    <string name="secname_ask">Ask for %1$s</string>
+</resources>
