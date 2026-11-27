@@ -7,6 +7,7 @@ import app.encrogram.core.internal.FakeCore
 import app.encrogram.core.internal.LinkChecker
 import app.encrogram.core.internal.MyLinkSamples
 import app.encrogram.core.names.NameRules.Check
+import app.encrogram.core.names.NameRules.LabelChange
 import app.encrogram.core.names.NameRules.MyNameStep
 import app.encrogram.core.names.NameRules.Refusal
 import org.junit.Assert.assertEquals
@@ -124,16 +125,37 @@ class NameRulesTest {
     }
 
     @Test
-    fun myNameStepsAfterTheRecord() {
+    fun myNameStepsAfterTheRecord_everyRow() {
         val mine = MyLinkSamples.SHORT_ADDRESS
-        assertEquals(MyName.Requested("alice"), NameRules.afterRecord("alice", mine, null))
-        assertEquals(MyName.Requested("alice"), NameRules.afterRecord("alice", null, null))
-        assertEquals(MyName.Active("alice"), NameRules.afterRecord("alice", mine, MyLinkSamples.COMPACT_ADDRESS))
-        assertEquals(MyName.Active("alice"), NameRules.afterRecord("alice", mine, "simplex:/a#${MyLinkSamples.KEY}?h=encrogram.nytmanager.com"))
         val other = "https://encrogram.nytmanager.com/a#y7Yk_9-Qw3ErTyUiOpAsDfGhJkLzXcVbNm123456789"
-        assertEquals(MyName.Elsewhere("alice"), NameRules.afterRecord("alice", mine, other))
-        assertEquals("no short link of ours: nothing matches", MyName.Elsewhere("alice"), NameRules.afterRecord("alice", null, other))
+        val app = "simplex:/a#${MyLinkSamples.KEY}?h=encrogram.nytmanager.com"
+        val free = NameRules.Record.Free
+        val refused = NameRules.Record.Refused
+        fun points(link: String) = NameRules.Record.Points(link)
+        // label, seen active before, my link, record -> state, what happens to the stored label
+        val rows = listOf(
+            Row(false, mine, points(MyLinkSamples.COMPACT_ADDRESS), MyName.Active("alice"), LabelChange.MARK_SEEN_ACTIVE),
+            Row(false, mine, points(app), MyName.Active("alice"), LabelChange.MARK_SEEN_ACTIVE),
+            Row(true, mine, points(MyLinkSamples.COMPACT_ADDRESS), MyName.Active("alice"), LabelChange.KEEP),
+            Row(false, mine, free, MyName.Requested("alice"), LabelChange.KEEP),
+            Row(false, null, free, MyName.Requested("alice"), LabelChange.KEEP),
+            // Approved once, gone now: the owner removed it. Never "waiting for approval" again.
+            Row(true, mine, free, MyName.None, LabelChange.FORGET),
+            Row(true, null, free, MyName.None, LabelChange.FORGET),
+            Row(false, mine, points(other), MyName.Elsewhere("alice"), LabelChange.KEEP),
+            Row(true, mine, points(other), MyName.Elsewhere("alice"), LabelChange.KEEP),
+            Row(false, null, points(other), MyName.Elsewhere("alice"), LabelChange.KEEP),
+            Row(false, null, points(mine), MyName.Elsewhere("alice"), LabelChange.KEEP),
+            // A record the rules refuse doesn't validly point at my link: Elsewhere, not an error.
+            Row(false, mine, refused, MyName.Elsewhere("alice"), LabelChange.KEEP),
+            Row(true, mine, refused, MyName.Elsewhere("alice"), LabelChange.KEEP),
+        )
+        for (r in rows) {
+            assertEquals("$r", NameRules.AfterRecord(r.state, r.change), NameRules.afterRecord("alice", r.seen, r.myLink, r.record))
+        }
     }
+
+    private data class Row(val seen: Boolean, val myLink: String?, val record: NameRules.Record, val state: MyName, val change: LabelChange)
 
     @Test
     fun logWordsNeverCarryTheLabel() {

@@ -877,6 +877,7 @@ internal class SimplexSecuredEngine internal constructor(
             when (val r = n.resolve(label)) {
                 is NameResolver.Resolution.Found -> ok(callback, NameLookup.Found(label, r.link))
                 NameResolver.Resolution.Free -> ok(callback, NameLookup.Free(label))
+                is NameResolver.Resolution.Refused -> err(callback, r.error)
                 is NameResolver.Resolution.Failed -> err(callback, r.error)
             }
         }
@@ -885,7 +886,9 @@ internal class SimplexSecuredEngine internal constructor(
     /**
      * [MyName] in order ([NameRules]): Off from the config alone; then, on the engine thread with the engine running, the
      * personal link as stored ([storedLink], local) and the stored label; only with both is the record read, on the names
-     * thread, and compared with the link ([NameRules.afterRecord]). The link stays in locals: never in a field, never logged.
+     * thread, and compared with the link ([NameRules.afterRecord]). What that changes in the stored label (seen active, or
+     * forgotten once an approved name is gone) is written back on the engine thread ([changeLabel]). The link stays in
+     * locals: never in a field, never logged.
      */
     override fun myName(callback: SecuredCallback<MyName>) {
         val n = names ?: return myNameIs(callback, MyName.Off)
@@ -893,20 +896,47 @@ internal class SimplexSecuredEngine internal constructor(
             if (!ensureRunning(callback)) return@post
             val stored = storedLink()
             if (stored == StoredLink.Unreadable) return@post err(callback, ErrorMapper.engine("address"))
-            val label = when (val step = NameRules.beforeRecord(hasLink = stored is StoredLink.Present, label = requestedName.get())) {
+            val entry = requestedName.get()
+            val label = when (val step = NameRules.beforeRecord(hasLink = stored is StoredLink.Present, label = entry?.label)) {
                 is NameRules.MyNameStep.Known -> return@post myNameIs(callback, step.state)
                 is NameRules.MyNameStep.ReadRecord -> step.label
             }
+            val seenActive = entry?.seenActive == true
             // Our relay's short form of the link, or null (no short form, or another relay's): then no record matches it.
             val myLink = ourShortLink((stored as StoredLink.Present).shortLink)
             runGuarded(n.thread, callback) {
-                when (val r = n.resolve(label)) {
-                    NameResolver.Resolution.Free -> myNameIs(callback, NameRules.afterRecord(label, myLink, null))
-                    is NameResolver.Resolution.Found -> myNameIs(callback, NameRules.afterRecord(label, myLink, r.link))
-                    is NameResolver.Resolution.Failed -> err(callback, r.error)
+                val record = when (val r = n.resolve(label)) {
+                    NameResolver.Resolution.Free -> NameRules.Record.Free
+                    is NameResolver.Resolution.Found -> NameRules.Record.Points(r.link)
+                    is NameResolver.Resolution.Refused -> NameRules.Record.Refused
+                    is NameResolver.Resolution.Failed -> return@runGuarded err(callback, r.error)
+                }
+                val after = NameRules.afterRecord(label, seenActive, myLink, record)
+                if (after.change == NameRules.LabelChange.KEEP) {
+                    myNameIs(callback, after.state)
+                } else {
+                    post(callback) {
+                        changeLabel(label, after.change)
+                        myNameIs(callback, after.state)
+                    }
                 }
             }
         }
+    }
+
+    /**
+     * Engine thread: [change] to the stored label, only while the engine runs and [label] is still the one stored, so a
+     * reset or a new request made while the record was read is never written over (nor into the next profile's folder).
+     */
+    private fun changeLabel(label: String, change: NameRules.LabelChange) {
+        if (state != EngineState.RUNNING || ctrl == 0L) return
+        val done = when (change) {
+            NameRules.LabelChange.KEEP -> return
+            NameRules.LabelChange.MARK_SEEN_ACTIVE -> requestedName.markSeenActive(label)
+            NameRules.LabelChange.FORGET -> requestedName.forget(label)
+        }
+        val word = if (change == NameRules.LabelChange.FORGET) "requested_removed" else "requested_seen_active"
+        if (done) SecuredLog.i(Ev.NAMES, word) else SecuredLog.w(Ev.NAMES, word + "_not_written")
     }
 
     private fun myNameIs(callback: SecuredCallback<MyName>, state: MyName) {

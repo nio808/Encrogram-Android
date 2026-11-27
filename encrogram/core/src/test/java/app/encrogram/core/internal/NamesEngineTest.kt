@@ -23,6 +23,8 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * `@names`, route A, through the engine with a fake names host ([FakeNamesHost]): the status, body cap, record parsing and
@@ -316,7 +318,7 @@ class NamesEngineTest {
     }
 
     @Test
-    fun myNameWithNoAnswerIsNetwork_andABrokenRecordIsInvalid() {
+    fun myNameWithNoAnswerIsNetwork_andABodyThatIsNoRecordIsInvalid() {
         running()
         hasMyLink()
         setLabel("alice").value()
@@ -324,8 +326,151 @@ class NamesEngineTest {
         assertEquals(Kind.NETWORK, myName().error().kind)
         host.reply = FakeNamesHost.Reply(429)
         assertEquals(Kind.NETWORK, myName().error().kind)
-        host.reply = record(name = "bob.$SFX")
+        // Not a record at all (the client's own check, not the rules): still no usable answer.
+        host.reply = FakeNamesHost.Reply(200, "<html>hello</html>")
         assertRecordInvalid(myName())
+        assertEquals("alice", labelFile.readText())
+    }
+
+    @Test
+    fun aRecordTheRulesRefuseIsElsewhereInMyName_whileLookUpStillFailsClosed() {
+        // Changed on purpose (28 Nov 2026): it doesn't validly point at my link, so it isn't an error for myName.
+        running()
+        hasMyLink()
+        setLabel("alice").value()
+        for (bad in listOf(record(name = "bob.$SFX"), record(contact = MyLinkSamples.FOREIGN_SHORT_ADDRESS), record(contact = MyLinkSamples.FULL_ADDRESS))) {
+            host.reply = bad
+            assertEquals(MyName.Elsewhere("alice"), myName().value())
+            assertRecordInvalid(lookUp())
+        }
+        assertEquals("kept", "alice", labelFile.readText())
+    }
+
+    // ---- an approved name, later removed (seen active) ----------------------------------------------------------------
+
+    @Test
+    fun anApprovedNameThatIsRemovedIsNone_neverWaitingForApprovalAgain() {
+        running()
+        hasMyLink()
+        setLabel("alice").value()
+        host.reply = FakeNamesHost.Reply(404)
+        assertEquals("not approved yet", MyName.Requested("alice"), myName().value())
+        host.reply = record()
+        assertEquals(MyName.Active("alice"), myName().value())
+        assertEquals("seen active, in the same file", "alice\nactive", labelFile.readText())
+        assertTrue(logs.contains("NAMES kind=requested_seen_active"))
+
+        // The owner removed it: not "waiting for approval", and the label is forgotten.
+        host.reply = FakeNamesHost.Reply(404)
+        assertEquals(MyName.None, myName().value())
+        assertFalse(labelFile.exists())
+        assertTrue(logs.contains("NAMES kind=requested_removed"))
+        val asked = host.files.size
+        assertEquals(MyName.None, myName().value())
+        assertEquals("nothing left to look up", asked, host.files.size)
+    }
+
+    @Test
+    fun aNameSeenActiveThenElsewhereIsForgottenOnceItIsFree() {
+        running()
+        hasMyLink()
+        setLabel("alice").value()
+        host.reply = record()
+        assertEquals(MyName.Active("alice"), myName().value())
+        host.reply = record(contact = OTHER_LINK)
+        assertEquals(MyName.Elsewhere("alice"), myName().value())
+        assertEquals("alice\nactive", labelFile.readText())
+        host.reply = FakeNamesHost.Reply(404)
+        assertEquals(MyName.None, myName().value())
+        assertFalse(labelFile.exists())
+    }
+
+    @Test
+    fun aNewRequestStartsOver() {
+        running()
+        hasMyLink()
+        setLabel("alice").value()
+        host.reply = record()
+        assertEquals(MyName.Active("alice"), myName().value())
+        setLabel("bob").value()
+        host.reply = FakeNamesHost.Reply(404)
+        assertEquals(MyName.Requested("bob"), myName().value())
+        // Asking again for a label once seen: waiting for approval again, not removed.
+        setLabel("alice").value()
+        assertEquals(MyName.Requested("alice"), myName().value())
+    }
+
+    @Test
+    fun forgettingTheLabelInEveryStateThatHoldsOneLeavesNone() {
+        running()
+        val paths = listOf(
+            listOf(FakeNamesHost.Reply(404) to MyName.Requested("alice")),
+            listOf(record() to MyName.Active("alice")),
+            listOf(record(contact = OTHER_LINK) to MyName.Elsewhere("alice")),
+            listOf(record(name = "bob.$SFX") to MyName.Elsewhere("alice")),
+            listOf(record() to MyName.Active("alice"), record() to MyName.Active("alice")),
+            listOf(record() to MyName.Active("alice"), record(contact = OTHER_LINK) to MyName.Elsewhere("alice")),
+            listOf(record() to MyName.Active("alice"), record(name = "bob.$SFX") to MyName.Elsewhere("alice")),
+        )
+        for (path in paths) {
+            hasMyLink()
+            setLabel("alice").value()
+            for ((reply, state) in path) {
+                host.reply = reply
+                assertEquals("$path", state, myName().value())
+            }
+            setLabel(null).value()
+            assertFalse("$path", labelFile.exists())
+            val asked = host.files.size
+            host.reply = record()
+            assertEquals("$path", MyName.None, myName().value())
+            h.core.exact("/_show_address 1", storeError("userContactLinkNotFound"))
+            assertEquals("$path", MyName.NoLink, myName().value())
+            assertEquals("the host isn't asked about a forgotten label", asked, host.files.size)
+        }
+    }
+
+    @Test
+    fun aResetWhileTheRecordIsReadWritesNothingIntoTheNextProfile() {
+        running()
+        hasMyLink()
+        setLabel("alice").value()
+        host.reply = record()
+        val gate = CountDownLatch(1)
+        host.gate = gate
+        val name = Answer<MyName>()
+        h.engine.myName(name)
+        h.waitFor("the lookup") { host.files.size == 1 }
+
+        val reset = Answer<Unit>()
+        h.engine.resetSecured(reset)
+        h.waitFor("the reset", 10_000) { reset.results.isNotEmpty() }
+        reset.value()
+        gate.countDown()
+        h.waitFor("the answer") { name.results.isNotEmpty() }
+        h.awaitIdle()
+        assertFalse("not marked seen in the new profile's folder", labelFile.exists())
+    }
+
+    @Test
+    fun aNewRequestWhileTheRecordIsReadIsNotWrittenOver() {
+        running()
+        hasMyLink()
+        setLabel("alice").value()
+        host.reply = record()
+        val gate = CountDownLatch(1)
+        host.gate = gate
+        val name = Answer<MyName>()
+        h.engine.myName(name)
+        h.waitFor("the lookup") { host.files.size == 1 }
+
+        val bob = Answer<Unit>()
+        h.engine.setRequestedName("bob", bob)
+        h.waitFor("the new request") { bob.results.isNotEmpty() }
+        gate.countDown()
+        h.waitFor("the answer") { name.results.isNotEmpty() }
+        h.awaitIdle()
+        assertEquals("bob's request, not marked seen for alice's record", "bob", labelFile.readText())
     }
 
     // ---- setRequestedName -----------------------------------------------------------------------------------------------
@@ -413,6 +558,7 @@ class NamesEngineTest {
 
     companion object {
         const val SFX = "names.example.com"
+        const val OTHER_LINK = "https://encrogram.nytmanager.com/a#y7Yk_9-Qw3ErTyUiOpAsDfGhJkLzXcVbNm123456789"
         const val BASE = "https://encrogram.nytmanager.com/names/"
 
         fun namesConfig(base: String? = BASE, suffix: String? = SFX) = EngineHarness.CONFIG.let {
@@ -432,12 +578,15 @@ internal class FakeNamesHost : NamesHost {
     class Reply(val code: Int, val body: String? = null, val declared: Boolean = true)
 
     @Volatile var reply: Reply? = Reply(404)
+    /** When set, each GET waits for it (a slow host) once it is counted in [files]. */
+    @Volatile var gate: CountDownLatch? = null
     val files = CopyOnWriteArrayList<String>()
     val threads = CopyOnWriteArrayList<String>()
 
     override fun <T> get(fileName: String, read: (code: Int, declaredLength: Long, body: InputStream?) -> T): T {
         files.add(fileName)
         threads.add(Thread.currentThread().name)
+        gate?.let { check(it.await(10, TimeUnit.SECONDS)) { "gate never opened" } }
         val r = reply ?: throw IOException("no answer")
         val bytes = r.body?.toByteArray()
         val declared = if (r.declared && bytes != null) bytes.size.toLong() else -1L

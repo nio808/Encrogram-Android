@@ -286,7 +286,7 @@ serves: infra runbook 14.4. Contract: `api/SecuredNames.kt` (`SecuredNames`, `Na
 | `NamesClient.kt` | Status and body: 200 is a record (`name` and `simplexContact[0]`; strict UTF-8 JSON, 16 KB cap), 404 not found, 429 busy, anything else (3xx included) a server error, no answer network. Builds the path only from an exact label and a DNS-name suffix. |
 | `NameRules.kt` | Pure: names on only with a valid base (the backup address rules) and suffix; a record is usable only with exactly `label.<suffix>` as its `name` and a short contact link (`/a#`, https or `simplex:`) that `checkLink` approves, with a whole key; the `MyName` steps. |
 | `NameResolver.kt` | The one step both `lookUpName` and `myName` use: GET, then the rules. |
-| `RequestedNameStore.kt` | The label this phone asked for: `noBackupFilesDir/encrogram-secured/requested_name`, deleted by "Reset Secured" and "Delete Secured profile". |
+| `RequestedNameStore.kt` | The label this phone asked for and whether its record was ever seen pointing at this phone's link (a second line, `active`, written in the same rename): `noBackupFilesDir/encrogram-secured/requested_name`, deleted by "Reset Secured" and "Delete Secured profile". |
 
 `LinkChecker.isShortContactLink` and `LinkChecker.sameShortLink` (same kind, key and host set, so the https and
 `simplex:` forms of one link match) are the link pieces.
@@ -298,13 +298,19 @@ serves: infra runbook 14.4. Contract: `api/SecuredNames.kt` (`SecuredNames`, `Na
   engine, network or backup thread. `lookUpName` needs no chat core and works in any engine state. `myName` reads the
   personal link (`/_show_address`, local) and the label on the engine thread, and needs the engine running. Answers are
   posted to the main thread.
-- **`myName`:** `Off` (from the config alone) -> `NoLink` -> `None` -> GET: not found `Requested`, the same link
-  `Active`, another link `Elsewhere`. Only the last three contact the host.
+- **`myName`:** `Off` (from the config alone) -> `NoLink` -> `None` -> GET, then the table in `NameRules`: the same link
+  `Active` (and the label marked seen active); not found `Requested` while never seen active, `None` with the label
+  forgotten once it was (an approved name the owner removed); another link, or a record the rules refuse, `Elsewhere`.
+  Only the last four contact the host. The label change is written on the engine thread, only while the engine runs and
+  the label is still the one looked up.
 - **Errors:** not a label, or a record that breaks the rules (wrong name, not a contact link, another relay, cut-off key,
-  over 16 KB, not a record): `INVALID_LINK`; no answer, 429 or a server error: `NETWORK`; names off: `NOT_ALLOWED`.
+  over 16 KB, not a record): `INVALID_LINK`; no answer, 429 or a server error: `NETWORK`; names off: `NOT_ALLOWED`. In
+  `myName` a record the rules refuse (`NameRules.check`) is `Elsewhere` instead; over 16 KB or not a record stays an error.
 - **Logs:** `NAMES` with fixed words (`lookup_found`, `lookup_free`, `lookup_fail_<kind>`, `my_name_<state>`,
-  `requested_set`, `requested_forgotten`), HTTP status as the count. Never a label, name, link or record.
-- **Tests:** `NamesClientTest`, `NameRulesTest`, `SameShortLinkTest`, `NamesEngineTest` (fake host through the harness).
+  `requested_set`, `requested_forgotten`, `requested_seen_active`, `requested_removed`), HTTP status as the count. Never a
+  label, name, link or record.
+- **Tests:** `NamesClientTest`, `NameRulesTest`, `RequestedNameStoreTest`, `SameShortLinkTest`, `NamesEngineTest` (fake
+  host through the harness).
 - **Not verified:** the real HTTPS path against our host (14.4 isn't deployed), and on a device.
 
 ## Fetching the native libraries
