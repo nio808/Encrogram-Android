@@ -18,6 +18,7 @@ import android.text.TextUtils;
 import android.text.style.CharacterStyle;
 import android.text.style.ClickableSpan;
 import android.view.View;
+import android.view.SoundEffectConstants;
 import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityNodeInfo;
 
@@ -30,6 +31,13 @@ import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.Components.AvatarDrawable;
 import org.telegram.ui.Components.CheckBoxBase;
 import org.telegram.ui.Components.MsgClockDrawable;
+import org.telegram.ui.Components.TextStyleSpan;
+import org.telegram.ui.Components.spoilers.SpoilerEffect;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Stack;
+import java.util.concurrent.atomic.AtomicReference;
 
 import app.encrogram.core.api.MediaKind;
 import app.encrogram.core.api.MediaState;
@@ -148,6 +156,15 @@ abstract class SecuredMediaCell extends View {
     private boolean captionTimeLine;
     private final RectF captionRect = new RectF();
     private CharacterStyle pressedLink;
+    // Secret runs in the caption (SimpleX's spoiler, mapped to Telegram's TextStyleSpan spoiler flag): hidden with
+    // Telegram's SpoilerEffect, the way SharedLinkCell does for a laid-out description. Reveal is per bound message.
+    private final List<SpoilerEffect> captionSpoilers = new ArrayList<>();
+    private final Stack<SpoilerEffect> spoilersPool = new Stack<>();
+    private final AtomicReference<Layout> captionPatched = new AtomicReference<>();
+    private boolean spoilersRevealed;
+    private boolean spoilerRevealing;
+    /** Bumped when the bound message changes or the reveal is cut short: a late ripple callback of an old state does nothing. */
+    private int revealGen;
 
     private final AvatarDrawable avatar;
     private boolean drawAvatar;
@@ -202,6 +219,7 @@ abstract class SecuredMediaCell extends View {
         this.captionBelow = this.caption != null;
         this.pinnedBottom = pinnedBottom;
         pressedLink = null;
+        if (!sameMessage) resetSpoilers();
         this.group = group;
         this.notes = notes;
         if (!sameFile && media != null) {
@@ -394,6 +412,7 @@ abstract class SecuredMediaCell extends View {
             captionLayoutText = caption;
             captionLayoutWidth = width;
             captionLayoutSize = size;
+            rebuildSpoilers();
         }
         final int last = captionLayout.getLineCount() - 1;
         final int status = out && !notes ? dp(20) : 0;
@@ -587,8 +606,83 @@ abstract class SecuredMediaCell extends View {
         captionPaint.linkColor = color(out ? Theme.key_chat_messageLinkOut : Theme.key_chat_messageLinkIn);
         canvas.save();
         canvas.translate(captionRect.left, captionRect.top);
-        captionLayout.draw(canvas);
+        // Secret runs are painted over with dots (and revealed with a ripple); with none it is a plain layout.draw.
+        SpoilerEffect.renderWithRipple(this, false, captionPaint.getColor(), 0, captionPatched, 0, captionLayout, captionSpoilers, canvas, false);
         canvas.restore();
+    }
+
+    // ---- secret text -----------------------------------------------------------------------------------------
+
+    /** A different message is bound: hidden again, nothing left over from the old one. */
+    private void resetSpoilers() {
+        revealGen++;
+        spoilersRevealed = false;
+        spoilerRevealing = false;
+        captionLayoutText = null;   // forces the layout (and its spoiler list) to be rebuilt
+        recycleSpoilers();
+    }
+
+    private void recycleSpoilers() {
+        for (SpoilerEffect e : captionSpoilers) e.setOnRippleEndCallback(null);
+        spoilersPool.addAll(captionSpoilers);
+        captionSpoilers.clear();
+        captionPatched.set(null);
+    }
+
+    /** After a new caption layout: one SpoilerEffect per laid-out secret run, unless this message is already revealed. */
+    private void rebuildSpoilers() {
+        if (spoilerRevealing) {
+            // The layout changed under a running reveal: finish it.
+            revealGen++;
+            spoilerRevealing = false;
+            spoilersRevealed = true;
+        }
+        recycleSpoilers();
+        if (!spoilersRevealed && captionLayout.getText() instanceof Spanned) {
+            SpoilerEffect.addSpoilers(this, captionLayout, spoilersPool, captionSpoilers);
+        }
+        spoilersPool.clear();
+    }
+
+    private boolean spoilerAt(float x, float y) {
+        for (SpoilerEffect e : captionSpoilers) {
+            if (e.getBounds().contains((int) x, (int) y)) return true;
+        }
+        return false;
+    }
+
+    /** ChatMessageCell's / SharedLinkCell's reveal: a ripple from the tap over every run, then the runs are gone. */
+    private void revealCaptionSpoilers(float x, float y) {
+        if (spoilerRevealing || captionSpoilers.isEmpty()) return;
+        playSoundEffect(SoundEffectConstants.CLICK);
+        spoilerRevealing = true;
+        final int gen = ++revealGen;
+        captionSpoilers.get(0).setOnRippleEndCallback(() -> post(() -> {
+            if (gen != revealGen) return;
+            spoilerRevealing = false;
+            spoilersRevealed = true;
+            recycleSpoilers();
+            invalidate();
+        }));
+        final float rad = (float) Math.hypot(captionRect.width(), captionRect.height());
+        for (SpoilerEffect e : captionSpoilers) e.startRipple(x, y, rad);
+    }
+
+    /** The caption with every secret run turned into block characters (for TalkBack and plain-text uses). */
+    static CharSequence maskSecrets(CharSequence text) {
+        if (!(text instanceof Spanned)) return text;
+        final Spanned sp = (Spanned) text;
+        final char[] c = text.toString().toCharArray();
+        boolean any = false;
+        for (TextStyleSpan span : sp.getSpans(0, sp.length(), TextStyleSpan.class)) {
+            if (!span.isSpoiler()) continue;
+            final int end = Math.min(c.length, sp.getSpanEnd(span));
+            for (int i = Math.max(0, sp.getSpanStart(span)); i < end; i++) {
+                if (!Character.isWhitespace(c[i])) c[i] = '\u2592';
+            }
+            any = true;
+        }
+        return any ? new String(c) : text;
     }
 
     private void drawTime(Canvas canvas) {
@@ -708,7 +802,13 @@ abstract class SecuredMediaCell extends View {
         pressedLink = null;
         if (!quoteRect.isEmpty() && quoteRect.contains(x, y)) return HIT_QUOTE;
         if (captionBelow && body.contains(x, y) && y >= captionRect.top - dp(6)) {
-            // The caption area opens nothing (as in Telegram), except a link in it.
+            // The caption area opens nothing (as in Telegram), except a link in it. A secret run comes first: a tap
+            // on it only reveals (also over a link inside it), and opens neither the viewer nor the link.
+            final float cx = x - captionRect.left, cy = y - captionRect.top;
+            if (spoilerAt(cx, cy)) {
+                revealCaptionSpoilers(cx, cy);
+                return HIT_NONE;
+            }
             pressedLink = linkAt(x - captionRect.left, y - captionRect.top);
             return pressedLink != null ? HIT_LINK : HIT_NONE;
         }
@@ -773,7 +873,7 @@ abstract class SecuredMediaCell extends View {
         } else if (moving()) {
             sb.append(", ").append(transferLine());
         }
-        if (caption != null) sb.append(", ").append(caption.toString());
+        if (caption != null) sb.append(", ").append((spoilersRevealed ? caption : maskSecrets(caption)).toString());
         if (message.getOutgoing() && !notes) sb.append(", ").append(getContext().getString(SecuredMessageCell.wordFor(message.getStatus())));   // only what the engine reported
         sb.append(", ").append(timeText);
         return sb.toString();

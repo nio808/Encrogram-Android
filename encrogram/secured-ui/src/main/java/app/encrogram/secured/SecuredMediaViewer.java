@@ -42,6 +42,7 @@ import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.LocaleController;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.Theme;
+import org.telegram.ui.Components.spoilers.SpoilersTextView;
 
 import java.util.Collection;
 
@@ -385,8 +386,12 @@ final class SecuredMediaViewer {
 
     /** Telegram's PhotoViewer look: white 16sp text on a translucent black band at the bottom, scrolling after a third of the screen. */
     private void buildCaption(CharSequence caption, @Nullable java.util.function.Consumer<android.text.style.CharacterStyle> onLink) {
-        final TextView tv = new TextView(context);
+        // Telegram's SpoilersTextView hides secret runs with SpoilerEffect and reveals on tap (its click detector runs
+        // before our listener, so a reveal tap does not toggle the bars). Inert links are not ClickableSpans, so its
+        // own link handling stays idle.
+        final TextView tv = new SpoilersTextView(context);
         tv.setText(inertLinks(caption));
+        tv.setContentDescription(SecuredMediaCell.maskSecrets(caption));   // TalkBack never reads a secret
         tv.setTextColor(Color.WHITE);
         tv.setLinkTextColor(0xFF8CC8FF);
         tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16);
