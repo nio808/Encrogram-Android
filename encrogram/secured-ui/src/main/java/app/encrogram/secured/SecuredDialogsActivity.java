@@ -138,6 +138,8 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
     private ActionBarMenuItem pinItem, muteItem, archiveItem, otherItem;
     private ActionBarMenuItem moreItem;     // the ⋮ menu of the list
     private View backupBanner;               // "Back up Secured", while no backup is on
+    private View requestsBanner;             // "Contact requests (n)", while someone waits on the personal link
+    private TextView requestsBannerTitle;
     private ImageView actionModeClose;
     private ChatRowMapper.Labels labels;
     private FlagSecureReason flagSecure;
@@ -297,6 +299,11 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         }
 
         @Override
+        public void onContactRequestsChanged() {
+            AndroidUtilities.runOnUIThread(() -> refreshRequestsBanner());
+        }
+
+        @Override
         public void onBackupStateChanged() {
             AndroidUtilities.runOnUIThread(() -> refreshBackupBanner());
         }
@@ -379,6 +386,7 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         if (flagSecure != null) flagSecure.attach();
         Kit.reassertSecure(getParentActivity());
         ensureEngine();
+        refreshRequestsBanner();
         if (host == null) {
             background.arm();
             consumePending();
@@ -491,6 +499,8 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         listColumn.setOrientation(LinearLayout.VERTICAL);
         backupBanner = buildBackupBanner(context);
         listColumn.addView(backupBanner, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        requestsBanner = buildRequestsBanner(context);
+        listColumn.addView(requestsBanner, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         listColumn.addView(buildList(context), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 0, 1f));
         listFrame = listColumn;
         body.addView(startingView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
@@ -823,6 +833,40 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         backupBanner.setVisibility(show ? View.VISIBLE : View.GONE);
     }
 
+    // ---- contact requests (P14b) -------------------------------------------------------------------------------
+
+    private View buildRequestsBanner(Context context) {
+        final LinearLayout row = new LinearLayout(context);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(dp(16), dp(10), dp(16), dp(10));
+        row.setBackground(Kit.roundRect(androidx.core.graphics.ColorUtils.setAlphaComponent(SecuredResourcesProvider.accentFill(), 0x22), 12));
+        row.setClickable(true);
+        row.setOnClickListener(v -> SecuredRequestsSheet.show(this, engine, this::openChat));
+        requestsBannerTitle = Kit.text(context, "", 15, SecuredResourcesProvider.accentText(), true);
+        requestsBannerTitle.setSingleLine(true);
+        row.addView(requestsBannerTitle);
+        final TextView sub = Kit.text(context, context.getString(R.string.secmy_banner_text), 13, Kit.color(Theme.key_windowBackgroundWhiteGrayText), false);
+        row.addView(sub, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
+        final FrameLayout holder = new FrameLayout(context);
+        holder.addView(row, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP, 12, 6, 12, 6));
+        holder.setVisibility(View.GONE);
+        return holder;
+    }
+
+    /** The banner shows while the engine holds at least one waiting request (and only on the list itself). */
+    private void refreshRequestsBanner() {
+        if (destroyed || requestsBanner == null || fragmentView == null) return;
+        int count = 0;
+        try {
+            if (mode == Mode.LIST && engine != null) count = engine.contactRequests().size();
+        } catch (Throwable ignored) {
+        }
+        if (count > 0 && requestsBannerTitle != null) {
+            requestsBannerTitle.setText(fragmentView.getContext().getString(R.string.secmy_banner_title, count));
+        }
+        requestsBanner.setVisibility(count > 0 ? View.VISIBLE : View.GONE);
+    }
+
     // ---- state -> UI -----------------------------------------------------------------------------------------
 
     private void updateMode() {
@@ -864,6 +908,7 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         fab.setVisibility(m == Mode.LIST ? View.VISIBLE : View.GONE);
         if (moreItem != null) moreItem.setVisibility(m == Mode.LIST ? View.VISIBLE : View.GONE);
         refreshBackupBanner();
+        refreshRequestsBanner();
         if (m == Mode.FAILED) {
             String message = lastError;
             if (message == null && engine == null) {
