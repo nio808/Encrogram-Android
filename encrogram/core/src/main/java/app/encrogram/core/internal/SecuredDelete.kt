@@ -1,0 +1,82 @@
+package app.encrogram.core.internal
+
+import app.encrogram.core.api.SecuredError
+
+/**
+ * What became of this phone's backup copy on our server when it was to be deleted: the outcome of the engine's one
+ * delete (R6.3: HEAD, then DELETE only for this phone's own last upload), shared by "turn off backup" and "Delete
+ * Secured profile".
+ */
+internal enum class ServerCopy {
+    /** Nothing to delete (no words on this phone). */
+    NONE,
+    /** Deleted, or already gone. */
+    DELETED,
+    /** Another phone's copy, or one this phone can't prove is its own: left for that phone (R6.3). */
+    KEPT,
+    /** The key that names the copy can't be read, so it can't be found from here. */
+    UNREADABLE,
+    /** The server couldn't be reached or refused, and nothing remembers the copy for a later try. */
+    FAILED,
+    /** The same, but the copy is queued for a later try ("turn off backup" only). */
+    FAILED_QUEUED,
+    /** This build has no backup server. */
+    NOT_CONFIGURED;
+
+    /** What stayed on the server once this phone's words are gone, as the sentence to show; null when nothing did. */
+    fun stayed(): SecuredError? = when (this) {
+        KEPT -> SecuredError(SecuredError.Kind.NOT_ALLOWED, ErrorMapper.SERVER_COPY_KEPT)
+        UNREADABLE -> SecuredError(SecuredError.Kind.ENGINE, ErrorMapper.SERVER_COPY_UNREACHABLE)
+        FAILED_QUEUED -> SecuredError(SecuredError.Kind.NETWORK, ErrorMapper.SERVER_COPY_NOT_DELETED)
+        NONE, DELETED, FAILED, NOT_CONFIGURED -> null
+    }
+}
+
+/**
+ * The order of "Delete Secured profile" ([app.encrogram.core.api.SecuredEngine.deleteSecured], product v1, P11), run
+ * on the backup thread, where uploads also run, so none can slip in between:
+ *
+ * 1. with backup on, delete this phone's copy on our server first ([Steps.removeServerCopy], the same delete as
+ *    "turn off backup" but with nothing queued for later). If that fails, stop: nothing on this phone is touched;
+ * 2. turn backup off on this phone ([Steps.turnOffBackup]: words, keys and state, as "turn off backup" does), so an
+ *    upload already queued behind this task finds nothing to seal;
+ * 3. one more try at older copies a past "turn off backup" couldn't delete ([Steps.retryOldDeletes], best effort): the
+ *    reset deletes the list that remembers them;
+ * 4. everything "Reset Secured" does ([Steps.reset]): ends in NEEDS_PROFILE.
+ *
+ * A server copy this phone can't delete for a reason the network won't fix (another phone's copy, or the key that
+ * names it is gone) doesn't stop the deletion: the phone is wiped and the result says what stayed ([ServerCopy.stayed],
+ * the sentences "turn off backup" uses). Pure: the engine supplies the steps, tests supply their own.
+ */
+internal class SecuredDelete(private val steps: Steps) {
+
+    interface Steps {
+        fun backupOn(): Boolean
+        /** Must never queue a later retry: a failure leaves everything as it was. */
+        fun removeServerCopy(): ServerCopy
+        /** [stayed]: what stayed on the server, for the backup state's last error (null: nothing). */
+        fun turnOffBackup(stayed: SecuredError?)
+        /** Best effort; never stops the deletion. */
+        fun retryOldDeletes()
+        /** "Reset Secured"; [done] gets null when it finished, else why not. */
+        fun reset(done: (SecuredError?) -> Unit)
+    }
+
+    /** [done] runs exactly once: null when the profile is gone and nothing stayed behind, else the error. */
+    fun run(done: (SecuredError?) -> Unit) {
+        var stayed: SecuredError? = null
+        if (steps.backupOn()) {
+            val copy = steps.removeServerCopy()
+            when (copy) {
+                ServerCopy.FAILED, ServerCopy.FAILED_QUEUED ->
+                    return done(SecuredError(SecuredError.Kind.NETWORK, ErrorMapper.DELETE_SERVER_COPY_FAILED))
+                ServerCopy.NOT_CONFIGURED -> return done(ErrorMapper.notAllowed(ErrorMapper.BACKUP_NOT_CONFIGURED))
+                else -> stayed = copy.stayed()
+            }
+            steps.turnOffBackup(stayed)
+        }
+        steps.retryOldDeletes()
+        val left = stayed
+        steps.reset { error -> done(error ?: left) }
+    }
+}

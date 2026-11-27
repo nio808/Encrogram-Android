@@ -119,6 +119,27 @@ internal object InputRules {
         return best.ifEmpty { null }
     }
 
+    /** A report's comment, in characters, as the user typed it (SecuredEngine.reportMessage). */
+    const val MAX_REPORT_COMMENT_CHARS = 1024
+
+    /**
+     * A report's comment for `/_report ... reason=<r> <text>`: like `search=`, a plain-text argument (textP,
+     * Commands.hs:5898) passed through JNI as modified UTF-8 (gotcha G1), so characters outside the BMP (most emoji)
+     * and lone surrogates would arrive mangled, and U+0000 would end the command. They are dropped, as are other
+     * control characters except tab and line breaks; the rest is trimmed. Empty when nothing is left. Idempotent.
+     */
+    fun reportComment(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val cp = raw.codePointAt(i)
+            val keep = cp == '\t'.code || cp == '\n'.code || cp in 0x20 until 0x7F || (cp in 0xA0..0xFFFF && cp !in 0xD800..0xDFFF)
+            if (keep) sb.appendCodePoint(cp)
+            i += Character.charCount(cp)
+        }
+        return sb.toString().trim()
+    }
+
     /**
      * A security code for `/_verify code` (Commands.hs verifyCodeP: digits and spaces only, the rest of the
      * command must be empty). Whitespace runs become one space. Null when anything else is in it.

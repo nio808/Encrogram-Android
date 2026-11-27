@@ -490,7 +490,9 @@ class GroupsTest {
         assertEquals(MemberRole.ADMIN, me.role)
         assertEquals(MemberStatus.CONNECTED, me.status)
         assertNull("our own membership is never linked to a contact", me.memberContactId)
-        assertEquals(CoreMember(5, "Bob", MemberRole.MEMBER, MemberStatus.CONNECTED, false, 5L, active = true), ms[1])
+        // P11: the member's own settings come through as JSON (to send back whole when hiding their messages).
+        assertEquals(CoreMember(5, "Bob", MemberRole.MEMBER, MemberStatus.CONNECTED, false, 5L, active = true,
+            settingsJson = """{"showMessages":true}"""), ms[1])
         assertEquals(MemberStatus.INVITED, ms[2].status)
         assertEquals(MemberRole.OWNER, ms[2].role)
         assertFalse(ms[2].active)

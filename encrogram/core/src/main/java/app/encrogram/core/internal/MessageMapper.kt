@@ -26,36 +26,40 @@ internal object MessageMapper {
         val deleted = i.deleted
         val event = i.event
         val service = event != null
+        // A blocked member's row and a report carry no content of their own beyond what the parser kept (P11).
+        val hidden = deleted || service || i.blockedSender
         val sender = i.sender?.takeIf { i.group && !i.outgoing }
-        val moderate = !deleted && !service && i.group && !i.outgoing && i.shared && sender != null &&
+        val moderate = !hidden && i.report == null && i.group && !i.outgoing && i.shared && sender != null &&
             myRole != null && myRole >= MemberRole.MODERATOR && myRole >= sender.role
         return SecuredMessage(
             chatId = i.chatId,
             messageId = i.itemId,
             outgoing = i.outgoing,
-            text = if (deleted || service) "" else i.text,
+            text = if (hidden) "" else i.text,
             timeMs = i.timeMs,
             status = i.status,
-            replyTo = if (deleted || service) null else i.quote?.let {
+            replyTo = if (hidden) null else i.quote?.let {
                 QuotePreview(it.itemId, InputRules.preview(MediaMapper.quoteText(it.shownText)), it.outgoing, MediaMapper.kindOfContentType(it.msgContentType))
             },
             edited = i.edited,
             deleted = deleted,
             // Notes have no shared message id (never sent); the core edits them locally with no time limit
             // (meta.editable: not deleted, not forwarded). "For everyone" has no meaning for a note.
-            canEdit = !deleted && !service && i.outgoing && (i.shared || i.local) && i.editable && i.msgContentType == "text",
-            canDeleteForEveryone = moderate || (!deleted && !service && !i.local && i.outgoing && i.shared && i.deletable),
+            canEdit = !hidden && i.outgoing && (i.shared || i.local) && i.editable && i.msgContentType == "text",
+            canDeleteForEveryone = moderate || (!hidden && i.report == null && !i.local && i.outgoing && i.shared && i.deletable),
             forwarded = i.forwarded,
-            reactions = if (deleted || service) emptyList() else i.reactions,
+            reactions = if (hidden || i.report != null) emptyList() else i.reactions,
             expiresAtMs = i.expiresAtMs,
             sender = sender?.let { MessageSender(it.memberId, it.displayName, it.role, it.avatar) },
             event = event,
-            media = if (deleted || service) null else MediaMapper.map(i),
+            media = if (hidden) null else MediaMapper.map(i),
             history = i.history,
-            mentions = if (deleted || service) emptyMap() else i.mentions,
-            mentionsMe = i.mentionsMe && !i.outgoing && !deleted,
+            mentions = if (hidden) emptyMap() else i.mentions,
+            mentionsMe = i.mentionsMe && !i.outgoing && !hidden,
             unread = i.unread,
-            formatted = if (deleted || service) null else i.formatted,
+            formatted = if (hidden) null else i.formatted,
+            report = i.report,
+            blockedSender = i.blockedSender,
         )
     }
 
@@ -64,7 +68,7 @@ internal object MessageMapper {
      * which shows its name. Null for a deleted item.
      */
     private fun previewText(item: CoreItem): String? {
-        if (item.deleted) return null
+        if (item.deleted || item.blockedSender) return null
         val file = item.file
         if (item.text.isEmpty() && file != null && MediaMapper.kindOf(item) == MediaKind.FILE) {
             return MediaMapper.displayName(file.name)
@@ -73,7 +77,7 @@ internal object MessageMapper {
     }
 
     /** The media kind of an item shown as a row's last message; null for text, deleted items and a null item. */
-    private fun mediaOf(item: CoreItem?) = item?.takeUnless { it.deleted }?.let { MediaMapper.kindOf(it) }
+    private fun mediaOf(item: CoreItem?) = item?.takeUnless { it.deleted || it.blockedSender }?.let { MediaMapper.kindOf(it) }
 
     /**
      * One chat-list row. [archived] is our local flag ([ArchiveStore]); everything else comes from the engine. A
@@ -135,7 +139,7 @@ internal object MessageMapper {
             memberCount = if (g.deleted) 0 else g.memberCount,
             myRole = g.myRole,
             canPost = !g.invited && CoreJson.canPost(g),
-            lastMessageSender = last?.takeIf { !it.outgoing && !it.deleted }?.sender?.displayName,
+            lastMessageSender = last?.takeIf { !it.outgoing && !it.deleted && !it.blockedSender }?.sender?.displayName,
             invited = g.invited,
             lastEvent = if (g.invited) null else lastEventOf(chat.lastItem),
             gone = g.gone,
@@ -179,7 +183,7 @@ internal object MessageMapper {
             unreadCount = row.unreadCount + if (item.unread) 1 else 0,
             lastMessageOutgoing = event == null && item.outgoing,
             lastMessageStatus = if (event == null && item.outgoing) item.status else null,
-            lastMessageSender = item.takeIf { event == null && it.group && !it.outgoing && !it.deleted }?.sender?.displayName,
+            lastMessageSender = item.takeIf { event == null && it.group && !it.outgoing && !it.deleted && !it.blockedSender }?.sender?.displayName,
             lastEvent = if (row.invited) null else event,
             lastMessageMedia = if (row.invited || event != null) null else mediaOf(item),
         )
@@ -199,7 +203,7 @@ internal object MessageMapper {
             lastMessageText = if (row.invited) null else previewText(item),
             lastMessageOutgoing = item.outgoing,
             lastMessageStatus = item.takeIf { it.outgoing }?.status,
-            lastMessageSender = item.takeIf { it.group && !it.outgoing && !it.deleted }?.sender?.displayName,
+            lastMessageSender = item.takeIf { it.group && !it.outgoing && !it.deleted && !it.blockedSender }?.sender?.displayName,
             lastEvent = null,
             lastMessageMedia = if (row.invited) null else mediaOf(item),
         )

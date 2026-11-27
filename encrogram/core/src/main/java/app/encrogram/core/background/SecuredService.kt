@@ -127,10 +127,12 @@ class SecuredService : Service() {
          * rows only an invitation to you does: the INVITED row in the inviter's 1:1 chat (rcvGroupInvitation). In a
          * group, INVITED means "X was invited" (memberAdded, invitedViaGroupLink) and, like "X joined", never notifies
          * (review #5). Our own rows (sent invitations, "You left") are outgoing. A group's history, sent when we joined,
-         * never notifies (G11, [SecuredMessage.history]).
+         * never notifies (G11, [SecuredMessage.history]). Nor does a message from a member blocked by you or by an admin
+         * ([SecuredMessage.blockedSender], P11). A member report reaches moderators as a row of the group and notifies
+         * like a message: it asks them to act, and the notification text is the same hidden one.
          */
         fun notifies(message: SecuredMessage): Boolean {
-            if (message.outgoing || message.history) return false
+            if (message.outgoing || message.history || message.blockedSender) return false
             val event = message.event ?: return true
             return event.kind == GroupEvent.Kind.INVITED && !isGroupChatId(message.chatId)
         }

@@ -49,6 +49,47 @@ internal object GroupRules {
     }
 
     /**
+     * "Block for me" (APISetMemberSettings, :1879-1885, checks nothing itself). The core's name-based `/block #g @m`
+     * refuses moderators and up (CECantBlockMemberForSelf, :2037-2044): they block for everyone. We apply that rule to
+     * hiding only, so someone promoted after hiding a member can still show them again. Never ourselves. Local, so our
+     * own membership status doesn't matter, nor whether the member is still in the group (their old messages are).
+     */
+    fun blockForMeRefusal(me: CoreMember?, target: CoreMember?, blocked: Boolean): String? {
+        val m = me ?: return ErrorMapper.NOT_A_MEMBER
+        if (target == null) return ErrorMapper.MEMBER_GONE
+        if (target.isMe || target.groupMemberId == m.groupMemberId) return ErrorMapper.BLOCK_SELF
+        if (blocked && m.role >= MemberRole.MODERATOR) return ErrorMapper.BLOCK_FOR_ME_MODERATORS
+        return null
+    }
+
+    /**
+     * "Block for everyone" (APIBlockMembersForAll, :2965-2975): never ourselves (:2969), never a member pending
+     * approval (:2974), and our role must be at least moderator and at least the member's (`assertUserGroupRole gInfo $
+     * max GRModerator maxRole`, :2975). It is sent to every member, so we must be a current, connected member.
+     */
+    fun blockForAllRefusal(me: CoreMember?, target: CoreMember?): String? {
+        membershipRefusal(me)?.let { return it }
+        val m = me!!
+        if (target == null || target.status == MemberStatus.LEFT || target.status == MemberStatus.REMOVED) return ErrorMapper.MEMBER_GONE
+        if (target.isMe || target.groupMemberId == m.groupMemberId) return ErrorMapper.BLOCK_SELF
+        if (m.role < MemberRole.MODERATOR || m.role < target.role) return ErrorMapper.ONLY_MODERATORS_BLOCK
+        if (target.pending) return ErrorMapper.MEMBER_PENDING
+        return null
+    }
+
+    /**
+     * A message that can be reported ([Commands.report]): someone else's live message, not a service row, not a report,
+     * not our own (an earlier membership's included, [CoreItem.earlierOwn]) and not an admin's empty placeholder. It
+     * must carry its shared id: the report quotes it (prepareGroupMsg, Internal.hs:207-213; without one: invalidQuote).
+     */
+    fun reportRefusal(item: CoreItem): String? = when {
+        !item.isMessage || item.event != null || item.report != null -> ErrorMapper.REPORT_CANT
+        item.outgoing || item.earlierOwn || item.local -> ErrorMapper.REPORT_OWN
+        item.deleted || !item.shared || (item.blockedSender && item.msgContentType == null) -> ErrorMapper.REPORT_CANT
+        else -> null
+    }
+
+    /**
      * Group links (APICreateGroupLink :3241-3243 `assertUserGroupRole gInfo GRAdmin`; we apply the same rule to
      * reading the link): an admin or the owner who is a current, connected member. Deleting needs neither (the core
      * doesn't check, :3265-3268), so a demoted admin can remove their own link.

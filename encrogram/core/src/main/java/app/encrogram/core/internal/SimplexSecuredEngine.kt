@@ -26,6 +26,7 @@ import app.encrogram.core.api.MessagePage
 import app.encrogram.core.api.MessageStatus
 import app.encrogram.core.api.PreparedMedia
 import app.encrogram.core.api.RelayConfig
+import app.encrogram.core.api.ReportReason
 import app.encrogram.core.api.SAVED_MESSAGES_CHAT_ID
 import app.encrogram.core.api.SecuredCallback
 import app.encrogram.core.api.SecuredEngine
@@ -430,12 +431,15 @@ internal class SimplexSecuredEngine internal constructor(
         }
         val want = page.count.coerceIn(1, MAX_PAGE)
         val ref = refOf(chatId) ?: return@post err(callback, ErrorMapper.chatGone())
-        val cmd = Commands.getChat(ref, InputRules.corePageCount(page, want), page.beforeId, page.afterId, page.aroundId, search)
+        val coreCount = InputRules.corePageCount(page, want)
+        val cmd = Commands.getChat(ref, coreCount, page.beforeId, page.afterId, page.aroundId, search)
         when (val r = send(cmd)) {
             is CoreReply.Result ->
                 if (r.type == "apiChat") {
-                    val items = InputRules.pageWindow(localView(CoreJson.parseChatItemsOfChat(r.body)), page, want)
                     val role = roleIn(chatId)
+                    val main = CoreJson.parseChatItemsOfChat(r.body)
+                    val withReports = if (search == null) withReportRows(chatId, role, main, page, coreCount) else main
+                    val items = InputRules.pageWindow(localView(ReportRows.forRole(withReports, role)), page, want)
                     ok(callback, items.map { MessageMapper.toMessage(it, role) })
                     watchNoRecipients(items)
                 } else {
@@ -444,6 +448,21 @@ internal class SimplexSecuredEngine internal constructor(
             is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.LOAD))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
+    }
+
+    /**
+     * Moderators and up: [main] (a page of a group's main chat) with the group's reports in its span merged in
+     * ([ReportRows]). Anyone else, and when the reports can't be read (logged, the page still loads): [main].
+     */
+    private fun withReportRows(chatId: Long, role: MemberRole?, main: List<CoreItem>, page: MessagePage, coreCount: Int): List<CoreItem> {
+        if (!ReportRows.visibleTo(role)) return main
+        val groupId = CoreJson.groupIdFromChatId(chatId) ?: return main
+        val r = send(Commands.getReports(groupId, coreCount, page.beforeId, page.afterId, page.aroundId))
+        if (r !is CoreReply.Result || r.type != "apiChat") {
+            SecuredLog.w(Ev.GROUP_ACTION, "reports_unread")
+            return main
+        }
+        return ReportRows.merge(main, CoreJson.parseChatItemsOfChat(r.body), page, coreCount)
     }
 
     override fun createInvite(callback: SecuredCallback<SecuredInvite>) = post(callback) {
@@ -619,6 +638,8 @@ internal class SimplexSecuredEngine internal constructor(
         if (replyToId != null) {
             val quoted = itemOrErr(chatId, replyToId, callback) ?: return@post
             if (quoted.deleted) return@post refuse(callback, "reply_deleted", ErrorMapper.CANT_REPLY)
+            // The core copies the quoted content to every member: never a report or a blocked member's message (P11).
+            if (quoted.report != null || quoted.blockedSender) return@post refuse(callback, "reply_hidden", ErrorMapper.CANT_REPLY)
             // The core copies the whole quoted text into the message (it can't be shortened), so it uses up
             // part of the body cap; a photo's or video's preview too ([textReplyFits]).
             if (!textReplyFits(text, quoted)) {
@@ -791,6 +812,7 @@ internal class SimplexSecuredEngine internal constructor(
         foreignRefusal(chatId)?.let { return@post refuseForeign(callback, it) }
         val quoted = replyToId?.let { itemOrErr(chatId, it, callback) ?: return@post }
         if (quoted?.deleted == true) return@post refuse(callback, "reply_deleted", ErrorMapper.CANT_REPLY)
+        if (quoted != null && (quoted.report != null || quoted.blockedSender)) return@post refuse(callback, "reply_hidden", ErrorMapper.CANT_REPLY)
         media.send(chatId, ref, prepared, caption, quoted, callback)
     }
 
@@ -1001,7 +1023,10 @@ internal class SimplexSecuredEngine internal constructor(
                     val contactChat = m.memberContactId?.takeIf { id -> chatCache[id]?.kind == ChatKind.DIRECT && !isGroupChatId(id) }
                     val status = if (g.deleted) MemberStatus.REMOVED else m.status
                     val foreign = !m.isMe && ForeignRelays.memberMarked(marks, groupId, m.groupMemberId)
-                    GroupMember(m.groupMemberId, m.displayName, m.role, status, m.isMe, contactChat, foreign, m.avatar)
+                    GroupMember(
+                        m.groupMemberId, m.displayName, m.role, status, m.isMe, contactChat, foreign, m.avatar,
+                        blockedByMe = m.blockedByMe, blockedByAdmin = m.blockedByAdmin,
+                    )
                 }
                 ok(callback, list)
             }
@@ -1058,6 +1083,75 @@ internal class SimplexSecuredEngine internal constructor(
             ?.let { return@post refuse(callback, "remove", it) }
         chatCommand("member_remove", Commands.removeMember(g.groupId, memberId), "userDeletedMembers", callback) {
             setForeign(RepairKey.member(g.groupId, memberId), false)
+        }
+    }
+
+    // ---- Safety: member block and reports (product v1, P11) -------------------------------------------------------
+
+    /**
+     * `/_member settings #g <groupMemberId> {"showMessages":..}`, after [GroupRules.blockForMeRefusal] on a fresh member
+     * list. Local only: nothing is sent and the member isn't told. The core reads the member's settings with every item,
+     * so their messages, older ones included, read as [SecuredMessage.blockedSender] from the next page or event on.
+     */
+    override fun blockMemberForMe(chatId: Long, memberId: Long, blocked: Boolean, callback: SecuredCallback<Unit>) = post(callback) {
+        if (!ensureRunning(callback)) return@post
+        val g = groupCache[chatId] ?: return@post err(callback, ErrorMapper.chatGone())
+        val members = membersOrErr(g, callback) ?: return@post
+        val target = members.firstOrNull { it.groupMemberId == memberId }
+        GroupRules.blockForMeRefusal(members.firstOrNull { it.isMe }, target, blocked)?.let { return@post refuse(callback, "block_me", it) }
+        val settings = SafetyJson.memberSettingsUpdate(target?.settingsJson, showMessages = !blocked)
+        chatCommand(if (blocked) "block_me" else "unblock_me", Commands.setMemberSettings(g.groupId, memberId, settings), "cmdOk", callback)
+    }
+
+    /**
+     * `/_block #g <groupMemberId> blocked=on|off`, after [GroupRules.blockForAllRefusal]. Every member is told
+     * (x.grp.mem.restrict) and sees a service row; from then on their new messages reach others as placeholders.
+     */
+    override fun blockMemberForAll(chatId: Long, memberId: Long, blocked: Boolean, callback: SecuredCallback<Unit>) = post(callback) {
+        if (!ensureRunning(callback)) return@post
+        val g = groupCache[chatId] ?: return@post err(callback, ErrorMapper.chatGone())
+        // Sent to every member, like a role change (b1).
+        foreignRefusal(chatId)?.let { return@post refuseForeign(callback, it) }
+        val members = membersOrErr(g, callback) ?: return@post
+        GroupRules.blockForAllRefusal(members.firstOrNull { it.isMe }, members.firstOrNull { it.groupMemberId == memberId })
+            ?.let { return@post refuse(callback, "block_all", it) }
+        chatCommand(if (blocked) "block_all" else "unblock_all", Commands.blockForAll(g.groupId, memberId, blocked), "membersBlockedForAllUser", callback)
+    }
+
+    /**
+     * `/_report #g <itemId> reason=<r>[ <comment>]` ([Commands.report]): an end-to-end encrypted message to the group's
+     * moderators, admins and owners only, quoting the reported message ([ReportRows]). The comment is sanitised
+     * ([InputRules.reportComment]: emoji are dropped, as they can't cross JNI in plain text) and is never logged.
+     */
+    override fun reportMessage(
+        chatId: Long,
+        messageId: Long,
+        reason: ReportReason,
+        comment: String,
+        callback: SecuredCallback<Unit>,
+    ) = post(callback) {
+        if (!ensureRunning(callback)) return@post
+        if (chatId == SAVED_MESSAGES_CHAT_ID) return@post refuse(callback, "report_saved", ErrorMapper.NOT_IN_SAVED)
+        if (!isGroupChatId(chatId)) return@post refuse(callback, "report_contact", ErrorMapper.REPORT_GROUPS_ONLY)
+        val g = groupCache[chatId] ?: return@post err(callback, ErrorMapper.chatGone())
+        if (g.invited) return@post refuse(callback, "report_invited", ErrorMapper.NOT_JOINED)
+        if (g.gone) return@post refuse(callback, "report_gone", ErrorMapper.NOT_A_MEMBER)
+        if (comment.length > InputRules.MAX_REPORT_COMMENT_CHARS) return@post err(callback, ErrorMapper.invalid(ErrorMapper.REPORT_COMMENT_LENGTH))
+        val text = InputRules.reportComment(comment)
+        foreignRefusal(chatId)?.let { return@post refuseForeign(callback, it) }
+        val item = itemOrErr(chatId, messageId, callback, anyItem = true) ?: return@post
+        GroupRules.reportRefusal(item)?.let { return@post refuse(callback, "report_item", it) }
+        // The report quotes the whole message, as a reply does (prepareGroupMsg).
+        if (!textReplyFits(text, item)) return@post err(callback, ErrorMapper.invalid(ErrorMapper.REPORT_COMMENT_TOO_LONG))
+        when (val r = send(Commands.report(g.groupId, messageId, reason, text))) {
+            is CoreReply.Result -> {
+                // The reply's item sits in our own support scope: never shown to us ([ReportRows]).
+                if (r.type != "newChatItems") return@post err(callback, unexpected(r))
+                SecuredLog.i(Ev.GROUP_ACTION, "report")
+                ok(callback, Unit)
+            }
+            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.SEND))
+            CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
     }
 
@@ -1367,46 +1461,65 @@ internal class SimplexSecuredEngine internal constructor(
      * deleted (finding 7).
      */
     override fun disableBackup(callback: SecuredCallback<Unit>) = onWorker(callback) {
-        var unreadable = false
+        val copy = removeServerCopy(queueFailure = true)
+        when (copy) {
+            ServerCopy.NOT_CONFIGURED -> return@onWorker err(callback, ErrorMapper.notAllowed(ErrorMapper.BACKUP_NOT_CONFIGURED))
+            // Nothing could remember the id for a later try: change nothing, so the user can try again.
+            ServerCopy.FAILED -> return@onWorker err(callback, SecuredError(SecuredError.Kind.NETWORK, ErrorMapper.SERVER_COPY_KEEP_ON))
+            else -> Unit
+        }
+        val notDeleted = copy.stayed()
+        turnOffBackupHere(notDeleted)
+        if (notDeleted != null) err(callback, notDeleted) else ok(callback, Unit)
+        if (notDeleted == null) retryPendingDeletes()
+    }
+
+    /**
+     * Backup thread: deletes this phone's own last server copy ([deleteIfOurs], R6.3), for "turn off backup" and "Delete
+     * Secured profile" alike. With [queueFailure] its id is queued for [retryPendingDeletes] before the DELETE (with the
+     * tag of this phone's last upload) and stays queued when the delete fails, so turning off can go ahead; without it
+     * nothing is remembered and a failure changes nothing ([ServerCopy.FAILED]). The words on this phone stay either way.
+     */
+    private fun removeServerCopy(queueFailure: Boolean): ServerCopy {
         val secrets = try {
             vault.loadSecrets()
         } catch (e: KeyVault.Unavailable) {
-            unreadable = true
-            null
-        }
-        var notDeleted: SecuredError? = null
-        if (secrets != null) {
-            val id = secrets.id
-            secrets.wipe()
-            val client = backupClient ?: return@onWorker err(callback, ErrorMapper.notAllowed(ErrorMapper.BACKUP_NOT_CONFIGURED))
-            val tag = backupStore.serverTag(id)
-            val queued = backupStore.addPendingDelete(id, tag)
-            when (val outcome = deleteIfOurs(client, id, tag)) {
-                DeleteOutcome.Deleted, DeleteOutcome.Gone ->
-                    if (!backupStore.removePendingDelete(id)) SecuredLog.w(Ev.BACKUP_IO_FAILED, "delete_queue")
-                DeleteOutcome.Kept -> {
-                    if (!backupStore.removePendingDelete(id)) SecuredLog.w(Ev.BACKUP_IO_FAILED, "delete_queue")
-                    notDeleted = SecuredError(SecuredError.Kind.NOT_ALLOWED, ErrorMapper.SERVER_COPY_KEPT)
-                }
-                is DeleteOutcome.Failed -> {
-                    SecuredLog.w(Ev.BACKUP_FAILED, "delete_" + outcome.failure.name.lowercase(), outcome.code)
-                    // Nothing could remember the id for a later try: change nothing, so the user can try again.
-                    if (!queued) return@onWorker err(callback, SecuredError(SecuredError.Kind.NETWORK, ErrorMapper.SERVER_COPY_KEEP_ON))
-                    notDeleted = SecuredError(SecuredError.Kind.NETWORK, ErrorMapper.SERVER_COPY_NOT_DELETED)
-                }
-            }
-        } else if (unreadable) {
             // The id that names the server copy is gone with the key: it can't be deleted from here.
             SecuredLog.w(Ev.BACKUP_FAILED, "delete_unreadable")
-            notDeleted = SecuredError(SecuredError.Kind.ENGINE, ErrorMapper.SERVER_COPY_UNREACHABLE)
+            return ServerCopy.UNREADABLE
         }
+        if (secrets == null) return ServerCopy.NONE
+        val id = secrets.id
+        secrets.wipe()
+        val client = backupClient ?: return ServerCopy.NOT_CONFIGURED
+        val tag = backupStore.serverTag(id)
+        val queued = queueFailure && backupStore.addPendingDelete(id, tag)
+        return when (val outcome = deleteIfOurs(client, id, tag)) {
+            DeleteOutcome.Deleted, DeleteOutcome.Gone -> {
+                if (queueFailure && !backupStore.removePendingDelete(id)) SecuredLog.w(Ev.BACKUP_IO_FAILED, "delete_queue")
+                ServerCopy.DELETED
+            }
+            DeleteOutcome.Kept -> {
+                if (queueFailure && !backupStore.removePendingDelete(id)) SecuredLog.w(Ev.BACKUP_IO_FAILED, "delete_queue")
+                ServerCopy.KEPT
+            }
+            is DeleteOutcome.Failed -> {
+                SecuredLog.w(Ev.BACKUP_FAILED, "delete_" + outcome.failure.name.lowercase(), outcome.code)
+                if (queued) ServerCopy.FAILED_QUEUED else ServerCopy.FAILED
+            }
+        }
+    }
+
+    /**
+     * Backup thread: the words, keys and backup state leave this phone, after [removeServerCopy] dealt with the server
+     * copy. [notDeleted]: what stayed there ([ServerCopy.stayed]), kept as the backup state's last error.
+     */
+    private fun turnOffBackupHere(notDeleted: SecuredError?) {
         if (!vault.deleteAll()) SecuredLog.w(Ev.BACKUP_IO_FAILED, "delete")
         backupStore.reset()
         cancelAutoTimer()
         SecuredLog.i(Ev.BACKUP_DISABLED, if (notDeleted != null) "server_copy_kept" else null)
         publishBackupState { BackupState(lastError = notDeleted?.message) }
-        if (notDeleted != null) err(callback, notDeleted) else ok(callback, Unit)
-        if (notDeleted == null) retryPendingDeletes()
     }
 
     /** Keeps the downloaded (still sealed) copy for a short while, so a restore right after it skips a second GET (R6.7). */
@@ -2796,7 +2909,8 @@ internal class SimplexSecuredEngine internal constructor(
         if (!InputRules.reactionAllowed(action.emoji)) return refuse(callback, "react_unknown", ErrorMapper.CANT_REACT)
         val ref = refOf(chatId) ?: return err(callback, ErrorMapper.chatGone())
         val item = itemOrErr(chatId, id, callback) ?: return
-        if (item.deleted || !item.shared) return refuse(callback, "react_item", ErrorMapper.CANT_REACT)
+        // A reaction to a report would tell every member about it (P11).
+        if (item.deleted || !item.shared || item.report != null) return refuse(callback, "react_item", ErrorMapper.CANT_REACT)
         // No own-reaction check here: `/_get chat around=` returns the item itself WITHOUT reactions
         // (Store/Messages.hs getDirectChatAround' uses getDirectChatItem), so the core decides and we map its answer.
         when (val r = send(Commands.reaction(ref, id, action.add, action.emoji))) {
@@ -2823,8 +2937,11 @@ internal class SimplexSecuredEngine internal constructor(
         foreignRefusal(toChatId)?.let { return refuseForeign(callback, it) }
         val from = refOf(chatId) ?: return err(callback, ErrorMapper.chatGone())
         val to = refOf(toChatId) ?: return err(callback, ErrorMapper.chatGone())
+        val current = ids.map { id -> mediaHost.currentItem(chatId, id) }
+        // A report goes to moderators only, and a blocked member's message stays hidden (P11): neither is passed on.
+        if (current.any { it != null && (it.report != null || it.blockedSender) }) return refuse(callback, "forward_hidden", ErrorMapper.CANT_FORWARD)
         // A file that retention or "clear media" removed: the core would fail to copy it and refuse the whole forward.
-        if (ids.any { id -> mediaHost.currentItem(chatId, id)?.let { media.fileGone(it) } == true }) {
+        if (current.any { it != null && media.fileGone(it) }) {
             return refuse(callback, "forward_gone", ErrorMapper.MEDIA_GONE_FORWARD)
         }
         when (val r = send(Commands.forward(to, from, ids))) {
@@ -3020,8 +3137,11 @@ internal class SimplexSecuredEngine internal constructor(
         return null
     }
 
-    /** One message of a chat as stored now, or null after reporting an error to [callback]. */
-    private fun <T> itemOrErr(chatId: Long, itemId: Long, callback: SecuredCallback<T>): CoreItem? {
+    /**
+     * One message of a chat as stored now, or null after reporting an error to [callback]. [anyItem]: a service row too
+     * (the caller refuses it with its own sentence).
+     */
+    private fun <T> itemOrErr(chatId: Long, itemId: Long, callback: SecuredCallback<T>, anyItem: Boolean = false): CoreItem? {
         val ref = refOf(chatId) ?: run {
             err(callback, ErrorMapper.chatGone())
             return null
@@ -3033,7 +3153,7 @@ internal class SimplexSecuredEngine internal constructor(
                     return null
                 }
                 // As the chat shows it: our own earlier messages in a rejoin's history are ours, and not editable.
-                localView(CoreJson.parseChatItemsOfChat(r.body)).firstOrNull { it.itemId == itemId && it.isMessage }?.let { return it }
+                localView(CoreJson.parseChatItemsOfChat(r.body)).firstOrNull { it.itemId == itemId && (anyItem || it.isMessage) }?.let { return it }
                 err(callback, ErrorMapper.messageGone())
             }
             is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.LOAD))
@@ -3094,6 +3214,25 @@ internal class SimplexSecuredEngine internal constructor(
      */
     override fun resetSecured(callback: SecuredCallback<Unit>) =
         SecuredReset(::post, { hop(phraseExecutor, it) }, { hop(worker, it) }, resetSteps(callback)).run()
+
+    /**
+     * "Delete Secured profile" (P11): on the backup thread, behind any upload in flight, the server copy first (when
+     * backup is on; a failure stops here with NETWORK and nothing deleted), then backup off and [resetSecured] as it is
+     * ([SecuredDelete]). Telegram's files are never touched: the reset deletes only our data folder and key.
+     */
+    override fun deleteSecured(callback: SecuredCallback<Unit>) = onWorker(callback) {
+        SecuredLog.w(Ev.RESET, "delete_profile")
+        SecuredDelete(object : SecuredDelete.Steps {
+            override fun backupOn() = backupState().enabled
+            override fun removeServerCopy() = this@SimplexSecuredEngine.removeServerCopy(queueFailure = false)
+            override fun turnOffBackup(stayed: SecuredError?) = turnOffBackupHere(stayed)
+            override fun retryOldDeletes() = retryPendingDeletes()
+            override fun reset(done: (SecuredError?) -> Unit) = resetSecured { r -> done((r as? SecuredResult.Err)?.error) }
+        }).run { error ->
+            SecuredLog.w(Ev.RESET, if (error == null) "delete_profile_done" else "delete_profile_stopped")
+            if (error == null) ok(callback, Unit) else err(callback, error)
+        }
+    }
 
     private fun resetSteps(callback: SecuredCallback<Unit>) = object : SecuredReset.Steps {
         override fun begin(): Boolean {
@@ -3848,10 +3987,14 @@ internal class SimplexSecuredEngine internal constructor(
                     // A group row we don't know yet (a join that just came up): load the list first (applyNewItems
                     // would do it anyway), so a rejoin is recognised before its history is mapped.
                     if (parsed.any { it.group && it.chatId !in chatCache }) refreshChats(notify = true)
-                    val items = localView(parsed)
+                    // A member report (from a support scope) reaches moderators and up only ([ReportRows]).
+                    val items = withoutHiddenReports(localView(parsed))
                     // Our own earlier messages in a rejoin's history: read in the core before the row counts them.
                     markOwnHistoryRead(items)
-                    applyNewItems(items)
+                    // A blocked member's message never counts as unread (P11), here or in the core.
+                    markBlockedRead(items)
+                    // A report never becomes a chat-list row's last message: it isn't part of the main chat.
+                    applyNewItems(items.filter { it.report == null })
                     // Incoming messages, and service rows in either direction ("You left" comes from our own command
                     // as an event). Notes are always ours (outgoing) and never notify; the chat id check keeps it so.
                     // Our own earlier messages from a rejoin's history go to an open chat too; being outgoing, they
@@ -3861,7 +4004,7 @@ internal class SimplexSecuredEngine internal constructor(
                     if (incoming.isNotEmpty()) main.post { for (m in incoming) SafeDelivery.each(listeners) { it.onMessageReceived(m) } }
                 }
                 "chatItemsStatusesUpdated" -> {
-                    val items = CoreJson.parseChatItems(reply.body).filter { it.isMessage }
+                    val items = withoutHiddenReports(CoreJson.parseChatItems(reply.body)).filter { it.isMessage }
                     if (items.isNotEmpty()) {
                         noRecipients.settled(items)
                         main.post { for (i in items) SafeDelivery.each(listeners) { it.onMessageStatusChanged(i.chatId, i.itemId, i.status) } }
@@ -3869,12 +4012,18 @@ internal class SimplexSecuredEngine internal constructor(
                     }
                 }
                 // An edit, by us on another path or by the contact.
-                "chatItemUpdated" -> CoreJson.parseAChatItem(reply.body.optJSONObject("chatItem"))?.let { applyItemUpdated(it) }
+                "chatItemUpdated" -> CoreJson.parseAChatItem(reply.body.optJSONObject("chatItem"))
+                    ?.takeIf { withoutHiddenReports(listOf(it)).isNotEmpty() }?.let { applyItemUpdated(it) }
                 "chatItemReaction" -> CoreJson.parseReactionItem(reply.body)?.let { emitChanged(listOf(it)) }
                 // Deleted by the contact (byUser=false) or a disappearing message that expired (timed=true).
                 "chatItemsDeleted" -> {
                     SecuredLog.i(Ev.EVENT, if (reply.body.optBoolean("timed", false)) "chatItemsDeleted.timed" else reply.type)
                     applyDeletions(CoreJson.parseDeletions(reply.body))
+                }
+                // Reports settled: the message they report was moderated, or moderators archived them (P11).
+                "groupChatItemsDeleted" -> SafetyJson.groupItemsDeleted(reply.body)?.let { (chatId, ids) ->
+                    SecuredLog.i(Ev.EVENT, reply.type, ids.size)
+                    if (ReportRows.visibleTo(roleIn(chatId))) main.post { SafeDelivery.each(listeners) { it.onMessagesRemoved(chatId, ids) } }
                 }
                 // File states and progress: onMessageChanged / onMediaProgress only, never a new message or notification.
                 in MediaCoordinator.EVENTS -> media.onEvent(reply.type, reply.body)
@@ -4075,6 +4224,14 @@ internal class SimplexSecuredEngine internal constructor(
     /** A join's history ([CoreItem.history]) still unread in the core: marked read there (G11). Null when a command failed. */
     private fun markJoinHistoryRead(items: List<CoreItem>): Int? =
         readInCore(items.filter { it.history && it.statusTag == "rcvNew" }, "join_history_read")
+
+    /** A blocked member's messages still unread in the core: marked read there, so no unread count includes them (P11). */
+    private fun markBlockedRead(items: List<CoreItem>): Int? =
+        readInCore(items.filter { it.blockedSender && it.statusTag == "rcvNew" }, "blocked_read")
+
+    /** [items] without the reports of groups where we are below moderator ([ReportRows.visibleTo]). */
+    private fun withoutHiddenReports(items: List<CoreItem>): List<CoreItem> =
+        if (items.none { it.report != null }) items else items.filter { it.report == null || ReportRows.visibleTo(roleIn(it.chatId)) }
 
     /** `/_read chat items` for these group items, per chat. How many were marked, or null when the core refused one. */
     private fun readInCore(toRead: List<CoreItem>, tag: String): Int? {
