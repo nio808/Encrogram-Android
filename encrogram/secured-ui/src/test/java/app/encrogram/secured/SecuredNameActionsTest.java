@@ -24,6 +24,17 @@ public class SecuredNameActionsTest {
     }
 
     @Test
+    public void forgetIsDrawnEvenWithNoMailAddress() {
+        // draw() leaves out actions that need mail when no address is set; forgetting must never be one of them.
+        assertFalse(SecuredNameActions.needsMail(Action.FORGET));
+        assertFalse(SecuredNameActions.needsMail(Action.TRY_AGAIN));
+        assertFalse(SecuredNameActions.needsMail(Action.COPY));
+        for (Action a : new Action[]{Action.GET, Action.SEND_AGAIN, Action.ASK_AGAIN, Action.ASK_REMOVE}) {
+            assertTrue(a.name(), SecuredNameActions.needsMail(a));
+        }
+    }
+
+    @Test
     public void perStateOffers() {
         assertTrue(SecuredNameActions.of(View.ELSEWHERE).contains(Action.ASK_AGAIN));
         assertTrue(SecuredNameActions.of(View.CHECK_FAILED).contains(Action.TRY_AGAIN));

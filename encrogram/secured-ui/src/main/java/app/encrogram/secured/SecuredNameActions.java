@@ -6,7 +6,7 @@ import java.util.List;
 
 /**
  * The actions each {@link SecuredNameState.View} of the "Your @name" section offers, as data, in the order drawn.
- * One rule is tested in {@code SecuredNameActionsTest}: every view that holds a label can be forgotten on this phone
+ * {@link SecuredNameSection#draw} draws exactly these rows. One rule is tested in {@code SecuredNameActionsTest}: every view that holds a label can be forgotten on this phone, with or without a mail address
  * (except ACTIVE, which turns into NONE by itself once a removal is approved). Pure Java.
  */
 final class SecuredNameActions {
@@ -24,6 +24,11 @@ final class SecuredNameActions {
             case CHECK_FAILED: return Arrays.asList(Action.TRY_AGAIN, Action.FORGET);
             default: return Collections.emptyList();   // LOADING, HIDDEN
         }
+    }
+
+    /** Whether [action] opens the user's mail app, so it is drawn only when an address is set. Forget never does. */
+    static boolean needsMail(Action action) {
+        return action == Action.GET || action == Action.SEND_AGAIN || action == Action.ASK_AGAIN || action == Action.ASK_REMOVE;
     }
 
     /** Whether [view] holds a label the user must be able to drop. ACTIVE is the one exception (see class note). */
