@@ -1,5 +1,6 @@
 package app.encrogram.core.internal
 
+import app.encrogram.core.api.FormattedText
 import app.encrogram.core.api.GROUP_CHAT_ID_BASE
 import app.encrogram.core.api.GroupEvent
 import app.encrogram.core.api.MediaPreview
@@ -157,6 +158,11 @@ internal data class CoreItem(
     val mentions: Map<String, Long> = emptyMap(),
     /** meta.userMention: someone else's group message that mentions us or replies to one of our messages (Messages.hs:521). */
     val mentionsMe: Boolean = false,
+    /**
+     * chatItem.formattedText read by [FormattedTextParser] (P8): [text] as it shows, with styles and checked links; null
+     * when the core found no formatting, and for deleted items, service rows and empty text. User content: never logged.
+     */
+    val formatted: FormattedText? = null,
 ) {
     /** In a group chat ([GROUP_CHAT_ID_BASE] + groupId). */
     val group: Boolean get() = isGroupChatId(chatId)
@@ -775,6 +781,7 @@ internal object CoreJson {
             history = history,
             mentions = if (group && isMessage && !deleted) parseMentions(item.optJSONObject("mentions")) else emptyMap(),
             mentionsMe = group && isMessage && !outgoing && !deleted && meta.optBoolean("userMention", false),
+            formatted = if (deleted || !isMessage || text.isEmpty()) null else FormattedTextParser.parse(item.optJSONArray("formattedText"), text),
         )
     }
 
@@ -1188,7 +1195,10 @@ internal object CoreJson {
         val author = if (group) q.optJSONObject("chatDir")?.optJSONObject("groupMember")?.str("memberId")?.ifEmpty { null } else null
         val shared = if (group) q.str("sharedMsgId")?.ifEmpty { null } else null
         val content = q.optJSONObject("content")
-        return CoreQuote(itemId, content?.str("text").orEmpty(), outgoing, author, shared, tagOf(content))
+        // A quote shows its text as the core read it (markers removed, link titles shown, P8): quotes are plain lines.
+        val raw = content?.str("text").orEmpty()
+        val shown = if (raw.isEmpty()) raw else FormattedTextParser.parse(q.optJSONArray("formattedText"), raw)?.text ?: raw
+        return CoreQuote(itemId, shown, outgoing, author, shared, tagOf(content))
     }
 
     /** reactions: [{reaction: {type: "emoji", emoji}, userReacted, totalReacted}]; only the known eight. */

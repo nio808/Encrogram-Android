@@ -55,6 +55,7 @@ internal object MessageMapper {
             mentions = if (deleted || service) emptyMap() else i.mentions,
             mentionsMe = i.mentionsMe && !i.outgoing && !deleted,
             unread = i.unread,
+            formatted = if (deleted || service) null else i.formatted,
         )
     }
 
@@ -68,7 +69,7 @@ internal object MessageMapper {
         if (item.text.isEmpty() && file != null && MediaMapper.kindOf(item) == MediaKind.FILE) {
             return MediaMapper.displayName(file.name)
         }
-        return item.text
+        return item.formatted?.text ?: item.text   // as it shows: no markdown markers in the list
     }
 
     /** The media kind of an item shown as a row's last message; null for text, deleted items and a null item. */
