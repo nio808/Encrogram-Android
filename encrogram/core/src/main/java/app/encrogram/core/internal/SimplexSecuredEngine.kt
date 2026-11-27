@@ -1797,14 +1797,22 @@ internal class SimplexSecuredEngine internal constructor(
             running = false,
             otherPhone = meta.otherPhone,
             sizeBytes = meta.sizeBytes,
-            tooLarge = meta.error == BackupStore.TOO_LARGE,
-        )
+        ).withSizeStop()
     }
 
+    /** Every change of the backup state shown goes through here; "stopped for size" is then read from the record. */
     private fun publishBackupState(change: (BackupState) -> BackupState) {
-        synchronized(backupLock) { backupStatus = change(backupState()) }
+        synchronized(backupLock) { backupStatus = change(backupState()).withSizeStop() }
         tellListeners { it.onBackupStateChanged() }
     }
+
+    /**
+     * B7, D10: "stopped for size" ([BackupState.tooLarge]) is the saved record's last error, never a flag of its own, so
+     * what is shown always says what the next start would read: another phone's upload, a Keystore failure or a success
+     * replaces it, and a write that failed leaves it. Off, nothing is stopped.
+     */
+    private fun BackupState.withSizeStop(): BackupState =
+        copy(tooLarge = enabled && backupStore.meta().error == BackupStore.TOO_LARGE)
 
     /**
      * Phrase thread. Stores the words (screen-lock key) and the id+key (no-auth key), then asks the backup thread for
@@ -2187,7 +2195,7 @@ internal class SimplexSecuredEngine internal constructor(
             SecuredLog.i(Ev.BACKUP_UPLOADED, count = sealed.size / 1024)
             publishBackupState {
                 it.copy(running = false, lastBackupMs = ex.createdAtMs, lastError = null, otherPhone = false,
-                    sizeBytes = sealed.size.toLong(), tooLarge = false)   // B7: the size the warning compares with the limit
+                    sizeBytes = sealed.size.toLong())   // B7: the size the warning compares with the limit
             }
             callback?.let { ok(it, Unit) }
             endAttempt()
@@ -2218,10 +2226,8 @@ internal class SimplexSecuredEngine internal constructor(
      */
     private fun failAttempt(callback: SecuredCallback<Unit>?, error: SecuredError, code: String?, manual: Boolean) {
         if (code != null) backupStore.update { it.copy(dirty = true, error = code, failures = if (manual) it.failures else it.failures + 1) }
-        publishBackupState {
-            it.copy(running = false, lastError = if (code != null) ErrorMapper.backupErrorText(code) else it.lastError,
-                tooLarge = if (code != null) code == BackupStore.TOO_LARGE else it.tooLarge)   // B7: stopped for size
-        }
+        // B7: "stopped for size" follows the record just written ([withSizeStop]).
+        publishBackupState { it.copy(running = false, lastError = if (code != null) ErrorMapper.backupErrorText(code) else it.lastError) }
         callback?.let { err(it, error) }
         endAttempt()
     }
