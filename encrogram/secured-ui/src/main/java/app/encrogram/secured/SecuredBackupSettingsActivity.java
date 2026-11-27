@@ -9,6 +9,7 @@ import android.view.View;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.telegram.messenger.AndroidUtilities;
 import org.telegram.ui.ActionBar.AlertDialog;
 import org.telegram.ui.ActionBar.Theme;
 
@@ -102,17 +103,46 @@ final class SecuredBackupSettingsActivity extends SecuredBackupScreen {
                 : s.getLastError() != null && !s.getOtherPhone() ? c.getString(R.string.sec_bs_error) : null;
         setError(error, shown);
         final boolean running = s.getRunning() || busy;
-        final TextView now = Kit.button(c, c.getString(running ? R.string.sec_bs_now_busy : R.string.sec_bs_now_take_over), true);
+        final boolean stopped = s.getTooLarge() && !s.getOtherPhone();
+        final TextView size = sizeNote(c, s);
+        final int nowLabel = running ? R.string.sec_bs_now_busy : stopped ? R.string.seckeep_update_now : R.string.sec_bs_now_take_over;
+        final TextView now = Kit.button(c, c.getString(nowLabel), true);
         now.setEnabled(!running);
         now.setAlpha(running ? 0.6f : 1f);
         now.setOnClickListener(v -> backupNow(c));
-        now.setVisibility(s.getOtherPhone() ? View.VISIBLE : View.GONE);   // only after a restore elsewhere
+        now.setVisibility(s.getOtherPhone() || stopped ? View.VISIBLE : View.GONE);   // after a restore elsewhere, or when stopped for size
         final TextView show = Kit.button(c, c.getString(R.string.sec_bs_show), false);
         show.setOnClickListener(v -> askScreenLock(c));
         final TextView off = Kit.button(c, c.getString(R.string.sec_bs_off_action), false);
         off.setTextColor(Kit.color(Theme.key_text_RedBold));
         off.setOnClickListener(v -> confirmTurnOff(c));
-        showStep(title, lp(last, 12), lp(error, 8), lp(now, s.getOtherPhone() ? 20 : 0), lp(show, 12), lp(off, 12));
+        final boolean nowShown = now.getVisibility() == View.VISIBLE;
+        showStep(title, lp(last, 12), lp(size, 12), lp(error, 8), lp(now, nowShown ? 20 : 0), lp(show, 12), lp(off, 12));
+    }
+
+    /** B7: size of the last saved copy against the limit; a calm warning from 70 %; a plain "stopped" once refused. */
+    private static TextView sizeNote(Context c, BackupState s) {
+        final String limit = AndroidUtilities.formatFileSize(s.getLimitBytes());
+        final Long at = s.getLastBackupMs();
+        final Long bytes = s.getSizeBytes();
+        final StringBuilder sb = new StringBuilder();
+        if (s.getOtherPhone()) {
+            // Restored elsewhere: this phone's numbers say nothing about the account now.
+        } else if (s.getTooLarge()) {
+            sb.append(c.getString(at != null ? R.string.seckeep_stopped_when : R.string.seckeep_stopped_never, limit, at != null ? when(c, at) : ""));
+            sb.append("\n\n").append(c.getString(R.string.seckeep_stopped_todo));
+        } else if (bytes != null) {
+            final String used = AndroidUtilities.formatFileSize(bytes);
+            sb.append(at != null ? c.getString(R.string.seckeep_size_line_when, used, limit, when(c, at))
+                    : c.getString(R.string.seckeep_size_line, used, limit));
+            if (s.getLimitBytes() > 0 && bytes >= s.getLimitBytes() * 7 / 10) {
+                sb.append("\n\n").append(c.getString(R.string.seckeep_near_full));
+            }
+        }
+        final TextView t = para(c, sb.toString());
+        t.setVisibility(sb.length() == 0 ? View.GONE : View.VISIBLE);
+        if (s.getTooLarge() && !s.getOtherPhone()) t.setTextColor(Kit.color(Theme.key_text_RedBold));
+        return t;
     }
 
     private static View lp(View v, int topDp) {
