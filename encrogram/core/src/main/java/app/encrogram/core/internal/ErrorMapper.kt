@@ -3,6 +3,7 @@ package app.encrogram.core.internal
 import app.encrogram.core.api.MediaFailure
 import app.encrogram.core.api.SecuredError
 import app.encrogram.core.api.SecuredError.Kind
+import app.encrogram.core.names.NamesClient
 
 /**
  * Turns engine errors into readable [SecuredError]s. Messages are fixed English sentences plus, at most, the
@@ -391,6 +392,35 @@ internal object ErrorMapper {
             "storage" -> STORAGE
             else -> BACKUP_FAILED
         }
+    }
+
+    // ---- @names (route A) ------------------------------------------------------------------------------------------
+
+    const val NAMES_OFF = "@names aren't available in this version."
+    const val NAME_INVALID = "That isn't a valid @name."
+    const val NAME_RECORD_INVALID = "This @name's record isn't valid."
+    const val NAMES_NETWORK = "Couldn't look up this @name. Check your internet connection and try again."
+    const val NAMES_BUSY = "Too many @name lookups right now. Try again in a minute."
+
+    /** This build has no names host or suffix. */
+    fun namesOff(): SecuredError = notAllowed(NAMES_OFF)
+
+    /** What was typed isn't a label ([app.encrogram.core.api.SecuredNames.label]). */
+    fun nameInvalid(): SecuredError = SecuredError(Kind.INVALID_LINK, NAME_INVALID)
+
+    /** A record that breaks the rules ([app.encrogram.core.names.NameRules.check]): fail closed. */
+    fun nameRecordInvalid(): SecuredError = SecuredError(Kind.INVALID_LINK, NAME_RECORD_INVALID)
+
+    /**
+     * The names host's answer ([NamesClient.Failure], [code] the HTTP status or 0): no answer,
+     * busy and server errors are NETWORK; a body over the cap or one that isn't a record is a record that breaks the rules.
+     */
+    fun namesFailure(failure: NamesClient.Failure, code: Int): SecuredError = when (failure) {
+        NamesClient.Failure.NETWORK -> SecuredError(Kind.NETWORK, NAMES_NETWORK)
+        NamesClient.Failure.BUSY -> SecuredError(Kind.NETWORK, NAMES_BUSY)
+        NamesClient.Failure.SERVER ->
+            SecuredError(Kind.NETWORK, if (code > 0) "Encrogram's @name server had a problem (error $code). Try again later." else NAMES_NETWORK)
+        NamesClient.Failure.TOO_LARGE, NamesClient.Failure.BAD_RECORD -> nameRecordInvalid()
     }
 
     // ---- media (docs/media-plan.md §4.6) -------------------------------------------------------------------------

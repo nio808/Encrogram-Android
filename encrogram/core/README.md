@@ -24,6 +24,7 @@ codes, honest delivery ticks.
 | `internal/ArchiveStore.kt` | The local-only archive flags (a small file in the no-backup folder). |
 | `internal/DbKeyStore.kt` | Database passphrase, wrapped by an Android Keystore key; `replace()` for restores. |
 | `backup/` | The 12-word backup (see "Backup with 12 words"). |
+| `names/` | `@names`, route A (see "@names (route A)"). |
 | `internal/NativeCore.kt` | Loads the native libraries once per process. |
 | `internal/SecuredLog.kt` | The only logger. |
 
@@ -259,6 +260,41 @@ Delete order after the reviews of 28 November: the personal link (read locally; 
 gone only when the core reports `agentRcvQueuesDeleted` with no error), then older copies a past "turn off backup"
 queued, then this phone's copy, backup off, reset. Any step that fails stops it before anything on the phone goes.
 A quote of a blocked member carries no text (`CoreQuote.blockedSender`), and edit history hides secret runs.
+
+## @names (route A)
+
+A name is a public record on our own web host that points at someone's personal link on our relay. The app shows
+`@label`; the full name `label.<suffix>` exists only on the wire. Plan: `research/names.md` section 3; what the host
+serves: infra runbook 14.4. Contract: `api/SecuredNames.kt` (`SecuredNames`, `NameLookup`, `MyName`) and the
+`@names` block of `SecuredEngine`. Package `app.encrogram.core.names`:
+
+| File | What |
+|---|---|
+| `NamesHost.kt` | The seam: `NamesHost` (one GET) and `NamesWiring` (the host and the lookup thread; engine tests pass a fake host). |
+| `HttpsNamesHost.kt` | `GET <base><label>.<suffix>.json` with `HttpsURLConnection` only: HTTPS, no redirects followed, no caches, 10 s connect and read. |
+| `NamesClient.kt` | Status and body: 200 is a record (`name` and `simplexContact[0]`; strict UTF-8 JSON, 16 KB cap), 404 not found, 429 busy, anything else (3xx included) a server error, no answer network. Builds the path only from an exact label and a DNS-name suffix. |
+| `NameRules.kt` | Pure: names on only with a valid base (the backup address rules) and suffix; a record is usable only with exactly `label.<suffix>` as its `name` and a short contact link (`/a#`, https or `simplex:`) that `checkLink` approves, with a whole key; the `MyName` steps. |
+| `NameResolver.kt` | The one step both `lookUpName` and `myName` use: GET, then the rules. |
+| `RequestedNameStore.kt` | The label this phone asked for: `noBackupFilesDir/encrogram-secured/requested_name`, deleted by "Reset Secured" and "Delete Secured profile". |
+
+`LinkChecker.isShortContactLink` and `LinkChecker.sameShortLink` (same kind, key and host set, so the https and
+`simplex:` forms of one link match) are the link pieces.
+
+- **Config:** `RelayConfig.namesBaseUrl` and `namesSuffix` (app: `SECURED_NAMES_BASE_URL`, `SECURED_NAMES_SUFFIX` in
+  `encrogram/secured.properties`, both owner decisions). Either one empty or invalid: names are off (`namesEnabled()`
+  false, `NOT_ALLOWED`).
+- **Threads:** lookups run on their own thread (`encrogram-secured-names`, created at the first lookup), never on the
+  engine, network or backup thread. `lookUpName` needs no chat core and works in any engine state. `myName` reads the
+  personal link (`/_show_address`, local) and the label on the engine thread, and needs the engine running. Answers are
+  posted to the main thread.
+- **`myName`:** `Off` (from the config alone) -> `NoLink` -> `None` -> GET: not found `Requested`, the same link
+  `Active`, another link `Elsewhere`. Only the last three contact the host.
+- **Errors:** not a label, or a record that breaks the rules (wrong name, not a contact link, another relay, cut-off key,
+  over 16 KB, not a record): `INVALID_LINK`; no answer, 429 or a server error: `NETWORK`; names off: `NOT_ALLOWED`.
+- **Logs:** `NAMES` with fixed words (`lookup_found`, `lookup_free`, `lookup_fail_<kind>`, `my_name_<state>`,
+  `requested_set`, `requested_forgotten`), HTTP status as the count. Never a label, name, link or record.
+- **Tests:** `NamesClientTest`, `NameRulesTest`, `SameShortLinkTest`, `NamesEngineTest` (fake host through the harness).
+- **Not verified:** the real HTTPS path against our host (14.4 isn't deployed), and on a device.
 
 ## Fetching the native libraries
 

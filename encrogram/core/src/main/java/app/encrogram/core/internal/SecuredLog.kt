@@ -55,6 +55,9 @@ internal object SecuredLog {
         FOREIGN_RELAY,
         // "Reset Secured" (b3): step tags only.
         RESET,
+        // @names (route A): fixed words only ("lookup_found", "lookup_free", "lookup_fail_<kind>", "my_name_<state>",
+        // "requested_set", "requested_forgotten"); the count is at most an HTTP status. Never a label, name, link or record.
+        NAMES,
     }
 
     /** Tests only: receives every line that would be written, even while [enabled] is off (the canary test reads it). */

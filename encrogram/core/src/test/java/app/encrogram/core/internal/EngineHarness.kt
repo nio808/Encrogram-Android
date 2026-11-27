@@ -13,6 +13,8 @@ import app.encrogram.core.api.SecuredListener
 import app.encrogram.core.api.SecuredMessage
 import app.encrogram.core.api.SecuredResult
 import app.encrogram.core.backup.BackupWiring
+import app.encrogram.core.names.NamesHost
+import app.encrogram.core.names.NamesWiring
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import java.io.File
@@ -29,31 +31,36 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * A11: [SimplexSecuredEngine] on the JVM. The SimpleX core is [FakeCore] (scripted replies, events, held calls), the
- * main thread a counting executor ([TestMain]), the engine and network threads counting executors ([CountingThread]),
- * so a test can wait until everything queued has run ([awaitIdle]). Only the Android pieces the engine touches on its
- * start path are stood in for ([TestContext]); the Keystore is replaced by the database-key seam.
+ * main thread a counting executor ([TestMain]), the engine, network and names threads counting executors
+ * ([CountingThread]), so a test can wait until everything queued has run ([awaitIdle]). Only the Android pieces the
+ * engine touches on its start path are stood in for ([TestContext]); the Keystore is replaced by the database-key seam.
  */
 internal class EngineHarness(
     dir: File,
     wake: WakeGuard = WakeGuard.NONE,
     /** D9: the backup's server and box; the default is production's (no backup address in [CONFIG], so no server). */
     backup: BackupWiring = BackupWiring.PRODUCTION,
+    /** `@names`: a fake host, whose lookups run on [namesThread]; null: production's wiring (no names in [CONFIG]: off). */
+    namesHost: NamesHost? = null,
+    config: RelayConfig = CONFIG,
 ) : AutoCloseable {
     val core = FakeCore()
     val main = TestMain()
     val engineThread = CountingThread("test-engine")
     val netThread = CountingThread("test-net")
+    val namesThread = CountingThread("test-names")
     val listener = Recorder()
-    val engine = SimplexSecuredEngine(TestContext(dir), CONFIG, core, main, engineThread, netThread, wake, backup) { "test-db-key" }
+    private val names = namesHost?.let { host -> NamesWiring({ host }, { namesThread }) } ?: NamesWiring.PRODUCTION
+    val engine = SimplexSecuredEngine(TestContext(dir), config, core, main, engineThread, netThread, wake, backup, names) { "test-db-key" }
 
-    /** Waits until the engine, network and main threads are empty and every pushed event reached the engine. */
+    /** Waits until the engine, network, names and main threads are empty and every pushed event reached the engine. */
     fun awaitIdle(timeoutMs: Long = 10_000) {
         val end = System.nanoTime() + timeoutMs * 1_000_000
         var quiet = 0
         while (quiet < 3) {
             check(System.nanoTime() < end) { "engine never went idle" }
-            val idle = engineThread.pending.get() == 0 && netThread.pending.get() == 0 && main.thread.pending.get() == 0 &&
-                core.eventsPending == 0
+            val idle = engineThread.pending.get() == 0 && netThread.pending.get() == 0 && namesThread.pending.get() == 0 &&
+                main.thread.pending.get() == 0 && core.eventsPending == 0
             quiet = if (idle) quiet + 1 else 0
             Thread.sleep(2)
         }
@@ -80,7 +87,7 @@ internal class EngineHarness(
         try {
             awaitIdle()
         } finally {
-            for (e in listOf(engineThread, netThread, main.thread)) e.shutdownNow()
+            for (e in listOf(engineThread, netThread, namesThread, main.thread)) e.shutdownNow()
         }
     }
 

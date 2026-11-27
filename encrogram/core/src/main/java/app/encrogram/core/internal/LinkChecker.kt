@@ -101,6 +101,57 @@ internal object LinkChecker {
     fun isShortGroupLink(link: String?): Boolean = shortFragment(link)?.first == Kind.SHORT_GROUP
 
     /**
+     * A short contact address link, someone's personal link (`https://<host>/a#..`, `simplex:/a#..`), by its shape only:
+     * never a one-time invite (`/i`), a group link (`/g`) or a full link. An `@name` record must point at one.
+     */
+    fun isShortContactLink(link: String?): Boolean = shortFragment(link)?.first == Kind.SHORT_CONTACT
+
+    /**
+     * True when [a] and [b] are one short link written two ways: https or `simplex:`, compact or with its `?p=..&c=..`.
+     * Same kind, same key part (the fragment after '#', before '?', padding ignored) and the same set of hosts (the https
+     * host plus every `h=` host); the port and key hash are not compared. False when either isn't a well-formed short
+     * link. Pure: says nothing about whether the link is on our relay ([analyze] does).
+     */
+    fun sameShortLink(a: String?, b: String?): Boolean {
+        val x = shortIdentity(a) ?: return false
+        val y = shortIdentity(b) ?: return false
+        return x == y
+    }
+
+    /** What makes a short link that link: its kind, key part and host set. */
+    private data class ShortIdentity(val kind: Kind, val key: String, val hosts: Set<String>)
+
+    private fun shortIdentity(link: String?): ShortIdentity? {
+        val s = link?.trim() ?: return null
+        if (s.isEmpty() || s.length > MAX_LENGTH || s.any { it.code < 0x21 || it.code > 0x7E }) return null
+        val lower = s.lowercase(Locale.ROOT)
+        val (linkHost, tail) = when {
+            lower.startsWith("https://") -> {
+                val rest = s.substring("https://".length)
+                val authorityEnd = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
+                if (authorityEnd <= 0) return null
+                val authority = rest.substring(0, authorityEnd)
+                if (authority.contains('@') || authority.contains(':')) return null
+                val host = ServerAddress.normalizeHost(authority)
+                if (!ServerAddress.isValidHost(host)) return null
+                host to rest.substring(authorityEnd)
+            }
+            lower.startsWith("simplex:") -> null to s.substring("simplex:".length)
+            else -> return null
+        }
+        val hash = tail.indexOf('#')
+        if (!tail.startsWith("/") || hash < 0) return null
+        val path = tail.substring(1, hash)
+        if (path.contains('?')) return null
+        val kind = kindOf(path.removeSuffix("/"))?.takeIf { it in SHORT_KINDS } ?: return null
+        val fragment = tail.substring(hash + 1)
+        val extra = parseShortFragment(kind, fragment) ?: return null
+        val hosts = (listOfNotNull(linkHost) + extra.hosts).toSet()
+        if (hosts.isEmpty()) return null
+        return ShortIdentity(kind, fragment.substringBefore('?').split('/').joinToString("/") { it.trimEnd('=') }, hosts)
+    }
+
+    /**
      * A short link whose key can't be a whole link key: cut off or damaged. The key is sha3-256 of the link's fixed
      * data (simplexmq Crypto/ShortLink.hs encodeSignFixedData), always 32 bytes, written as 43 base64url characters
      * without padding (Agent/Protocol.hs slEncode), so no valid short link of any kind (`/i`, `/a`, `/g`, https or
