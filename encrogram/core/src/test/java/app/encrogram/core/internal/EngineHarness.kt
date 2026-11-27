@@ -75,9 +75,17 @@ internal class EngineHarness(
         }
     }
 
-    fun startRunning() {
+    /**
+     * Adds the recorder and lets addListener's first call (the state and any failure as they are) land, so the calls
+     * that follow arrive in order and nothing is heard twice (SecuredEngine.addListener). Tests add it only this way.
+     */
+    fun listen() {
         engine.addListener(listener)
-        awaitIdle()   // addListener's first call lands before start (SecuredEngine.addListener)
+        awaitIdle()
+    }
+
+    fun startRunning() {
+        listen()
         engine.start()
         awaitIdle()
         assertEquals(EngineState.RUNNING, engine.state())

@@ -69,7 +69,7 @@ class EngineIntegrationTest {
         core.exact("/_servers 1") {
             if (core.serversSet) Samples.userServersConfigured(extraCustomSmp = "smp://abcd@smp.other.example:5223") else Samples.USER_SERVERS_FRESH
         }
-        h.engine.addListener(h.listener)
+        h.listen()
         h.engine.start()
         h.awaitIdle()
 
@@ -89,7 +89,7 @@ class EngineIntegrationTest {
     fun aNetworkConfigThatDoesNotReadBackFailsBeforeTheChatStarts() {
         // The core keeps a direct fallback for unknown relays: never acceptable.
         core.exact(Commands.GET_NETWORK_CONFIG, Samples.NETWORK_CONFIG_DEFAULT)
-        h.engine.addListener(h.listener)
+        h.listen()
         h.engine.start()
         h.awaitIdle()
 
@@ -103,7 +103,7 @@ class EngineIntegrationTest {
     @Test
     fun operatorsThatStayEnabledFail() {
         core.prefix("/_operators [", Samples.OPERATORS)
-        h.engine.addListener(h.listener)
+        h.listen()
         h.engine.start()
         h.awaitIdle()
 
@@ -115,7 +115,7 @@ class EngineIntegrationTest {
     @Test
     fun aFailedStartCanBeStartedAgainOnTheSameStore() {
         core.exact(Commands.GET_NETWORK_CONFIG, Samples.NETWORK_CONFIG_DEFAULT)
-        h.engine.addListener(h.listener)
+        h.listen()
         h.engine.start()
         h.awaitIdle()
         assertEquals(EngineState.FAILED, h.engine.state())
