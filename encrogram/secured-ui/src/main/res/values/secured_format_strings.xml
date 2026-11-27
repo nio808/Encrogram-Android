@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- P9 (27 November 2026): formatted text, report rows and blocked-member rows in Secured bubbles (SecuredMessageMapper). -->
+<resources>
+    <!-- A group member's message that you (or an admin) blocked: a collapsed row, never the text. -->
+    <string name="secfmt_blocked">Message from a blocked member</string>
+
+    <!-- A member's report, shown only to moderators and up. %1$s is one of the reasons below. -->
+    <string name="secfmt_reported">Reported: %1$s</string>
+    <!-- Report reasons (SimpleX's reasons: spam, content, community, profile, other). -->
+    <string name="secfmt_reason_spam">Spam</string>
+    <string name="secfmt_reason_content">Inappropriate content</string>
+    <string name="secfmt_reason_community">Breaks the group\'s rules</string>
+    <string name="secfmt_reason_profile">Inappropriate profile</string>
+    <string name="secfmt_reason_other">Other reason</string>
+</resources>

@@ -16,22 +16,29 @@ import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.Components.AnimatedEmojiSpan;
 import org.telegram.ui.Components.AvatarDrawable;
+import org.telegram.ui.Components.TextStyleSpan;
 import org.telegram.ui.Components.URLSpanBrowser;
 import org.telegram.ui.Components.URLSpanMono;
+import org.telegram.ui.Components.URLSpanReplacement;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 
 import app.encrogram.core.api.ChatKind;
+import app.encrogram.core.api.FormattedText;
 import app.encrogram.core.api.GroupEvent;
 import app.encrogram.core.api.MemberRole;
 import app.encrogram.core.api.MessageSender;
 import app.encrogram.core.api.MessageStatus;
 import app.encrogram.core.api.QuotePreview;
 import app.encrogram.core.api.ReactionCount;
+import app.encrogram.core.api.ReportReason;
 import app.encrogram.core.api.SecuredMessage;
+import app.encrogram.core.api.TextSpan;
+import app.encrogram.core.api.TextStyle;
 
 /**
  * The ONLY place where a Telegram {@link MessageObject} is built from Secured data (AGENTS.md rule 1,
@@ -43,10 +50,12 @@ import app.encrogram.core.api.SecuredMessage;
  * <li>no reactions, fwd_from, reply_to header, reply markup, views, replies, via-bot, effect, ttl, grouped id,
  * rich message or summary fields (Telegram's reaction layout loads icons from its CDN, fwd_from triggers user
  * lookups, views queue a network request);</li>
- * <li>entities are only {@code TL_messageEntityUrl} (found locally with Android's Linkify),
- * {@code TL_messageEntityItalic} (our own "Forwarded" and "Message deleted" labels) and {@code TL_messageEntityBold}
- * (group mentions the engine reported for the message, {@link MentionText}). Never custom emoji, Telegram mention,
- * hashtag or bot command entities: a mention is bold text, nothing to tap;</li>
+ * <li>entities are only {@code TL_messageEntityUrl} (found locally with Android's Linkify, or a link the core's
+ * markdown parse found), {@code TL_messageEntityTextUrl} (a titled link, http or https only), {@code TL_messageEntityItalic}
+ * (our own "Forwarded", "Message deleted", report and blocked-member labels), {@code TL_messageEntityBold} (group mentions
+ * the engine reported for the message, {@link MentionText}), and the core's own formatting as bold, italic, strike,
+ * inline code and spoiler ({@link SecuredTextEntities}). Never custom emoji, Telegram mention, hashtag, bot command or
+ * code block ({@code pre}, whose copy button skips our clipboard) entities: a mention is bold text, nothing to tap;</li>
  * <li>peer, sender and dialog id are the sentinel {@link #SENTINEL_ID};</li>
  * <li>the subclass {@link SecuredMessageObject} switches off the big animated emoji sticker lookup, the
  * emoji-to-Lottie replacement, avatars and the share button, and removes Telegram's own link spans (mention,
@@ -81,6 +90,7 @@ public final class SecuredMessageMapper {
 
     private final int account;
     private final String deletedText;
+    private final String blockedText;
     private final String forwardedLabel;
     private final String quoteFallback;
     private final String emptyText;
@@ -106,6 +116,7 @@ public final class SecuredMessageMapper {
         this.account = account;
         this.context = context;
         this.deletedText = context.getString(R.string.secchat_deleted);
+        this.blockedText = context.getString(R.string.secfmt_blocked);
         this.forwardedLabel = context.getString(R.string.secchat_forwarded);
         this.quoteFallback = context.getString(R.string.secchat_quote_fallback);
         this.emptyText = context.getString(R.string.secchat_empty_message);
@@ -162,35 +173,22 @@ public final class SecuredMessageMapper {
         final boolean out = m.getOutgoing();
         final TLRPC.TL_message msg = baseMessage(out, (int) (m.getTimeMs() / 1000L));
         final ArrayList<TLRPC.MessageEntity> entities = new ArrayList<>();
+        // A deleted message and a blocked member's message are collapsed rows: only our label, in italics. Never the old
+        // text, its formatting, links, quote or "Forwarded" label, not even if the engine still sent them.
+        final boolean collapsed = m.getBlockedSender() || m.getDeleted();
         final String body;
-        if (m.getDeleted()) {
-            // Never the old text, not even if the engine still sent it: only our label, in italics.
-            body = deletedText;
+        if (collapsed) {
+            body = m.getBlockedSender() ? blockedText : deletedText;
             entities.add(italic(0, body.length()));
         } else {
-            String text = m.getText();
-            final boolean empty = text == null || text.isEmpty();
-            if (empty) {
-                text = emptyText;
-            }
-            final String prefix = m.getForwarded() ? forwardedLabel + "\n" : "";
-            body = prefix + text;
-            if (!prefix.isEmpty()) {
-                entities.add(italic(0, forwardedLabel.length()));
-            }
-            if (empty) {
-                entities.add(italic(prefix.length(), text.length()));
-            } else {
-                addUrlEntities(body, prefix.length(), entities);
-                addMentionEntities(body, prefix.length(), m.getMentions(), entities);
-            }
+            body = body(m, entities);
         }
         msg.message = body;
         msg.entities = entities;
         if (!entities.isEmpty()) {
             msg.flags |= TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
         }
-        if (m.getEdited() && !m.getDeleted()) {
+        if (m.getEdited() && !collapsed) {
             msg.flags |= TLRPC.MESSAGE_FLAG_EDITED;
             msg.edit_date = msg.date; // the contract has no edit time; show the message time
         }
@@ -198,7 +196,7 @@ public final class SecuredMessageMapper {
 
         MessageObject reply = null;
         final QuotePreview quote = m.getReplyTo();
-        if (quote != null && !m.getDeleted()) {
+        if (quote != null && !collapsed) {
             reply = mapQuote(quote);
         }
         final SecuredMessageObject mo = new SecuredMessageObject(account, msg, reply, true);
@@ -221,6 +219,69 @@ public final class SecuredMessageMapper {
             mo.customReplyName = quote.getOutgoing() ? selfName : quoteAuthor(quote);
         }
         return mo;
+    }
+
+    /**
+     * The shown text of a message that is not collapsed, and its entities: our italic "Forwarded" and report label lines,
+     * then the text. Unformatted text gets Linkify web links and bold mentions, exactly as before P9; formatted text
+     * gets the core's styles and links ({@link SecuredTextEntities}), with Linkify and mentions only outside them.
+     */
+    private String body(SecuredMessage m, ArrayList<TLRPC.MessageEntity> entities) {
+        final FormattedText formatted = m.getFormatted();
+        final String text = formatted != null ? formatted.getText() : m.getText();
+        final boolean empty = text == null || text.isEmpty();
+        final StringBuilder sb = new StringBuilder();
+        if (m.getForwarded()) {
+            entities.add(italic(0, forwardedLabel.length()));
+            sb.append(forwardedLabel).append('\n');
+        }
+        final ReportReason report = m.getReport();
+        if (report != null) {
+            // A member's report, shown to moderators: the quote is the reported message, the text the reporter's comment.
+            final String label = reportLabel(context, report);
+            entities.add(italic(sb.length(), label.length()));
+            sb.append(label);
+            if (empty) return sb.toString();
+            sb.append('\n');
+        }
+        final int from = sb.length();
+        if (empty) {
+            sb.append(emptyText);
+            entities.add(italic(from, emptyText.length()));
+            return sb.toString();
+        }
+        sb.append(text);
+        final String body = sb.toString();
+        if (formatted != null) {
+            addFormatEntities(body, from, formatted, entities);
+        } else {
+            addUrlEntities(body, from, entities);
+        }
+        addMentionEntities(body, from, m.getMentions(), entities);
+        return body;
+    }
+
+    /** "Reported: Spam" and so on: the label line of a report row. Also usable by other Secured screens. */
+    static String reportLabel(Context context, ReportReason reason) {
+        final int name;
+        switch (reason) {
+            case SPAM:
+                name = R.string.secfmt_reason_spam;
+                break;
+            case ILLEGAL_CONTENT:
+                name = R.string.secfmt_reason_content;
+                break;
+            case COMMUNITY_RULES:
+                name = R.string.secfmt_reason_community;
+                break;
+            case PROFILE:
+                name = R.string.secfmt_reason_profile;
+                break;
+            default:
+                name = R.string.secfmt_reason_other;
+                break;
+        }
+        return context.getString(R.string.secfmt_reported, context.getString(name));
     }
 
     private String quoteAuthor(QuotePreview quote) {
@@ -274,7 +335,9 @@ public final class SecuredMessageMapper {
                 && java.util.Objects.equals(a.getSender(), b.getSender())
                 && java.util.Objects.equals(a.getEvent(), b.getEvent())
                 && java.util.Objects.equals(a.getMedia(), b.getMedia())
-                && java.util.Objects.equals(a.getMentions(), b.getMentions()));
+                && java.util.Objects.equals(a.getMentions(), b.getMentions())
+                && a.getBlockedSender() == b.getBlockedSender() && a.getReport() == b.getReport()
+                && java.util.Objects.equals(a.getFormatted(), b.getFormatted()));
     }
 
     /** A status-only change: patches the send state of an already mapped object, with no new layout. Main thread only. */
@@ -341,8 +404,61 @@ public final class SecuredMessageMapper {
         return e;
     }
 
+    /**
+     * The core's formatting (P9): each planned run becomes Telegram's entity for it. Web addresses the parse left as plain
+     * text (a bare domain) still get Linkify's link, as unformatted text does, but never inside a formatted range.
+     */
+    private static void addFormatEntities(String body, int from, FormattedText formatted, ArrayList<TLRPC.MessageEntity> out) {
+        final List<SecuredTextEntities.Run> runs = SecuredTextEntities.plan(formatted, from);
+        for (SecuredTextEntities.Run r : runs) {
+            final TLRPC.MessageEntity e = entity(r);
+            if (e != null) out.add(e);
+        }
+        addUrlEntities(body, from, out, runs);
+        Collections.sort(out, (a, b) -> Integer.compare(a.offset, b.offset));
+    }
+
+    /** Telegram's entity for a run. CODE is inline code only, never {@code pre}; TEXT_URL carries the checked web address. */
+    private static TLRPC.MessageEntity entity(SecuredTextEntities.Run r) {
+        final TLRPC.MessageEntity e;
+        switch (r.kind) {
+            case BOLD:
+                e = new TLRPC.TL_messageEntityBold();
+                break;
+            case ITALIC:
+                e = new TLRPC.TL_messageEntityItalic();
+                break;
+            case STRIKE:
+                e = new TLRPC.TL_messageEntityStrike();
+                break;
+            case CODE:
+                e = new TLRPC.TL_messageEntityCode();
+                break;
+            case SECRET:
+                e = new TLRPC.TL_messageEntitySpoiler();
+                break;
+            case URL:
+                e = new TLRPC.TL_messageEntityUrl();
+                break;
+            case TEXT_URL:
+                e = new TLRPC.TL_messageEntityTextUrl();
+                e.url = r.url;
+                break;
+            default:
+                return null;
+        }
+        e.offset = r.start;
+        e.length = r.end - r.start;
+        return e;
+    }
+
     /** Plain URLs only, found on the device by Android's Linkify. No mentions, hashtags, commands or emails. */
     private static void addUrlEntities(String body, int from, ArrayList<TLRPC.MessageEntity> out) {
+        addUrlEntities(body, from, out, Collections.emptyList());
+    }
+
+    /** As above, skipping any address that overlaps one of {@code skip} (the core's formatted ranges). */
+    private static void addUrlEntities(String body, int from, ArrayList<TLRPC.MessageEntity> out, List<SecuredTextEntities.Run> skip) {
         try {
             final SpannableString s = new SpannableString(body);
             if (!Linkify.addLinks(s, Linkify.WEB_URLS)) {
@@ -351,7 +467,7 @@ public final class SecuredMessageMapper {
             for (URLSpan span : s.getSpans(0, s.length(), URLSpan.class)) {
                 final int start = s.getSpanStart(span);
                 final int end = s.getSpanEnd(span);
-                if (start < from || end <= start) continue;
+                if (start < from || end <= start || SecuredTextEntities.covered(start, end, skip)) continue;
                 final TLRPC.TL_messageEntityUrl e = new TLRPC.TL_messageEntityUrl();
                 e.offset = start;
                 e.length = end - start;
@@ -476,11 +592,13 @@ public final class SecuredMessageMapper {
          * Every text pass of Telegram's {@code applyEntities} ends here, after {@code addLinks} and
          * {@code addUrlsByPattern} and before {@code generateLayout} builds the layout from the same text. That covers
          * construction, re-layout ({@code checkLayout} on resize or font change), {@code applyNewText} and
-         * {@code setQuery}. Strip Telegram's link spans here so neither the drawn text nor a tap can reach them.
+         * {@code setQuery}. Swap inline code's pressable span for a plain monospace one, then strip Telegram's link spans
+         * here so neither the drawn text nor a tap can reach them.
          */
         @Override
         public boolean addEntitiesToText(CharSequence text, boolean photoViewer, boolean useManualParse) {
             final boolean hasUrls = super.addEntitiesToText(text, photoViewer, useManualParse);
+            LinkSpans.restyleCode(text);
             LinkSpans.strip(text);
             return hasUrls;
         }
@@ -521,11 +639,15 @@ public final class SecuredMessageMapper {
      * {@code URLSpanBotCommand} for /command. Their own {@code onClick} opens t.me through Telegram's Browser.
      * <p>
      * Rule (an allowlist, so a new upstream span type is refused too): a span that is not clickable (emoji, our italic
-     * labels, colours) stays. A clickable span stays only when its class is exactly Android's {@link URLSpan}
-     * (Telegram's re-parse) or Telegram's {@link URLSpanBrowser} (our URL entities) and its address is http or https;
-     * SecuredChatActivity asks "Open link?" before either opens. Everything else is removed, including
-     * {@link URLSpanMono} (tap to copy) and {@link AnimatedEmojiSpan} (Telegram documents). The text itself is never
-     * changed and never logged.
+     * labels, the core's bold, italic, strike, monospace and spoiler styles as {@link TextStyleSpan}) stays. A clickable
+     * span stays only when its class is exactly Android's {@link URLSpan} (Telegram's re-parse), Telegram's
+     * {@link URLSpanBrowser} (our URL entities) or Telegram's {@link URLSpanReplacement} (our titled links, P9) and its
+     * address is http or https. Every way ChatMessageCell activates one of these (tap, long press, TalkBack's links menu
+     * through the cell's own accessibility wrapper) goes to {@code ChatMessageCellDelegate.didPressUrl}, where
+     * SecuredChatActivity reads {@code getURL()} (the real address, not the shown title) and asks "Open link?". Their own
+     * {@code onClick} (Telegram's Browser) is never called on text-message paths. Everything else is removed, including
+     * {@link URLSpanMono} (Telegram's tap copies to the plain clipboard; {@link #restyleCode} keeps its look) and
+     * {@link AnimatedEmojiSpan} (Telegram documents). The text itself is never changed and never logged.
      */
     static final class LinkSpans {
 
@@ -537,7 +659,35 @@ public final class SecuredMessageMapper {
             if (type == null) return false;
             if (AnimatedEmojiSpan.class.isAssignableFrom(type) || URLSpanMono.class.isAssignableFrom(type)) return false;
             if (!ClickableSpan.class.isAssignableFrom(type)) return true;
-            return (type == URLSpan.class || type == URLSpanBrowser.class) && isWebUrl(url);
+            return (type == URLSpan.class || type == URLSpanBrowser.class || type == URLSpanReplacement.class) && isWebUrl(url);
+        }
+
+        /**
+         * Inline code (our {@code TL_messageEntityCode}) arrives as Telegram's {@link URLSpanMono}: monospace, but also a
+         * pressable span. Swaps each for a {@link TextStyleSpan} with the monospace style and nothing to press, so code
+         * looks like Telegram's and {@link #strip} finds nothing to remove. Returns how many were swapped. Never throws.
+         */
+        static int restyleCode(CharSequence text) {
+            if (!(text instanceof Spannable)) return 0;
+            final Spannable s = (Spannable) text;
+            int swapped = 0;
+            try {
+                for (URLSpanMono mono : s.getSpans(0, s.length(), URLSpanMono.class)) {
+                    final int start = s.getSpanStart(mono);
+                    final int end = s.getSpanEnd(mono);
+                    s.removeSpan(mono);
+                    if (start < 0 || end <= start) continue;
+                    final TextStyleSpan.TextStyleRun run = new TextStyleSpan.TextStyleRun();
+                    run.flags = TextStyleSpan.FLAG_STYLE_MONO;
+                    run.start = start;
+                    run.end = end;
+                    s.setSpan(new TextStyleSpan(run), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    swapped++;
+                }
+            } catch (Throwable ignore) {
+                // strip() still removes any URLSpanMono left behind.
+            }
+            return swapped;
         }
 
         static boolean isWebUrl(String url) {
@@ -664,6 +814,50 @@ public final class SecuredMessageMapper {
                 lm.generateLayout(null); // what checkLayout does on a resize or font-size change
                 checkOnlyWebLink(failures, label + " after re-layout", lm);
             }
+
+            // P9: the core's formatting, in every state and after a re-layout. A titled link keeps its real address,
+            // javascript: never becomes a link, code is monospace with nothing to press, a secret is Telegram's spoiler,
+            // and spans out of range or overlapping are dropped (no entity runs past the text).
+            for (int i = 0; i < states.length; i++) {
+                final boolean outgoing = states[i] != MessageStatus.RECEIVED;
+                final MessageObject fm = mapper.map(formattedSample(40 + i, outgoing, states[i]));
+                final String label = "formatted " + states[i];
+                checkShape(failures, label, fm, outgoing);
+                checkFormatted(failures, label, fm);
+                fm.generateLayout(null);
+                checkFormatted(failures, label + " after re-layout", fm);
+            }
+
+            // P9: a blocked member's message is a collapsed row, whatever the engine sent with it.
+            final SecuredMessage blocked = new SecuredMessage(42L, 60, false, canary + " " + FMT_URL, 1_700_000_060_000L,
+                    MessageStatus.RECEIVED, quote, true, false, false, false, true, reactions, null, null, null, null, false,
+                    Collections.singletonMap("Bob", 7L), false, false,
+                    new FormattedText(canary + " " + FMT_URL, Collections.singletonList(
+                            new TextSpan(canary.length() + 1, canary.length() + 1 + FMT_URL.length(), TextStyle.LINK, FMT_URL))),
+                    null, true);
+            final MessageObject b = mapper.map(blocked);
+            checkShape(failures, "blocked", b, false);
+            check(failures, context.getString(R.string.secfmt_blocked).equals(b.messageOwner.message)
+                    && (b.messageText == null || !b.messageText.toString().contains(canary)), "blocked row has no text");
+            check(failures, b.replyMessageObject == null && (b.messageOwner.flags & TLRPC.MESSAGE_FLAG_EDITED) == 0,
+                    "blocked row has no quote or edited mark");
+            check(failures, b.messageOwner.entities.size() == 1 && b.messageOwner.entities.get(0) instanceof TLRPC.TL_messageEntityItalic,
+                    "blocked row: only the italic label");
+            check(failures, !(b.messageText instanceof Spanned)
+                    || ((Spanned) b.messageText).getSpans(0, b.messageText.length(), ClickableSpan.class).length == 0, "blocked row has no link");
+
+            // P9: a report row (moderators): the italic reason line, then the reporter's comment, quoting the reported message.
+            final SecuredMessage reported = new SecuredMessage(42L, 61, false, "comment", 1_700_000_061_000L,
+                    MessageStatus.RECEIVED, quote, false, false, false, false, false, reactions, null, null, null, null, false,
+                    Collections.emptyMap(), false, false, null, ReportReason.SPAM, false);
+            final MessageObject r = mapper.map(reported);
+            checkShape(failures, "report", r, false);
+            final String reportLine = reportLabel(context, ReportReason.SPAM);
+            check(failures, (reportLine + "\ncomment").equals(r.messageOwner.message) && r.replyMessageObject != null
+                    && r.messageOwner.entities.get(0) instanceof TLRPC.TL_messageEntityItalic
+                    && r.messageOwner.entities.get(0).offset == 0 && r.messageOwner.entities.get(0).length == reportLine.length(),
+                    "report: reason line, comment and the reported message");
+
             check(failures, backstopRemovals == backstopBefore, "link spans are removed in addEntitiesToText (backstop unused)");
 
             // Group bubble: member name, colour and avatar fields only; the sentinel stays the only peer id.
@@ -688,6 +882,66 @@ public final class SecuredMessageMapper {
     /** Everything Telegram's parse links (mention, hashtag, cashtag, bot command) plus one real web link. */
     static final String LINK_SAMPLE = "@durov #tag $USD /start https://example.com";
     static final String LINK_SAMPLE_URL = "https://example.com";
+
+    /** P9 sample, as the core shows {@code *bold* [docs](…/docs) [click](javascript:…) `code` #secret# https://example.com/a}. */
+    static final String FMT_TEXT = "bold docs click code secret https://example.com/a";
+    static final int FMT_TITLE_START = 5;    // "docs"
+    static final int FMT_CODE_START = 16;    // "code"
+    static final int FMT_SECRET_START = 21;  // "secret"
+    static final int FMT_URL_START = 28;     // "https://example.com/a"
+    static final String FMT_TITLE_URL = "https://example.com/docs";
+    static final String FMT_URL = "https://example.com/a";
+
+    private static SecuredMessage formattedSample(long id, boolean out, MessageStatus status) {
+        final List<TextSpan> spans = Arrays.asList(
+                new TextSpan(-1, 2, TextStyle.ITALIC),                                   // starts before the text: dropped
+                new TextSpan(0, 4, TextStyle.BOLD),
+                new TextSpan(2, 6, TextStyle.STRIKE),                                    // overlaps "bold": dropped
+                new TextSpan(FMT_TITLE_START, FMT_TITLE_START + 4, TextStyle.LINK, FMT_TITLE_URL),
+                new TextSpan(10, 15, TextStyle.LINK, "javascript:alert(1)"),             // not a web address: plain text
+                new TextSpan(FMT_CODE_START, FMT_CODE_START + 4, TextStyle.CODE),
+                new TextSpan(FMT_SECRET_START, FMT_SECRET_START + 6, TextStyle.SECRET),
+                new TextSpan(FMT_URL_START, FMT_TEXT.length(), TextStyle.LINK, FMT_URL),
+                new TextSpan(FMT_URL_START + 2, FMT_TEXT.length() + 10, TextStyle.BOLD)); // runs past the end: dropped
+        final String raw = "*bold* [docs](" + FMT_TITLE_URL + ") [click](javascript:alert(1)) `code` #secret# " + FMT_URL;
+        return new SecuredMessage(42L, id, out, raw, 1_700_000_000_000L + id * 1000L, status, null,
+                false, false, out, out, false, Collections.emptyList(), null, null, null, null, false,
+                Collections.emptyMap(), false, false, new FormattedText(FMT_TEXT, spans), null, false);
+    }
+
+    /** The P9 sample shows without markers; its only clickable spans are the two web links, each with its real address. */
+    private static void checkFormatted(List<String> failures, String label, MessageObject mo) {
+        if (!(mo.messageText instanceof Spanned)) {
+            failures.add(label + ": text not spanned");
+            return;
+        }
+        final Spanned s = (Spanned) mo.messageText;
+        check(failures, FMT_TEXT.equals(s.toString()), label + ": shows the text without markers");
+        String titled = null;
+        String plain = null;
+        boolean other = false;
+        for (ClickableSpan c : s.getSpans(0, s.length(), ClickableSpan.class)) {
+            final String url = c instanceof URLSpan ? ((URLSpan) c).getURL() : null;
+            final int start = s.getSpanStart(c);
+            final boolean ok = url != null && LinkSpans.allowed(c.getClass(), url);
+            if (ok && start == FMT_TITLE_START) titled = url;
+            else if (ok && start == FMT_URL_START) plain = url;
+            else other = true;
+        }
+        check(failures, FMT_TITLE_URL.equals(titled), label + ": titled link keeps its real address");
+        check(failures, FMT_URL.equals(plain), label + ": plain web link");
+        check(failures, !other, label + ": no other clickable span (javascript: stays text)");
+        check(failures, s.getSpans(0, s.length(), URLSpanMono.class).length == 0 && hasStyle(s, FMT_CODE_START, TextStyleSpan.FLAG_STYLE_MONO),
+                label + ": code is monospace with nothing to press");
+        check(failures, hasStyle(s, FMT_SECRET_START, TextStyleSpan.FLAG_STYLE_SPOILER), label + ": secret is a spoiler");
+    }
+
+    private static boolean hasStyle(Spanned s, int at, int flag) {
+        for (TextStyleSpan t : s.getSpans(at, at + 1, TextStyleSpan.class)) {
+            if ((t.getStyleFlags() & flag) != 0) return true;
+        }
+        return false;
+    }
 
     /** The L4 sample keeps exactly one clickable span: the https link, of a kind our "Open link?" flow handles. */
     private static void checkOnlyWebLink(List<String> failures, String label, MessageObject mo) {
@@ -743,9 +997,14 @@ public final class SecuredMessageMapper {
                 && o.summary_from_language == null && o.restriction_reason.isEmpty(), label + ": no Telegram-only fields");
         check(failures, (o.flags & TLRPC.MESSAGE_FLAG_HAS_VIEWS) == 0, label + ": no views (no views request)");
         for (TLRPC.MessageEntity e : o.entities) {
-            check(failures, e instanceof TLRPC.TL_messageEntityUrl || e instanceof TLRPC.TL_messageEntityItalic
-                            || e instanceof TLRPC.TL_messageEntityBold,
-                    label + ": only URL, italic and bold (mention) entities");
+            final Class<?> c = e.getClass();
+            check(failures, c == TLRPC.TL_messageEntityUrl.class || c == TLRPC.TL_messageEntityItalic.class
+                            || c == TLRPC.TL_messageEntityBold.class || c == TLRPC.TL_messageEntityStrike.class
+                            || c == TLRPC.TL_messageEntityCode.class || c == TLRPC.TL_messageEntitySpoiler.class
+                            || (c == TLRPC.TL_messageEntityTextUrl.class && LinkSpans.isWebUrl(e.url)),
+                    label + ": only URL, web text URL, italic, bold, strike, inline code and spoiler entities");
+            check(failures, e.offset >= 0 && e.length > 0 && o.message != null && e.offset + e.length <= o.message.length(),
+                    label + ": entities inside the text");
         }
         if (mo.messageText instanceof Spanned) {
             final Spanned s = (Spanned) mo.messageText;
