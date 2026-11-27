@@ -294,12 +294,21 @@ interface SecuredEngine {
         notYet(callback)
 
     /**
-     * Settings, "Delete Secured profile": deletes your personal link on our relay first (offline or refused: NETWORK,
-     * nothing deleted), then the backup copy on our server (when backup is on; a failure stops here with NETWORK,
-     * nothing deleted), then everything [resetSecured] deletes. Ends in [EngineState.NEEDS_PROFILE].
-     * Contacts aren't told; their chats with you stop working. Telegram's files are never touched. Can't be undone.
+     * Settings, "Delete Secured profile": deletes your personal link on our relay first, then the backup copies on our
+     * server (when backup is on; a failure stops here with NETWORK, nothing deleted), then everything [resetSecured]
+     * deletes. Ends in [EngineState.NEEDS_PROFILE]. Contacts aren't told; their chats with you stop working. Telegram's
+     * files are never touched. Can't be undone.
+     *
+     * The personal link counts as gone only when our relay says so. When it can't be proven gone (offline, our relay not
+     * answering, a delete sent earlier that the relay still holds, a link this phone can't ask about), Delete stops with
+     * [SecuredError.Kind.LINK_NOT_CONFIRMED] and nothing deleted, unless [linkMayStay]: the user chose "Delete anyway",
+     * so Delete goes on and the result says the link may stay on our server (an error message on a finished Delete,
+     * like a backup copy that stayed; [EngineState.NEEDS_PROFILE] tells a finished Delete from a stopped one).
      */
-    fun deleteSecured(callback: SecuredCallback<Unit>) = notYet(callback)
+    fun deleteSecured(linkMayStay: Boolean, callback: SecuredCallback<Unit>) = notYet(callback)
+
+    /** [deleteSecured] that stops when the personal link can't be proven gone. */
+    fun deleteSecured(callback: SecuredCallback<Unit>) = deleteSecured(false, callback)
 
     // ---- Personal link and contact requests (P14b) ---------------------------------------------------------------
     // One reusable link on our relay, like a username you can hand out. Anyone who opens it sends you a request; a
@@ -572,7 +581,15 @@ data class SecuredError(val kind: Kind, val message: String) {
      * [KEY_LOST] (b3): the phone's key storage no longer opens Secured's data; offer [SecuredEngine.resetSecured].
      * [UNAPPROVED_RELAY] also means a contact or group member is on a relay Encrogram doesn't run ([ChatSummary.foreignRelay]).
      */
-    enum class Kind { ENGINE_NOT_RUNNING, NO_PROFILE, UNAPPROVED_RELAY, INVALID_LINK, OWN_LINK, WRONG_PHRASE, NO_BACKUP, NEEDS_UNLOCK, NETWORK, ENGINE, NOT_ALLOWED, UNKNOWN, TOO_LARGE, UNSUPPORTED, STORAGE, KEY_LOST }
+    enum class Kind {
+        ENGINE_NOT_RUNNING, NO_PROFILE, UNAPPROVED_RELAY, INVALID_LINK, OWN_LINK, WRONG_PHRASE, NO_BACKUP, NEEDS_UNLOCK, NETWORK,
+        ENGINE, NOT_ALLOWED, UNKNOWN, TOO_LARGE, UNSUPPORTED, STORAGE, KEY_LOST,
+        /**
+         * [SecuredEngine.deleteSecured] stopped before deleting anything because your personal link couldn't be proven gone
+         * from our relay. Nothing was deleted. The UI offers "Try again" and "Delete anyway" (`linkMayStay = true`).
+         */
+        LINK_NOT_CONFIRMED,
+    }
 }
 
 data class SecuredProfile @JvmOverloads constructor(val displayName: String, val avatar: MediaPreview? = null)
