@@ -2912,7 +2912,17 @@ internal class SimplexSecuredEngine internal constructor(
             vault.deleteAll()
             return false
         }
-        backupStore.removePendingDelete(secrets.id)
+        // The restored copy must not stay queued for deletion. The queue is sealed, and opening it can wait out the
+        // Keystore's retries (KeyVault.existingKey, about 3 s) on this, the engine thread, so it goes to the backup thread,
+        // ahead of the retry of queued deletes that the start below queues there ([configureAndRun]).
+        val restoredId = secrets.id
+        worker.execute {
+            try {
+                if (!backupStore.removePendingDelete(restoredId)) SecuredLog.w(Ev.BACKUP_IO_FAILED, "delete_queue")
+            } catch (t: Throwable) {
+                SecuredLog.crash(Ev.BACKUP_FAILED, t)
+            }
+        }
         if (!backupStore.setServerTag(secrets.id, etag)) SecuredLog.w(Ev.BACKUP_IO_FAILED, "tag")
         // The restored phone's uploads count on from far above the copy's counter, so an upload the old phone still
         // makes from the same counter can never look newer than, or equal to, the restored phone's (R6.2 part B).
