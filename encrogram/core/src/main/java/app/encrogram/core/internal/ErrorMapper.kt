@@ -143,6 +143,9 @@ internal object ErrorMapper {
     enum class Op { START, PROFILE, INVITE, CONNECT, SEND, LOAD, READ, EDIT, DELETE, REACT, FORWARD, CHAT, VERIFY, OTHER }
 
     /** A refusal by our own rules or the protocol's (time limits, the reaction set). [message] is a fixed sentence. */
+    /** P14b review: "Delete Secured profile" stops before anything is deleted when the personal link can't be removed. */
+    const val DELETE_MY_LINK_FAILED = "Your link couldn't be removed, so nothing was deleted. Connect to the internet and try again."
+
     /** B7: "Keep messages" takes a number of days from one up, or "forever". */
     const val RETENTION_RANGE = "Choose how long to keep messages: a number of days, or forever."
 

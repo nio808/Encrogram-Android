@@ -32,10 +32,23 @@ internal enum class ServerCopy {
     }
 }
 
+/** What became of the personal link (P14b) when the profile was to be deleted. */
+internal enum class MyLinkRemoval {
+    /** There was none (or the engine isn't running, so there is no profile to read it from). */
+    NONE,
+    /** Deleted on our relay. */
+    DELETED,
+    /** Still there: offline, or the relay refused. Nothing else may be deleted. */
+    FAILED,
+}
+
 /**
  * The order of "Delete Secured profile" ([app.encrogram.core.api.SecuredEngine.deleteSecured], product v1, P11), run
  * on the backup thread, where uploads also run, so none can slip in between:
  *
+ * 0. the personal link first ([Steps.removeMyLink], review 28 Nov 2026): it carries the user's name and photo on our
+ *    relay, and a profile deleted while it stays would leave a door with their name on it that nobody answers. If it
+ *    can't be deleted, stop: nothing is touched;
  * 1. with backup on, delete this phone's copy on our server first ([Steps.removeServerCopy], the same delete as
  *    "turn off backup" but with nothing queued for later). If that fails, stop: nothing on this phone is touched;
  * 2. turn backup off on this phone ([Steps.turnOffBackup]: words, keys and state, as "turn off backup" does), so an
@@ -51,6 +64,7 @@ internal enum class ServerCopy {
 internal class SecuredDelete(private val steps: Steps) {
 
     interface Steps {
+        fun removeMyLink(): MyLinkRemoval
         fun backupOn(): Boolean
         /** Must never queue a later retry: a failure leaves everything as it was. */
         fun removeServerCopy(): ServerCopy
@@ -64,6 +78,9 @@ internal class SecuredDelete(private val steps: Steps) {
 
     /** [done] runs exactly once: null when the profile is gone and nothing stayed behind, else the error. */
     fun run(done: (SecuredError?) -> Unit) {
+        if (steps.removeMyLink() == MyLinkRemoval.FAILED) {
+            return done(SecuredError(SecuredError.Kind.NETWORK, ErrorMapper.DELETE_MY_LINK_FAILED))
+        }
         var stayed: SecuredError? = null
         if (steps.backupOn()) {
             val copy = steps.removeServerCopy()

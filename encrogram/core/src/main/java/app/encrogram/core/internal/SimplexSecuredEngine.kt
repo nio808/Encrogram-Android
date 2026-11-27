@@ -3458,6 +3458,7 @@ internal class SimplexSecuredEngine internal constructor(
     override fun deleteSecured(callback: SecuredCallback<Unit>) = onWorker(callback) {
         SecuredLog.w(Ev.RESET, "delete_profile")
         SecuredDelete(object : SecuredDelete.Steps {
+            override fun removeMyLink() = removeMyLinkForDelete()
             override fun backupOn() = backupState().enabled
             override fun removeServerCopy() = this@SimplexSecuredEngine.removeServerCopy(queueFailure = false)
             override fun turnOffBackup(stayed: SecuredError?) = turnOffBackupHere(stayed)
@@ -3467,6 +3468,35 @@ internal class SimplexSecuredEngine internal constructor(
             SecuredLog.w(Ev.RESET, if (error == null) "delete_profile_done" else "delete_profile_stopped")
             if (error == null) ok(callback, Unit) else err(callback, error)
         }
+    }
+
+    /**
+     * Worker thread, "Delete Secured profile" step 0: the personal link, deleted on our relay through the same calls the
+     * UI uses. The core removes the relay's queue in the background after answering, so the engine keeps running for
+     * [LINK_DELETE_GRACE_MS] before the reset stops it. Offline or refused: FAILED, and nothing is deleted.
+     */
+    private fun removeMyLinkForDelete(): MyLinkRemoval {
+        if (state != EngineState.RUNNING) return MyLinkRemoval.NONE
+        val shown = awaitResult<SecuredInvite?>(LINK_STEP_TIMEOUT_MS) { myLink(it) } ?: return MyLinkRemoval.FAILED
+        if (shown is SecuredResult.Err) return MyLinkRemoval.FAILED
+        if ((shown as SecuredResult.Ok<SecuredInvite?>).value == null) return MyLinkRemoval.NONE
+        if (!online) return MyLinkRemoval.FAILED
+        val deleted = awaitResult<Unit>(LINK_STEP_TIMEOUT_MS) { deleteMyLink(it) }
+        if (deleted !is SecuredResult.Ok) return MyLinkRemoval.FAILED
+        sleepQuietly(LINK_DELETE_GRACE_MS)
+        SecuredLog.w(Ev.RESET, "my_link_removed")
+        return MyLinkRemoval.DELETED
+    }
+
+    /** Waits on this (worker) thread for one engine call's answer; null after [timeoutMs]. Never on the engine thread. */
+    private fun <T> awaitResult(timeoutMs: Long, call: (SecuredCallback<T>) -> Unit): SecuredResult<T>? {
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val out = java.util.concurrent.atomic.AtomicReference<SecuredResult<T>?>()
+        call(SecuredCallback { r ->
+            out.set(r)
+            latch.countDown()
+        })
+        return if (latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)) out.get() else null
     }
 
     private fun resetSteps(callback: SecuredCallback<Unit>) = object : SecuredReset.Steps {
@@ -5100,6 +5130,10 @@ internal class SimplexSecuredEngine internal constructor(
          * one request per 10 s.
          */
         const val BUSY_RETRY_MS = 15_000L
+        /** "Delete Secured profile": longest wait for the personal-link calls, and the time the core gets to delete the
+         *  relay queue it removes in the background (deleteAgentConnectionAsync) before the reset stops it. */
+        const val LINK_STEP_TIMEOUT_MS = 30_000L
+        const val LINK_DELETE_GRACE_MS = 3_000L
         /** How long findBackup's download is kept for the restore that follows (sealed bytes only). */
         const val FOUND_CACHE_MS = 10L * 60 * 1000
         /** A restored phone's upload counter starts this far above the restored copy's (R6.2 part B). */

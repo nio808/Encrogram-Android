@@ -12,10 +12,15 @@ class SecuredDeleteTest {
         private val on: Boolean,
         private val copy: ServerCopy = ServerCopy.DELETED,
         private val resetError: SecuredError? = null,
+        private val link: MyLinkRemoval = MyLinkRemoval.NONE,
     ) : SecuredDelete.Steps {
         val log = ArrayList<String>()
         var stayed: SecuredError? = null
 
+        override fun removeMyLink(): MyLinkRemoval {
+            if (link != MyLinkRemoval.NONE) log.add("link")
+            return link
+        }
         override fun backupOn() = on
         override fun removeServerCopy(): ServerCopy {
             log.add("server")
@@ -39,6 +44,24 @@ class SecuredDeleteTest {
         var result: SecuredError? = null
         SecuredDelete(steps).run { calls++; result = it }
         return calls to result
+    }
+
+    @Test
+    fun thePersonalLinkGoesBeforeAnything() {
+        val s = Steps(on = true, link = MyLinkRemoval.DELETED)
+        val (_, error) = delete(s)
+        assertEquals(listOf("link", "server", "backup_off", "old_copies", "reset"), s.log)
+        assertNull(error)
+    }
+
+    @Test
+    fun aLinkThatCantBeRemovedDeletesNothing() {
+        val s = Steps(on = true, link = MyLinkRemoval.FAILED)
+        val (calls, error) = delete(s)
+        assertEquals("only the link step ran", listOf("link"), s.log)
+        assertEquals(1, calls)
+        assertEquals(SecuredError.Kind.NETWORK, error!!.kind)
+        assertEquals(ErrorMapper.DELETE_MY_LINK_FAILED, error.message)
     }
 
     @Test

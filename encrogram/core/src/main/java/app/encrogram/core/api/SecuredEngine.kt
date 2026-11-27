@@ -294,8 +294,9 @@ interface SecuredEngine {
         notYet(callback)
 
     /**
-     * Settings, "Delete Secured profile": deletes the backup copy on our server (when backup is on; a failure stops here
-     * with NETWORK, nothing deleted), then everything [resetSecured] deletes. Ends in [EngineState.NEEDS_PROFILE].
+     * Settings, "Delete Secured profile": deletes your personal link on our relay first (offline or refused: NETWORK,
+     * nothing deleted), then the backup copy on our server (when backup is on; a failure stops here with NETWORK,
+     * nothing deleted), then everything [resetSecured] deletes. Ends in [EngineState.NEEDS_PROFILE].
      * Contacts aren't told; their chats with you stop working. Telegram's files are never touched. Can't be undone.
      */
     fun deleteSecured(callback: SecuredCallback<Unit>) = notYet(callback)

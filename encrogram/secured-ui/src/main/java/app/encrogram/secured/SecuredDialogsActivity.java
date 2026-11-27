@@ -896,6 +896,8 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
     }
 
     private void showMode(Mode m) {
+        // Back to profile set-up from a running profile (deleted or reset): the old name is a trace of that profile.
+        if (m == Mode.PROFILE && mode == Mode.LIST && nameInput != null) nameInput.setText("");
         mode = m;
         if (m != Mode.LIST) clearSelection();
         if (fragmentView == null || startingView == null || failedView == null || profileView == null
