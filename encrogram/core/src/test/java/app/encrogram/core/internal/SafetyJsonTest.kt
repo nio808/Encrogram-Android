@@ -132,6 +132,61 @@ class SafetyJsonTest {
         assertNull(MessageMapper.withLastItemChanged(row.copy(lastMessageTimeMs = blocked.timeMs), blocked)!!.lastMessageText)
     }
 
+    /**
+     * Review, 28 Nov 2026: a reply quoting a blocked member's message carries none of it while the block lasts, whoever
+     * replied (someone else, or us) and whichever block (yours, or an admin's): the quote's member is read as it is now.
+     */
+    @Test
+    fun aQuoteOfABlockedMembersMessageCarriesNoneOfIt() {
+        val carol = SafetySamples.carol
+        for (blockedBob in listOf(bobHidden, bobBlockedByAdmin)) {
+            for (replier in listOf(carol, null)) {
+                val reply = item(20, text("I disagree", if (replier == null) "snd" else "rcv"), from = replier,
+                    quoted = quote(10, "secret words *here*", from = blockedBob))
+                val i = parse(reply)
+                val q = i.quote!!
+                assertTrue(q.blockedSender)
+                assertEquals("", q.text)
+                assertEquals("", q.shownText)
+                assertNull(q.msgContentType)
+                assertEquals("the reply jumps to the quoted row", 10L, q.itemId)
+                assertFalse(q.outgoing)
+                assertFalse(i.toString().contains("secret"))
+
+                val m = MessageMapper.toMessage(i, MemberRole.MEMBER)
+                assertEquals("I disagree", m.text)
+                val r = m.replyTo!!
+                assertTrue(r.blockedSender)
+                assertEquals("", r.text)
+                assertNull(r.mediaKind)
+                assertEquals(10L, r.messageId)
+            }
+        }
+    }
+
+    @Test
+    fun aQuoteOfABlockedMembersPhotoDoesNotSayPhoto() {
+        val photo = """{"chatDir":{"type":"groupRcv","groupMember":$bobHidden},"itemId":11,"sharedMsgId":"cXVvdGVk",
+            "sentAt":"2026-11-08T09:59:00Z","content":{"type":"image","text":"look","image":"data:image/jpg;base64,AA=="}}"""
+        val r = MessageMapper.toMessage(parse(item(21, text("nice"), from = SafetySamples.carol, quoted = photo)), MemberRole.MEMBER).replyTo!!
+        assertTrue(r.blockedSender)
+        assertEquals("", r.text)
+        assertNull(r.mediaKind)
+    }
+
+    @Test
+    fun aQuoteShowsAgainOnceTheBlockEnds() {
+        val i = parse(item(22, text("ok"), from = SafetySamples.carol, quoted = quote(10, "hello", from = bob)))
+        val q = i.quote!!
+        assertFalse(q.blockedSender)
+        assertEquals("hello", q.text)
+        assertEquals("hello", q.shownText)
+        assertEquals("text", q.msgContentType)
+        val r = MessageMapper.toMessage(i, MemberRole.MEMBER).replyTo!!
+        assertFalse(r.blockedSender)
+        assertEquals("hello", r.text)
+    }
+
     // ---- member flags ------------------------------------------------------------------------------------------------
 
     @Test

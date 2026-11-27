@@ -78,20 +78,12 @@ public class SecuredTextEntitiesTest {
         assertTrue("scheme only", plan("x", 0, new TextSpan(0, 1, TextStyle.LINK, "https://")).isEmpty());
     }
 
-    /** Addresses that could read differently in "Open link?" than what opens. */
+    /** The link rule is SecuredWebUrl's (SecuredWebUrlTest): a link with user info before the host stays plain text. */
     @Test
-    public void spoofableAddressesAreRefused() {
-        assertFalse(SecuredTextEntities.isSafeWebUrl("https://example.com/‮gpj.exe"));   // right-to-left override
-        assertFalse(SecuredTextEntities.isSafeWebUrl("https://example.com/⁦x⁩"));   // bidi isolate
-        assertFalse(SecuredTextEntities.isSafeWebUrl("https://exa​mple.com"));           // zero-width space
-        assertFalse(SecuredTextEntities.isSafeWebUrl("https://example.com﻿"));           // byte-order mark
-        assertFalse(SecuredTextEntities.isSafeWebUrl("https://example.com/a b"));
-        assertFalse(SecuredTextEntities.isSafeWebUrl("https://example.com/ "));          // no-break space
-        assertFalse(SecuredTextEntities.isSafeWebUrl("https://example.com/\n"));
-        assertFalse(SecuredTextEntities.isSafeWebUrl(null));
-        assertTrue(SecuredTextEntities.isSafeWebUrl("https://example.com/path?q=1#frag"));
-        assertTrue(SecuredTextEntities.isSafeWebUrl("HTTP://EXAMPLE.COM"));
-        assertTrue("international domain", SecuredTextEntities.isSafeWebUrl("https://пример.рф/"));
+    public void unsafeAddressesStayPlainText() {
+        assertTrue(plan("bank", 0, new TextSpan(0, 4, TextStyle.LINK, "https://bank.example@evil.example/")).isEmpty());
+        assertTrue(plan("x", 0, new TextSpan(0, 1, TextStyle.LINK, "https://example.com/\u202egpj.exe")).isEmpty());
+        assertSame(SecuredTextEntities.Kind.TEXT_URL, plan("ru", 0, new TextSpan(0, 2, TextStyle.LINK, "https://пример.рф/")).get(0).kind);
     }
 
     @Test
@@ -146,5 +138,47 @@ public class SecuredTextEntitiesTest {
         assertSame(SecuredTextEntities.Kind.URL, SecuredTextEntities.linkKind("https://a.example", "https://a.example"));
         assertSame(SecuredTextEntities.Kind.TEXT_URL, SecuredTextEntities.linkKind("a.example", "https://a.example"));
         assertNull(SecuredTextEntities.linkKind("x", "ftp://a.example"));
+    }
+
+    // ---- the secret budget (review, 28 Nov 2026) -------------------------------------------------------------------
+
+    private static List<SecuredTextEntities.Run> secretAmong(int bold) {
+        final StringBuilder text = new StringBuilder();
+        final java.util.ArrayList<TextSpan> spans = new java.util.ArrayList<>();
+        for (int i = 0; i < bold; i++) {
+            spans.add(new TextSpan(text.length(), text.length() + 1, TextStyle.BOLD));
+            text.append("b ");
+        }
+        spans.add(new TextSpan(text.length(), text.length() + 6, TextStyle.SECRET));
+        text.append("secret");
+        return plan(text.toString(), 0, spans.toArray(new TextSpan[0]));
+    }
+
+    /** Over the budget a secret must be masked in the text; at or under it Telegram's spoiler is sure to be drawn. */
+    @Test
+    public void secretsOverTheBudgetAreMasked() {
+        final int max = SecuredTextEntities.MAX_ENTITIES_WITH_SECRETS;
+        assertTrue("well under Telegram's 100 style spans per layout", max < 100);
+        assertFalse(SecuredTextEntities.secretsOverBudget(secretAmong(max - 1), max));
+        assertTrue(SecuredTextEntities.secretsOverBudget(secretAmong(max), max + 1));
+        // Our labels and mentions count too: the caller passes the message's whole entity count.
+        assertTrue(SecuredTextEntities.secretsOverBudget(secretAmong(1), max + 1));
+        // Nothing to hide: no masking, however many runs.
+        assertFalse(SecuredTextEntities.secretsOverBudget(plan("b", 0, new TextSpan(0, 1, TextStyle.BOLD)), 5000));
+    }
+
+    @Test
+    public void maskingHidesExactlyTheSecretRuns() {
+        // "hi #two words# ok" behind a 3-character label line; the bold run stays readable.
+        final String label = "Fw\n";
+        final List<SecuredTextEntities.Run> runs = plan("hi two words ok", label.length(),
+                new TextSpan(0, 2, TextStyle.BOLD), new TextSpan(3, 12, TextStyle.SECRET));
+        final String masked = SecuredTextEntities.maskSecrets(label + "hi two words ok", runs);
+        assertEquals(label + "hi \u2592\u2592\u2592 \u2592\u2592\u2592\u2592\u2592 ok", masked);
+        assertEquals("offsets of the other runs still hold", label.length() + 15, masked.length());
+        // Each UTF-16 unit is replaced: no half of an emoji survives.
+        final List<SecuredTextEntities.Run> emoji = plan("\uD83D\uDE00", 0, new TextSpan(0, 2, TextStyle.SECRET));
+        assertEquals("\u2592\u2592", SecuredTextEntities.maskSecrets("\uD83D\uDE00", emoji));
+        assertEquals("no secret: unchanged", "ab", SecuredTextEntities.maskSecrets("ab", plan("ab", 0, new TextSpan(0, 1, TextStyle.BOLD))));
     }
 }

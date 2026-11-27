@@ -39,7 +39,8 @@ internal object MessageMapper {
             timeMs = i.timeMs,
             status = i.status,
             replyTo = if (hidden) null else i.quote?.let {
-                QuotePreview(it.itemId, InputRules.preview(MediaMapper.quoteText(it.shownText)), it.outgoing, MediaMapper.kindOfContentType(it.msgContentType))
+                QuotePreview(it.itemId, InputRules.preview(MediaMapper.quoteText(it.shownText)), it.outgoing,
+                    MediaMapper.kindOfContentType(it.msgContentType), blockedSender = it.blockedSender)
             },
             edited = i.edited,
             deleted = deleted,

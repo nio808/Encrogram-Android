@@ -39,11 +39,12 @@ class MessageInfoTest {
         status: String = "sndSent",
         deleted: Boolean = false,
         text: String = "third",
+        member: String? = null,
     ): JSONObject {
         val chatInfo = if (group) """{"type":"group","groupInfo":{"groupId":3}}"""
         else """{"type":"direct","contact":${Samples.contact(5, "Bob", "ready")}}"""
         val content = if (dir.endsWith("Snd")) "sndMsgContent" else "rcvMsgContent"
-        val item = """{"chatDir":{"type":"$dir"},
+        val item = """{"chatDir":{"type":"$dir"${member?.let { ",\"groupMember\":$it" } ?: ""}},
             "meta":{"itemId":70,"itemTs":"2026-11-09T10:00:00Z","itemText":"$text","itemStatus":{"type":"$status"},
               "itemSharedMsgId":"c2hhcmVk",${if (deleted) "\"itemDeleted\":{\"type\":\"deleted\",\"deletedTs\":\"2026-11-09T12:00:00Z\"}," else ""}
               "itemEdited":true,"userMention":false,"hasLink":false,"deletable":true,"editable":true,
@@ -90,6 +91,30 @@ class MessageInfoTest {
     fun aDeletedMessageNeverShowsItsOldTexts() {
         val i = CoreJson.parseMessageInfo(info(edited, deleted = true))!!
         assertTrue(i.item.deleted)
+        assertTrue(i.versions.isEmpty())
+        assertEquals("", i.item.text)
+    }
+
+    /**
+     * Review, 28 Nov 2026: an earlier version shows as the message itself does, from its own formattedText (the core
+     * parses each version, Store/Messages.hs:3351-3354): markers removed and secrets hidden, never raw markdown.
+     */
+    @Test
+    fun earlierVersionsShowWithoutMarkersAndWithSecretsHidden() {
+        val formatted = """{"chatItemVersionId":11,"msgContent":{"type":"text","text":"*bold* #1234# [docs](https://example.com/d)"},
+            "formattedText":[{"format":{"type":"bold"},"text":"bold"},{"text":" "},{"format":{"type":"secret"},"text":"1234"},
+              {"text":" "},{"format":{"type":"hyperLink","showText":"docs","linkUri":"https://example.com/d"},"text":"[docs](https://example.com/d)"}],
+            "itemVersionTs":"2026-11-09T10:30:00Z","createdAt":"2026-11-09T10:30:00Z"}"""
+        val i = CoreJson.parseMessageInfo(info(listOf(edited[0], formatted, edited[2])))!!
+        assertEquals("bold \u2592\u2592\u2592\u2592 docs", i.versions[0].text)
+        assertFalse(i.versions[0].text.contains("1234") || i.versions[0].text.contains("*") || i.versions[0].text.contains("#"))
+        assertEquals("no formattedText: the core found no markdown, the text shows as it is", "first", i.versions[1].text)
+    }
+
+    @Test
+    fun aBlockedMembersMessageNeverShowsItsOldTexts() {
+        val i = CoreJson.parseMessageInfo(info(edited, group = true, dir = "groupRcv", status = "rcvRead", member = SafetySamples.bobHidden))!!
+        assertTrue(i.item.blockedSender)
         assertTrue(i.versions.isEmpty())
         assertEquals("", i.item.text)
     }

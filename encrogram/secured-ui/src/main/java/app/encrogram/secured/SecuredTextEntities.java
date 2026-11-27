@@ -6,6 +6,7 @@ import java.util.List;
 
 import app.encrogram.core.api.FormattedText;
 import app.encrogram.core.api.TextSpan;
+import app.encrogram.core.api.TextStyle;
 
 /**
  * Which formatting a Secured message's bubble shows, for the one strict text mapper (P9). Pure Java, no Android or
@@ -17,12 +18,14 @@ import app.encrogram.core.api.TextSpan;
  * <ul>
  * <li>a span must lie inside the display text, be non-empty and not overlap an earlier span (the contract promises
  * this; a broken engine must not be able to make Telegram's layout misbehave);</li>
- * <li>a link needs a plain web address ({@link #isSafeWebUrl}): http or https, with no spaces, control, bidi or
- * zero-width characters that could make the "Open link?" dialog show something other than what opens;</li>
+ * <li>a link needs a safe web address ({@link SecuredWebUrl}): http or https, with no spaces, control, bidi or
+ * zero-width characters and no user info before the host, so the "Open link?" dialog can't show something other than
+ * what opens;</li>
  * <li>a link whose shown text is exactly its address becomes {@link Kind#URL} (Telegram derives the address from the
  * shown text); any other link is a titled link, {@link Kind#TEXT_URL}, which keeps the real address. Telegram's
  * URLSpanReplacement then carries it, and the chat screen shows that address before opening.</li>
  * </ul>
+ * It also holds the secret budget ({@link #secretsOverBudget}): past it, secrets are masked in the text itself.
  */
 final class SecuredTextEntities {
 
@@ -109,37 +112,49 @@ final class SecuredTextEntities {
         return out;
     }
 
-    /** URL when the shown text is the address itself, TEXT_URL for a titled link, null when the address is not a plain web one. */
+    /** URL when the shown text is the address itself, TEXT_URL for a titled link, null when the address is not a safe web one. */
     static Kind linkKind(String shown, String url) {
-        if (!isSafeWebUrl(url)) return null;
+        if (!SecuredWebUrl.isSafe(url)) return null;
         return url.equals(shown) ? Kind.URL : Kind.TEXT_URL;
     }
 
     /**
-     * http or https (the same scheme rule as the span allowlist) followed by an address with no whitespace, separator,
-     * control or format character. Format characters (Unicode Cf) are the bidi overrides and isolates, zero-width
-     * joiners and the byte-order mark: they could make the address in "Open link?" read differently from what opens.
+     * How many entities one message or caption may carry while every secret in it is sure to be drawn as Telegram's
+     * spoiler. Telegram hides spoilers only among the first 100 {@code TextStyleSpan}s of a layout
+     * ({@code SpoilerEffect.MAX_SPOILERS_COUNT}, in {@code getSpans} order, which we don't rely on) and drops style runs
+     * past 1000 ({@code MediaDataController.MAX_STYLE_RUNS_COUNT}); a secret past either would show in clear.
+     * <p>
+     * Why counting our entities is enough: every {@code TextStyleSpan} in a Secured bubble comes from one of them (bold,
+     * italic, strike, spoiler, inline code once {@code LinkSpans.restyleCode} swaps it, our italic labels and bold
+     * mentions; links become {@code URLSpan}s, counted anyway), one span each, as they never overlap. A layout is the
+     * whole text (a caption in {@code SecuredMediaCell}, the viewer's {@code SpoilersTextView}) or a slice of it (each
+     * text block of a bubble, {@code MessageObject.generateLayout}), and a slice carries at most the spans of the whole.
+     * So at most 80 entities means at most 80 style spans in any layout: under 100, with room for a span an upstream
+     * change might add.
      */
-    static boolean isSafeWebUrl(String url) {
-        if (!SecuredMessageMapper.LinkSpans.isWebUrl(url)) return false;
-        final int schemeEnd = url.indexOf("://") + 3;
-        if (url.length() <= schemeEnd) return false;
-        for (int i = 0; i < url.length(); ) {
-            final int cp = url.codePointAt(i);
-            if (Character.isWhitespace(cp) || Character.isISOControl(cp)) return false;
-            switch (Character.getType(cp)) {
-                case Character.FORMAT:
-                case Character.SPACE_SEPARATOR:
-                case Character.LINE_SEPARATOR:
-                case Character.PARAGRAPH_SEPARATOR:
-                case Character.UNASSIGNED:
-                    return false;
-                default:
-                    break;
-            }
-            i += Character.charCount(cp);
+    static final int MAX_ENTITIES_WITH_SECRETS = 80;
+
+    /** True when {@code runs} hold a secret and the message's {@code entityCount} (all of its entities) is over the budget. */
+    static boolean secretsOverBudget(List<Run> runs, int entityCount) {
+        if (entityCount <= MAX_ENTITIES_WITH_SECRETS) return false;
+        for (int i = 0; i < runs.size(); i++) {
+            if (runs.get(i).kind == Kind.SECRET) return true;
         }
-        return true;
+        return false;
+    }
+
+    /**
+     * {@code text} with the characters of every SECRET run drawn as "▒", whitespace kept: the contract's own rule
+     * ({@link FormattedText#textWithSecretsHidden}) on exactly the runs the bubble would have hidden. One character for
+     * one UTF-16 unit, so every other run's offsets stay valid. Fail-closed use: {@link #secretsOverBudget}.
+     */
+    static String maskSecrets(String text, List<Run> runs) {
+        final ArrayList<TextSpan> secrets = new ArrayList<>();
+        for (int i = 0; i < runs.size(); i++) {
+            final Run r = runs.get(i);
+            if (r.kind == Kind.SECRET) secrets.add(new TextSpan(r.start, r.end, TextStyle.SECRET));
+        }
+        return secrets.isEmpty() ? text : new FormattedText(text, secrets).textWithSecretsHidden();
     }
 
     /** Whether {@code [start, end)} overlaps any run: Linkify and mentions never go inside a formatted range. */

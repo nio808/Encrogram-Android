@@ -1421,7 +1421,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
     }
 
     private void startReply(SecuredMessage m) {
-        if (m == null || m.getDeleted() || input == null) return;
+        if (m == null || SecuredMessageMapper.isCollapsed(m) || input == null) return;
         if (editing != null) {
             editing = null;
             input.setText("");
@@ -1911,7 +1911,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         if (i < 0) return;
         draftReplyId = null;
         final SecuredMessage m = messages.get(i);
-        if (m.getDeleted()) return;
+        if (SecuredMessageMapper.isCollapsed(m)) return;
         replyingTo = m;
         final String who = m.getOutgoing() ? mapper.selfName() : m.getSender() != null ? m.getSender().getDisplayName() : name;
         showStrip(org.telegram.messenger.R.drawable.input_reply, input.getContext().getString(R.string.secchat_reply_to, who), previewText(m));
@@ -2048,7 +2048,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         if (c == null) return;
         final StringBuilder sb = new StringBuilder();
         for (SecuredMessage m : list) {
-            if (m.getDeleted() || m.getBlockedSender() || m.getText().isEmpty()) continue;   // no caption, or a blocked sender: no text to copy
+            if (SecuredMessageMapper.isCollapsed(m) || m.getText().isEmpty()) continue;   // a collapsed row, or no caption: no text to copy
             if (sb.length() > 0) sb.append("\n\n");
             sb.append(m.getDisplayText());
         }
@@ -2063,7 +2063,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         if (activity == null || engine == null) return;
         final ArrayList<Long> ids = new ArrayList<>();
         for (SecuredMessage m : list) {
-            if (!m.getDeleted()) ids.add(m.getMessageId());
+            if (!SecuredMessageMapper.isCollapsed(m)) ids.add(m.getMessageId());   // never a deleted or blocked member's message
         }
         if (ids.isEmpty()) return;
         final ArrayList<ChatSummary> targets = new ArrayList<>();
@@ -2184,26 +2184,28 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         return true;
     }
 
-    /** Links never go through Telegram's Browser: confirm, then a plain ACTION_VIEW that never targets our own app. */
+    /**
+     * Links never go through Telegram's Browser: confirm, then a plain ACTION_VIEW that never targets our own app. The
+     * dialog shows, copies and opens the same address: {@link SecuredWebUrl#shown}, with a host that isn't plain ASCII
+     * in its punycode form, so a lookalike ("аpple.com" with a Cyrillic "а") can't pass for the real site. An address
+     * that rule refuses (user info before the host, say) gets no dialog at all, like plain text.
+     */
     private void confirmOpenLink(String url) {
         final Activity activity = getParentActivity();
-        if (activity == null || TextUtils.isEmpty(url)) return;
+        final String shown = SecuredWebUrl.shown(url);
+        if (activity == null || shown == null) return;
         final Uri uri;
         try {
-            uri = Uri.parse(url.contains("://") ? url : "https://" + url);
+            uri = Uri.parse(shown);
         } catch (Throwable t) {
             return;
         }
-        final String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
-        final boolean web = "http".equals(scheme) || "https".equals(scheme);
         final AlertDialog.Builder builder = new AlertDialog.Builder(activity, chatResources);
         builder.setTitle(tg(org.telegram.messenger.R.string.OpenUrlTitle));
-        builder.setMessage(LocaleController.formatString(org.telegram.messenger.R.string.OpenUrlAlert2, url)
+        builder.setMessage(LocaleController.formatString(org.telegram.messenger.R.string.OpenUrlAlert2, shown)
                 + "\n\n" + activity.getString(R.string.secchat_link_outside));
-        if (web) {
-            builder.setPositiveButton(tg(org.telegram.messenger.R.string.Open), (dialog, which) -> openExternally(uri));
-        }
-        builder.setNeutralButton(tg(org.telegram.messenger.R.string.CopyLink), (dialog, which) -> SecuredSheets.copyToClipboard(activity, url, true));
+        builder.setPositiveButton(tg(org.telegram.messenger.R.string.Open), (dialog, which) -> openExternally(uri));
+        builder.setNeutralButton(tg(org.telegram.messenger.R.string.CopyLink), (dialog, which) -> SecuredSheets.copyToClipboard(activity, shown, true));
         builder.setNegativeButton(tg(org.telegram.messenger.R.string.Cancel), null);
         Kit.show(this, builder.create());
     }
@@ -2429,7 +2431,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         final int hit = cell.hitTest(x, y);
         if (hit == SecuredMediaCell.HIT_NONE) return;
         if (hit == SecuredMediaCell.HIT_LINK) {
-            openCaptionLink(cell.pressedLink());
+            openTappedLink(cell.pressedLink());
             return;
         }
         if (hit == SecuredMediaCell.HIT_QUOTE) {
@@ -2464,8 +2466,12 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         }
     }
 
-    /** Same rule as a link in a text bubble (didPressUrl): only plain web links, and only after asking. Also used by the viewer's caption. */
-    private void openCaptionLink(CharacterStyle url) {
+    /**
+     * Every link tap ends here: a text bubble's (didPressUrl), a media caption's and the viewer's caption. Only plain web
+     * links, and only after asking. Mentions, hashtags, bot commands, cards and code spans mean Telegram actions: they do
+     * nothing here.
+     */
+    private void openTappedLink(CharacterStyle url) {
         if (destroyed || !(url instanceof URLSpan) || url instanceof URLSpanNoUnderline) return;
         final String tapped = ((URLSpan) url).getURL();
         if (!openSecuredLink(tapped)) confirmOpenLink(tapped);
@@ -2480,7 +2486,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
             case VIDEO:
                 SecuredMediaViewer.open(this, engine, bitmaps, m, authorOf(m), chatResources,
                         m.getText().isEmpty() ? null : objectFor(captionOf(m)).messageText,   // same strict-mapper text as the bubble
-                        url -> openCaptionLink(url));
+                        url -> openTappedLink(url));
                 break;
             case VOICE: {
                 final SecuredAudioPlayer player = mediaHost.audio();
@@ -2542,10 +2548,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
                 onMessageLongPress(cell);
                 return;
             }
-            // Mentions, hashtags, bot commands, cards and code spans mean Telegram actions: they do nothing here.
-            if (!(url instanceof URLSpan) || url instanceof URLSpanNoUnderline) return;
-            final String tapped = ((URLSpan) url).getURL();
-            if (!openSecuredLink(tapped)) confirmOpenLink(tapped);
+            openTappedLink(url);
         }
 
         @Override
@@ -2603,7 +2606,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
 
     private void showMessageMenu(View cell, SecuredMessage m) {
         if (getParentActivity() == null || openMenu != null && openMenu.isShown()) return;
-        final boolean deleted = m.getDeleted() || m.getBlockedSender();   // P9: a blocked sender's row offers no content actions
+        final boolean deleted = SecuredMessageMapper.isCollapsed(m);   // P9: a deleted or blocked sender's row offers no content actions
         final boolean ready = chatReady();
         // Media in v1: Copy only when there is a caption; no Forward (the engine's forward path is not checked
         // for files); no Edit (canEdit is false for media).
@@ -3276,12 +3279,12 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
             boolean anyText = false;
             boolean allLive = true;
             for (SecuredMessage m : selectedMessages()) {
-                if (m.getDeleted() || m.getMedia() != null) allLive = false;   // no Forward for media in v1
-                if (!m.getDeleted() && !m.getBlockedSender() && !m.getText().isEmpty()) anyText = true;
+                if (SecuredMessageMapper.isCollapsed(m) || m.getMedia() != null) allLive = false;   // no Forward for media in v1
+                if (!SecuredMessageMapper.isCollapsed(m) && !m.getText().isEmpty()) anyText = true;
             }
-            // AR11: Reply for exactly one live message, when you can post here.
+            // AR11: Reply for exactly one live message (not deleted or from a blocked member), when you can post here.
             final List<SecuredMessage> picked = selectedMessages();
-            replyItem.setVisibility(picked.size() == 1 && !picked.get(0).getDeleted() && !searching && !notes && chatReady() && canPostHere()
+            replyItem.setVisibility(picked.size() == 1 && !SecuredMessageMapper.isCollapsed(picked.get(0)) && !searching && !notes && chatReady() && canPostHere()
                     ? View.VISIBLE : View.GONE);
             copyItem.setVisibility(anyText ? View.VISIBLE : View.GONE);
             forwardItem.setVisibility(allLive && chatReady() ? View.VISIBLE : View.GONE);
@@ -3446,7 +3449,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
             return;
         }
         if (replyingTo != null && replyingTo.getMessageId() == m.getMessageId()) {
-            if (m.getDeleted()) cancelStrip();
+            if (SecuredMessageMapper.isCollapsed(m)) cancelStrip();   // deleted, or its sender was blocked meanwhile
             else replyingTo = m;
         }
         if (editing != null && editing.getMessageId() == m.getMessageId() && (m.getDeleted() || !m.getCanEdit())) {
@@ -4071,7 +4074,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         private boolean canSwipe(View cell) {
             if (notes || searching || !selectedIds.isEmpty() || editing != null || !chatReady() || !canPostHere()) return false;
             final SecuredMessage m = messageFor(cell);
-            return m != null && !m.getDeleted();
+            return m != null && !SecuredMessageMapper.isCollapsed(m);
         }
 
         @Override

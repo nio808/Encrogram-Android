@@ -447,10 +447,7 @@ abstract class SecuredMediaCell extends View {
         final QuotePreview q = message.getReplyTo();
         if (q != null && !message.getDeleted()) {
             quoteNameLayout = oneLine(who != null ? who : "", quoteNamePaint, width - dp(10));
-            String text = q.getText();
-            if (text == null || text.isEmpty()) {
-                text = q.getMediaKind() != null ? MediaText.kind(getContext(), q.getMediaKind()) : getContext().getString(R.string.secchat_quote_fallback);
-            }
+            final String text = SecuredMessageMapper.quoteLine(getContext(), q);   // the same line a text bubble's quote shows
             final CharSequence withEmoji = Emoji.replaceEmoji(text.replace('\n', ' '), quoteTextPaint.getFontMetricsInt(), false);
             quoteTextLayout = oneLine(withEmoji, quoteTextPaint, width - dp(10));
         }

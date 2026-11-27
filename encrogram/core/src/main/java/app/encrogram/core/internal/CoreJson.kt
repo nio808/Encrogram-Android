@@ -313,6 +313,12 @@ internal data class CoreQuote(
      * [GroupRules.markOwnHistory] compares with what we sent.
      */
     val shownText: String = text,
+    /**
+     * The quoted message is a blocked member's ([SafetyJson.blockedByMe] or [SafetyJson.blockedByAdmin] on the quote's
+     * chatDir.groupMember, the flags [CoreItem.blockedSender] reads). [text], [shownText] and [msgContentType] are then
+     * empty, as a blocked row's are: the UI words the quote as that row does.
+     */
+    val blockedSender: Boolean = false,
 )
 
 /** One entry of chatItemsDeleted: [replacement] is the item as it is now when it was only marked deleted. */
@@ -689,7 +695,8 @@ internal object CoreJson {
      * (Store/Messages.hs:3338-3349, ORDER BY chat_item_version_id DESC), and the newest is the current text: an edit
      * stores the new version too (addInitialAndNewCIVersions, :2589-2594), and an item never edited gets one made from
      * its current content (mkItemVersion, Commands.hs:690). So the first is dropped, as the official app shows it as
-     * "current" (ChatItemInfoView.kt). A deleted item or a service row has none: its old text never leaves the engine.
+     * "current" (ChatItemInfoView.kt). A deleted item, a blocked member's or a service row has none: its old text never
+     * leaves the engine.
      */
     fun parseMessageInfo(body: JSONObject): CoreItemInfo? {
         val aci = body.optJSONObject("chatItem") ?: return null
@@ -704,20 +711,26 @@ internal object CoreJson {
             }
             out
         }
-        val versions = if (item.deleted || !item.isMessage) emptyList() else earlierVersions(info)
+        val versions = if (item.deleted || item.blockedSender || !item.isMessage) emptyList() else earlierVersions(info)
         return CoreItemInfo(item, created, deliveries, versions)
     }
 
     /** At most this many earlier versions are returned (a peer can edit a message many times). */
     const val MAX_VERSIONS = 100
 
+    /**
+     * Each version's text as it shows, like the message itself ([parseChatItem]): its own formattedText (the core parses
+     * every version's msgContent, Store/Messages.hs:3351-3354) read by [FormattedTextParser], markers removed and secrets
+     * hidden, as one plain block that can't reveal on tap. No formattedText means the core found no markdown.
+     */
     private fun earlierVersions(info: JSONObject): List<MessageVersion> {
-        val all = ArrayList<Triple<Long, String, Long>>()
-        info.optJSONArray("itemVersions").forEachObject { v ->
-            val text = v.optJSONObject("msgContent")?.str("text").orEmpty()
-            all.add(Triple(v.optLong("chatItemVersionId", 0L), text, timeMs(v.str("itemVersionTs"))))
+        val all = ArrayList<Pair<Long, JSONObject>>()
+        info.optJSONArray("itemVersions").forEachObject { v -> all.add(v.optLong("chatItemVersionId", 0L) to v) }
+        return all.sortedByDescending { it.first }.drop(1).take(MAX_VERSIONS).map { (_, v) ->
+            val raw = v.optJSONObject("msgContent")?.str("text").orEmpty()
+            val shown = if (raw.isEmpty()) raw else FormattedTextParser.parse(v.optJSONArray("formattedText"), raw)?.textWithSecretsHidden() ?: raw
+            MessageVersion(shown, timeMs(v.str("itemVersionTs")))
         }
-        return all.sortedByDescending { it.first }.drop(1).take(MAX_VERSIONS).map { MessageVersion(it.second, it.third) }
     }
 
     /** membership.createdAt of a GroupInfo (when our membership began on this phone), 0 when absent. */
@@ -1226,8 +1239,11 @@ internal object CoreJson {
     }
 
     /**
-     * CIQuote {chatDir, itemId?, sharedMsgId?, sentAt, content: MsgContent}. A group quote's chatDir is groupRcv with the
-     * quoted member (JCIGroupRcv, Messages.hs:664), the same shape as an item's.
+     * CIQuote {chatDir, itemId?, sharedMsgId?, sentAt, content: MsgContent, formattedText?}. A group quote's chatDir is
+     * groupRcv with the quoted member (JCIGroupRcv, Messages.hs:664), the same shape as an item's, read as the member is
+     * now (toGroupQuote joins group_members, Store/Messages.hs:2349-2384). So a quote of a blocked member's message carries
+     * none of it while the block lasts, exactly like their own rows ([SafetyJson.blockOf]); its raw text isn't kept for
+     * [GroupRules.markOwnHistory] either, since their rows never are, and the quote then simply stays someone else's.
      */
     private fun parseQuote(q: JSONObject?): CoreQuote? {
         if (q == null) return null
@@ -1239,8 +1255,12 @@ internal object CoreJson {
         }
         // Group quotes only: what [GroupRules.markOwnHistory] needs to prove a quoted message is ours.
         val group = dir == "groupRcv"
-        val author = if (group) q.optJSONObject("chatDir")?.optJSONObject("groupMember")?.str("memberId")?.ifEmpty { null } else null
+        val member = if (group) q.optJSONObject("chatDir")?.optJSONObject("groupMember") else null
+        val author = member?.str("memberId")?.ifEmpty { null }
         val shared = if (group) q.str("sharedMsgId")?.ifEmpty { null } else null
+        if (SafetyJson.blockedByMe(member) || SafetyJson.blockedByAdmin(member)) {
+            return CoreQuote(itemId, "", outgoing, author, shared, msgContentType = null, shownText = "", blockedSender = true)
+        }
         val content = q.optJSONObject("content")
         // A quote shows its text as the core read it (markers removed, link titles shown, secrets hidden, P8): one plain line.
         val raw = content?.str("text").orEmpty()

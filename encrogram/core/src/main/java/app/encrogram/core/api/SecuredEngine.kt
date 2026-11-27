@@ -408,7 +408,7 @@ data class MessageInfo @JvmOverloads constructor(
 
 data class MemberDelivery(val memberId: Long, val displayName: String, val status: MessageStatus)
 
-/** User content: [text] never reaches a log. */
+/** [text] as it shows: markdown markers removed, secrets drawn as "▒". User content: [text] never reaches a log. */
 data class MessageVersion(val text: String, val timeMs: Long) {
     override fun toString() = "MessageVersion($timeMs)"
 }
@@ -643,12 +643,17 @@ data class SecuredMessage @JvmOverloads constructor(
     override fun toString() = "SecuredMessage($chatId/$messageId, $status${media?.let { ", $it" } ?: ""})"
 }
 
-/** [mediaKind]: the quoted message carries media (the UI shows "Photo"... when [text] is empty). */
+/**
+ * [mediaKind]: the quoted message carries media (the UI shows "Photo"... when [text] is empty). [blockedSender]: groups,
+ * the quoted message is a blocked member's ([SecuredMessage.blockedSender]); [text] is then empty and [mediaKind] null,
+ * and the UI shows the wording of a blocked member's row, never their content.
+ */
 data class QuotePreview @JvmOverloads constructor(
     val messageId: Long?,
     val text: String,
     val outgoing: Boolean,
     val mediaKind: MediaKind? = null,
+    val blockedSender: Boolean = false,
 )
 
 data class ReactionCount(val emoji: String, val count: Int, val mine: Boolean)
