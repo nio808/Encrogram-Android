@@ -8,7 +8,8 @@ import org.json.JSONObject
 
 /**
  * The core's own markdown reading of a message (chatItem.formattedText) -> our [FormattedText]. Pure, never throws,
- * never logs: the text is user content.
+ * never logs: the text is user content. Every place that shows a message's text, a quote's or an earlier version's
+ * reads it through [parse], so null always means "show the raw text, it holds nothing hidden".
  *
  * Shape (simplex-chat Markdown.hs:51-68,135,530-535; Messages.hs:265,1510-1512; simplexmq Parsers.hs:110-133, the
  * non-iOS taggedObjectJSON): a list of `{"format"?: {"type": "<constructor, first letter lower-case>", ...fields},
@@ -33,9 +34,12 @@ import org.json.JSONObject
  *  - The core read the item's own text, which for voice and reports is not the caption we show ("voice message 0:12; "
  *    and "report spam: " come first, Protocol.hs:781-796). So the display text must be [parse]'s plainText with
  *    characters removed (an in-order subsequence), or there is no formatted text at all.
- *  - null (show plainText as it is): no list, an empty or oversized one ([MAX_SEGMENTS] segments, [MAX_TEXT] UTF-16
- *    units), a segment that is not an object or has no string text, an empty result, a result that isn't plainText
- *    with characters removed, or one with no spans that reads exactly like plainText.
+ *  - null (show plainText as it is): no list (the core found no formatting, Markdown.hs:148-160: it parses every text,
+ *    with no size limit), an empty one, or a reading with no spans that is exactly plainText.
+ *  - D4, fail closed: a list that can't be read (oversized: [MAX_SEGMENTS] segments, [MAX_TEXT] UTF-16 units; a segment
+ *    that is not an object or has no string text; an empty result; a result that isn't plainText with characters
+ *    removed) may hold a secret. Then plainText shows as it is, but with every run SimpleX could read as a secret hidden
+ *    ([SecretRuns]); null only when it has none.
  */
 internal object FormattedTextParser {
 
@@ -46,32 +50,49 @@ internal object FormattedTextParser {
     /** How one segment shows: its text and, for a styled run, its style and (links only) address. */
     private class Piece(val shown: String, val style: TextStyle? = null, val url: String? = null)
 
-    fun parse(formattedText: JSONArray?, plainText: String): FormattedText? = try {
-        read(formattedText, plainText)
-    } catch (e: Exception) {
-        null
+    /** What reading the core's list gave (D4: "nothing to show" and "can't read it" are not the same). */
+    private sealed class Reading {
+        class Formatted(val text: FormattedText) : Reading()
+        /** No formatting we show: plainText is exactly what shows. */
+        object Plain : Reading()
+        /** The list exists but can't be read: plainText may hold a secret. */
+        object Unreadable : Reading()
     }
 
-    private fun read(segments: JSONArray?, plainText: String): FormattedText? {
-        if (segments == null || segments.length() == 0 || segments.length() > MAX_SEGMENTS) return null
+    fun parse(formattedText: JSONArray?, plainText: String): FormattedText? {
+        val reading = try {
+            read(formattedText, plainText)
+        } catch (e: Exception) {
+            Reading.Unreadable
+        }
+        return when (reading) {
+            is Reading.Formatted -> reading.text
+            Reading.Plain -> null
+            Reading.Unreadable -> SecretRuns.hidden(plainText)
+        }
+    }
+
+    private fun read(segments: JSONArray?, plainText: String): Reading {
+        if (segments == null || segments.length() == 0) return Reading.Plain
+        if (segments.length() > MAX_SEGMENTS) return Reading.Unreadable
         val shown = StringBuilder()
         val spans = ArrayList<TextSpan>()
         var total = 0
         for (i in 0 until segments.length()) {
-            val segment = segments.opt(i) as? JSONObject ?: return null
-            val text = segment.opt("text") as? String ?: return null
+            val segment = segments.opt(i) as? JSONObject ?: return Reading.Unreadable
+            val text = segment.opt("text") as? String ?: return Reading.Unreadable
             if (text.isEmpty()) continue
             total += text.length
-            if (total > MAX_TEXT) return null
+            if (total > MAX_TEXT) return Reading.Unreadable
             val piece = pieceOf(segment.opt("format") as? JSONObject, text)
             val start = shown.length
             shown.append(piece.shown)
             piece.style?.let { spans.add(TextSpan(start, shown.length, it, piece.url)) }
         }
         val display = shown.toString()
-        if (display.isEmpty() || !isCharactersRemovedFrom(display, plainText)) return null
-        if (spans.isEmpty() && display == plainText) return null
-        return FormattedText(display, spans)
+        if (display.isEmpty() || !isCharactersRemovedFrom(display, plainText)) return Reading.Unreadable
+        if (spans.isEmpty() && display == plainText) return Reading.Plain
+        return Reading.Formatted(FormattedText(display, spans))
     }
 
     private fun pieceOf(format: JSONObject?, text: String): Piece = when (format?.opt("type") as? String) {

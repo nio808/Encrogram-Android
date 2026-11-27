@@ -24,7 +24,7 @@ class NotifyBurstTest {
             now += ms
             if (dueAt in 0..now) {
                 dueAt = -1
-                if (burst.flush() && unread.total() > 0) posts += unread.total() to unread.chats()
+                if (burst.flush() && !unread.isEmpty()) posts += unread.total() to unread.chats()
             }
         }
     }

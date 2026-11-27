@@ -42,7 +42,9 @@ import app.encrogram.core.api.VoiceRecording
 import app.encrogram.core.api.isGroupChatId
 import app.encrogram.core.backup.BackupClient
 import app.encrogram.core.backup.BackupSecrets
+import app.encrogram.core.backup.BackupServer
 import app.encrogram.core.backup.BackupStore
+import app.encrogram.core.backup.BackupWiring
 import app.encrogram.core.backup.Bip39
 import app.encrogram.core.backup.Envelope
 import app.encrogram.core.backup.KeyVault
@@ -67,16 +69,15 @@ import app.encrogram.core.internal.media.prep.android.ContentInputOpener
 import org.json.JSONObject
 import java.io.File
 import java.security.SecureRandom
-import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
@@ -115,6 +116,8 @@ internal class SimplexSecuredEngine internal constructor(
     private val netExecutor: ExecutorService,
     /** N-A1: holds the CPU awake while an arrived event is handled; a no-op in tests. */
     private val wake: WakeGuard = WakeGuard.NONE,
+    /** D9: the backup's server and the seal of its bookkeeping; tests pass fakes. */
+    private val backupWiring: BackupWiring = BackupWiring.PRODUCTION,
     /** The database passphrase ([DbKeyStore.obtain]); throws [DbKeyStore.KeyFailure]. */
     private val databaseKey: (databaseExists: Boolean) -> String,
 ) : SecuredEngine {
@@ -123,7 +126,7 @@ internal class SimplexSecuredEngine internal constructor(
     constructor(appContext: Context, config: RelayConfig) : this(
         appContext, config, JniNativeApi, HandlerMainThread(),
         daemonThread("encrogram-secured-engine"), daemonThread("encrogram-secured-net"), PartialWakeGuard(appContext),
-        { exists -> DbKeyStore(appContext).obtain(exists) },
+        BackupWiring.PRODUCTION, { exists -> DbKeyStore(appContext).obtain(exists) },
     )
 
     private class StartFailure(val error: SecuredError, val logTag: String) : Exception(logTag)
@@ -142,6 +145,8 @@ internal class SimplexSecuredEngine internal constructor(
     @Volatile private var chatSnapshot: List<ChatSummary> = emptyList()
     /** Contact requests waiting for the user, newest first, as of the last chat list load ([publishRequests]). */
     @Volatile private var requestSnapshot: List<ContactRequest> = emptyList()
+    /** Requests announced as new ([announceRequest]) and not yet answered: each is announced once. Engine thread. */
+    private val announcedRequests = HashSet<Long>()
     /** [System.nanoTime] when the state last became STARTING (engine thread). */
     private var startingAtNs = 0L
 
@@ -195,10 +200,11 @@ internal class SimplexSecuredEngine internal constructor(
     @Volatile private var online = true
 
     /**
-     * Set only while "Delete Secured profile" waits for its personal link to leave our relay ([removeMyLinkForDelete]);
-     * completed by the next `agentRcvQueuesDeleted`. Nothing else deletes queues during that step.
+     * Set only while "Delete Secured profile" waits for its personal link to leave our relay ([removeMyLinkForDelete]):
+     * each `agentRcvQueuesDeleted` adds whether every queue in it went cleanly. The event names no address, so another
+     * deletion's can arrive too: for a link on our relay it is only the moment to ask the relay ([linkGoneOnRelay]).
      */
-    @Volatile private var linkQueueDeleted: CompletableFuture<Boolean>? = null
+    @Volatile private var queueDeletions: LinkedBlockingQueue<Boolean>? = null
 
     /** "Keep media" checks ([startRetentionChecks]): bumped at each start and stop, so only the current chain runs. */
     private var retentionGen = 0L
@@ -248,8 +254,8 @@ internal class SimplexSecuredEngine internal constructor(
     // ---- 12-word backup (docs/recovery-phrase-plan.md) ----
     private val backupDir: File get() = File(dataDir, BACKUP_DIR)
     private val vault: KeyVault by lazy { KeyVault(appContext, backupDir) }
-    private val backupStore: BackupStore by lazy { BackupStore(backupDir, vault.metaBox()) }
-    private val backupClient: BackupClient? = BackupClient.create(config.backupBaseUrl)
+    private val backupStore: BackupStore by lazy { BackupStore(backupDir, backupWiring.box(vault)) }
+    private val backupClient: BackupServer? = backupWiring.server(config.backupBaseUrl)
 
     /** Network and sealing work: never on the engine thread, so receiving doesn't wait for an upload. */
     private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
@@ -816,10 +822,22 @@ internal class SimplexSecuredEngine internal constructor(
 
     /** Engine thread: the requests as of the last list load; listeners hear of every change. */
     private fun publishRequests(requests: List<ContactRequest>) {
+        announcedRequests.retainAll(requests.mapTo(HashSet()) { it.requestId })
         if (requests == requestSnapshot) return
         requestSnapshot = requests
         SecuredLog.i(Ev.EVENT, "contact_requests", requests.size)
         tellListeners { it.onContactRequestsChanged() }
+    }
+
+    /**
+     * D12: a receivedContactRequest's [requestId], told to listeners as new when the last list load didn't have it, once.
+     * A repeat of a listed request (it came again with a new name or photo) isn't news, nor are the requests a start
+     * finds waiting (they come with the list, never as this event). Runs before the event's list reload. Engine thread.
+     */
+    private fun announceRequest(requestId: Long?) {
+        if (requestId == null || requestSnapshot.any { it.requestId == requestId } || !announcedRequests.add(requestId)) return
+        SecuredLog.i(Ev.EVENT, "contact_request_new")
+        tellListeners { it.onContactRequestReceived(requestId) }
     }
 
     override fun sendText(chatId: Long, text: String, callback: SecuredCallback<SecuredMessage>) =
@@ -1113,7 +1131,28 @@ internal class SimplexSecuredEngine internal constructor(
     private fun retentionCheck(gen: Long) {
         if (gen != retentionGen || state != EngineState.RUNNING) return
         if (SystemClock.elapsedRealtime() - lastRetentionElapsed >= MediaRetention.DAY_MS) runRetention()
+        followMessageExpiry()
         main.postDelayed({ post { retentionCheck(gen) } }, RETENTION_CHECK_MS)
+    }
+
+    /**
+     * D10b, "Keep messages": the core deletes expired messages on its own timer (every 30 minutes, 30 s after start:
+     * startExpireCIThread, Commands.hs:5117-5136, ciExpirationInterval, Chat.hs:127) and sends no event for it, so the
+     * list kept showing them (last message, unread counts) until something else reloaded it. On each hourly check, when a
+     * time is set, the list is reloaded; screens hear of it only when a row changed, and nothing is marked for a backup
+     * (no user change). The setting counts in days, so an hour late is invisible. An open chat isn't told which rows
+     * went: no event names them; it drops them on its next page load. Engine thread; never throws (the chain goes on).
+     */
+    private fun followMessageExpiry() {
+        try {
+            val r = send(Retention.getCommand(userId))
+            if (r !is CoreReply.Result || r.type != "chatItemTTL" || Retention.daysOf(r.body) == null) return
+            val before = chatSnapshot
+            refreshChats(notify = false)
+            if (chatSnapshot != before) notifyChatsChanged()
+        } catch (t: Throwable) {
+            SecuredLog.crash(Ev.EVENT_ERROR, t)
+        }
     }
 
     /**
@@ -1700,6 +1739,8 @@ internal class SimplexSecuredEngine internal constructor(
             ServerCopy.NOT_CONFIGURED -> return@onWorker err(callback, ErrorMapper.notAllowed(ErrorMapper.BACKUP_NOT_CONFIGURED))
             // Nothing could remember the id for a later try: change nothing, so the user can try again.
             ServerCopy.FAILED -> return@onWorker err(callback, SecuredError(SecuredError.Kind.NETWORK, ErrorMapper.SERVER_COPY_KEEP_ON))
+            // D5: the id couldn't be read just now, so nothing could be queued either: change nothing, try again.
+            ServerCopy.KEY_BUSY -> return@onWorker err(callback, ErrorMapper.keystoreBusy())
             else -> Unit
         }
         val notDeleted = copy.stayed()
@@ -1718,9 +1759,10 @@ internal class SimplexSecuredEngine internal constructor(
         val secrets = try {
             vault.loadSecrets()
         } catch (e: KeyVault.Unavailable) {
-            // The id that names the server copy is gone with the key: it can't be deleted from here.
-            SecuredLog.w(Ev.BACKUP_FAILED, "delete_unreadable")
-            return ServerCopy.UNREADABLE
+            // D5: gone for good, the id that names the server copy went with the key: it can't be deleted from here, and
+            // the caller goes on. A failure that may pass changes nothing: the caller stops, and a retry can work.
+            SecuredLog.w(Ev.BACKUP_FAILED, if (e.forGood) "delete_unreadable" else "delete_key_busy")
+            return if (e.forGood) ServerCopy.UNREADABLE else ServerCopy.KEY_BUSY
         }
         if (secrets == null) return ServerCopy.NONE
         val id = secrets.id
@@ -1790,14 +1832,22 @@ internal class SimplexSecuredEngine internal constructor(
             running = false,
             otherPhone = meta.otherPhone,
             sizeBytes = meta.sizeBytes,
-            tooLarge = meta.error == BackupStore.TOO_LARGE,
-        )
+        ).withSizeStop()
     }
 
+    /** Every change of the backup state shown goes through here; "stopped for size" is then read from the record. */
     private fun publishBackupState(change: (BackupState) -> BackupState) {
-        synchronized(backupLock) { backupStatus = change(backupState()) }
+        synchronized(backupLock) { backupStatus = change(backupState()).withSizeStop() }
         tellListeners { it.onBackupStateChanged() }
     }
+
+    /**
+     * B7, D10: "stopped for size" ([BackupState.tooLarge]) is the saved record's last error, never a flag of its own, so
+     * what is shown always says what the next start would read: another phone's upload, a Keystore failure or a success
+     * replaces it, and a write that failed leaves it. Off, nothing is stopped.
+     */
+    private fun BackupState.withSizeStop(): BackupState =
+        copy(tooLarge = enabled && backupStore.meta().error == BackupStore.TOO_LARGE)
 
     /**
      * Phrase thread. Stores the words (screen-lock key) and the id+key (no-auth key), then asks the backup thread for
@@ -1958,7 +2008,7 @@ internal class SimplexSecuredEngine internal constructor(
      * Ours: keep its tag and upload. Higher: another phone uploaded after us. A copy nobody can open (damaged or not
      * ours to read) can't be restored by anyone, so it is replaced. Returns the check and, for UNREACHABLE, the failure.
      */
-    private fun verifyServerCopy(client: BackupClient, secrets: BackupSecrets): Pair<BackupClient.Check, BackupClient.Probe.Failed?> {
+    private fun verifyServerCopy(client: BackupServer, secrets: BackupSecrets): Pair<BackupClient.Check, BackupClient.Probe.Failed?> {
         val download = try {
             client.get(secrets.id)
         } catch (e: BackupClient.HttpFailure) {
@@ -2010,7 +2060,7 @@ internal class SimplexSecuredEngine internal constructor(
      * Backup thread, R6.3: HEAD first, DELETE only when the stored copy carries [tag], the tag of this phone's last
      * upload of [id]. A copy another phone uploaded with the same words is never deleted from here.
      */
-    private fun deleteIfOurs(client: BackupClient, id: String, tag: String?): DeleteOutcome {
+    private fun deleteIfOurs(client: BackupServer, id: String, tag: String?): DeleteOutcome {
         val probe = client.head(id)
         return when (BackupClient.deleteDecision(probe, tag)) {
             BackupClient.Del.GONE -> DeleteOutcome.Gone
@@ -2180,7 +2230,7 @@ internal class SimplexSecuredEngine internal constructor(
             SecuredLog.i(Ev.BACKUP_UPLOADED, count = sealed.size / 1024)
             publishBackupState {
                 it.copy(running = false, lastBackupMs = ex.createdAtMs, lastError = null, otherPhone = false,
-                    sizeBytes = sealed.size.toLong(), tooLarge = false)   // B7: the size the warning compares with the limit
+                    sizeBytes = sealed.size.toLong())   // B7: the size the warning compares with the limit
             }
             callback?.let { ok(it, Unit) }
             endAttempt()
@@ -2194,7 +2244,7 @@ internal class SimplexSecuredEngine internal constructor(
     }
 
     /** One PUT dated now (whole seconds); returns the stored copy's tag. */
-    private fun putOnce(client: BackupClient, id: String, sealed: ByteArray): String =
+    private fun putOnce(client: BackupServer, id: String, sealed: ByteArray): String =
         client.put(id, sealed, System.currentTimeMillis() / 1000L)
 
     /** Our error code for a failed request (ErrorMapper.backupErrorText). */
@@ -2211,10 +2261,8 @@ internal class SimplexSecuredEngine internal constructor(
      */
     private fun failAttempt(callback: SecuredCallback<Unit>?, error: SecuredError, code: String?, manual: Boolean) {
         if (code != null) backupStore.update { it.copy(dirty = true, error = code, failures = if (manual) it.failures else it.failures + 1) }
-        publishBackupState {
-            it.copy(running = false, lastError = if (code != null) ErrorMapper.backupErrorText(code) else it.lastError,
-                tooLarge = if (code != null) code == BackupStore.TOO_LARGE else it.tooLarge)   // B7: stopped for size
-        }
+        // B7: "stopped for size" follows the record just written ([withSizeStop]).
+        publishBackupState { it.copy(running = false, lastError = if (code != null) ErrorMapper.backupErrorText(code) else it.lastError) }
         callback?.let { err(it, error) }
         endAttempt()
     }
@@ -2369,13 +2417,18 @@ internal class SimplexSecuredEngine internal constructor(
      * kept. The current backup's id is never deleted. Stops at the first network failure; the next attempt tries again.
      */
     private fun retryPendingDeletes(): OldCopies {
-        val entries = backupStore.pendingDeleteEntries()
+        val queue = backupStore.deleteQueue()
+        // D5: a queue the Keystore can't open just now isn't an empty one: Delete waits rather than forget old copies.
+        if (queue.busy) return OldCopies.KEY_BUSY
+        val entries = queue.entries
         if (entries.isEmpty()) return OldCopies.NONE_LEFT
         val client = backupClient ?: return OldCopies.LEFT_FOR_GOOD
         var left = false
         val current = try {
             vault.loadSecrets()
         } catch (e: KeyVault.Unavailable) {
+            // D5: with the key there but unreadable just now, the current copy can't be told apart: try none.
+            if (!e.forGood) return OldCopies.KEY_BUSY
             null
         }
         val currentId = current?.id
@@ -2430,7 +2483,7 @@ internal class SimplexSecuredEngine internal constructor(
      * remember the sealed download for [FOUND_CACHE_MS] (findBackup); [reuse]: take that download instead of a second
      * GET (the restore right after a find, R6.7). Only the sealed envelope is kept, never the opened archive.
      */
-    private fun fetchBackup(client: BackupClient, secrets: BackupSecrets, keep: Boolean = false, reuse: Boolean = false): Fetched {
+    private fun fetchBackup(client: BackupServer, secrets: BackupSecrets, keep: Boolean = false, reuse: Boolean = false): Fetched {
         val key = BackupStore.seenKey(secrets.id)
         val cached = foundDownload?.takeIf { reuse && it.key == key && System.currentTimeMillis() - it.atMs < FOUND_CACHE_MS }
         foundDownload = null
@@ -3184,8 +3237,10 @@ internal class SimplexSecuredEngine internal constructor(
         val from = refOf(chatId) ?: return err(callback, ErrorMapper.chatGone())
         val to = refOf(toChatId) ?: return err(callback, ErrorMapper.chatGone())
         val current = ids.map { id -> mediaHost.currentItem(chatId, id) }
-        // A report goes to moderators only, and a blocked member's message stays hidden (P11): neither is passed on.
-        if (current.any { it != null && (it.report != null || it.blockedSender) }) return refuse(callback, "forward_hidden", ErrorMapper.CANT_FORWARD)
+        // A report goes to moderators only, and a blocked member's message stays hidden (P11): neither is passed on. Nor is
+        // a row that can't be read as a message now (D3): the core drops deleted rows itself (forwardMsgContent,
+        // Commands.hs:4919-4923) but would copy one hidden only by our block, so an unknown row could be one.
+        if (current.any { it == null || it.report != null || it.blockedSender }) return refuse(callback, "forward_hidden", ErrorMapper.CANT_FORWARD)
         // A file that retention or "clear media" removed: the core would fail to copy it and refuse the whole forward.
         if (current.any { it != null && media.fileGone(it) }) {
             return refuse(callback, "forward_gone", ErrorMapper.MEDIA_GONE_FORWARD)
@@ -3488,42 +3543,95 @@ internal class SimplexSecuredEngine internal constructor(
      *    takes the link whatever its host or settings (a link [myLink] wouldn't show must still go);
      * 2. none: [MyLinkRemoval.NONE], so a phone with no link deletes offline too;
      * 3. offline, or our relay doesn't answer a queue test now: [MyLinkRemoval.FAILED], nothing deleted;
-     * 4. `/_delete_address`, then the core's word that the relay deleted the queue ([AddressJson.queuesDeletedCleanly])
-     *    within [confirmTimeoutMs]: [MyLinkRemoval.DELETED]. An error or no word in time: FAILED.
+     * 4. `/_delete_address`, then the proof that the relay deleted it, within [confirmTimeoutMs] ([linkGone]):
+     *    [MyLinkRemoval.DELETED]. No proof: FAILED.
      * After a FAILED at 4 the link is gone from this phone (a retry finds none), and the core keeps retrying the relay's
-     * delete while the app runs. Step 3 keeps that case to a relay lost within those few seconds.
+     * delete while the app runs. Step 3 keeps that case to a relay lost within those few seconds. The link itself stays
+     * in this call's locals: never in a field, never logged.
      */
     internal fun removeMyLinkForDelete(confirmTimeoutMs: Long = LINK_CONFIRM_TIMEOUT_MS): MyLinkRemoval {
         val stored = onEngineThread(LINK_STEP_TIMEOUT_MS) {
-            if (state != EngineState.RUNNING || ctrl == 0L) StoredLink.NONE
+            if (state != EngineState.RUNNING || ctrl == 0L) StoredLink.None
             else when (val r = send(Commands.showMyAddress(userId), expected = NO_ADDRESS)) {
-                is CoreReply.Result -> if (r.type == "userContactLink") StoredLink.PRESENT else StoredLink.UNREADABLE
-                is CoreReply.Error -> if (isNoAddress(r.error)) StoredLink.NONE else StoredLink.UNREADABLE
-                CoreReply.Invalid -> StoredLink.UNREADABLE
+                is CoreReply.Result -> if (r.type == "userContactLink") StoredLink.Present(ourShortLink(AddressJson.shown(r.body))) else StoredLink.Unreadable
+                is CoreReply.Error -> if (isNoAddress(r.error)) StoredLink.None else StoredLink.Unreadable
+                CoreReply.Invalid -> StoredLink.Unreadable
             }
-        } ?: StoredLink.UNREADABLE
-        if (stored == StoredLink.NONE) return MyLinkRemoval.NONE
-        if (stored == StoredLink.UNREADABLE || !online) return linkNotRemoved("unreadable_or_offline")
+        } ?: StoredLink.Unreadable
+        if (stored == StoredLink.None) return MyLinkRemoval.NONE
+        if (stored !is StoredLink.Present || !online) return linkNotRemoved("unreadable_or_offline")
         if (awaitResult<Unit>(LINK_STEP_TIMEOUT_MS) { relayAnswers(it) } !is SecuredResult.Ok) return linkNotRemoved("relay_unreachable")
 
-        val confirmed = CompletableFuture<Boolean>()
-        linkQueueDeleted = confirmed
+        val events = LinkedBlockingQueue<Boolean>()
+        queueDeletions = events
         try {
             if (awaitResult<Unit>(LINK_STEP_TIMEOUT_MS) { deleteMyLink(it) } !is SecuredResult.Ok) return linkNotRemoved("delete_refused")
-            val clean = try {
-                confirmed.get(confirmTimeoutMs, TimeUnit.MILLISECONDS)
-            } catch (e: TimeoutException) {
-                false
-            }
-            if (!clean) return linkNotRemoved("relay_not_confirmed")
+            linkGone(stored, events, confirmTimeoutMs)?.let { return linkNotRemoved(it) }
         } finally {
-            linkQueueDeleted = null
+            queueDeletions = null
         }
         SecuredLog.w(Ev.RESET, "my_link_removed")
         return MyLinkRemoval.DELETED
     }
 
-    private enum class StoredLink { NONE, PRESENT, UNREADABLE }
+    /**
+     * The personal link as stored, for [removeMyLinkForDelete]. [Present.probe]: its short link, normalized, when that is
+     * on our relay ([ourShortLink]); null for a link with no short form or on a relay we don't run.
+     */
+    private sealed class StoredLink {
+        object None : StoredLink()
+        object Unreadable : StoredLink()
+        class Present(val probe: String?) : StoredLink()
+    }
+
+    /** [address]'s short link when our relay holds it ([LinkChecker]), checked and normalized as [connect] does; else null. */
+    private fun ourShortLink(address: CoreAddress?): String? {
+        val short = address?.shortLink ?: return null
+        val analysis = LinkChecker.analyze(LinkChecker.expand(short, config.smpServers), config.allowedHosts, config.smpServers)
+        return analysis.normalized?.takeIf { analysis.result == LinkCheck.Approved }
+    }
+
+    /**
+     * Worker thread, after `/_delete_address`: null when the link is proven gone from its relay, else the log word for why
+     * not. Events are waited for up to [waitMs]; a last question to our relay may take [LINK_PLAN_TIMEOUT_MS] more.
+     *  - A short link on our relay: the relay's own answer ([linkGoneOnRelay]).
+     *  - Any other link is never asked about: that would contact a relay we don't run (b1), and a full link's plan is
+     *    answered from this phone's store. For it, the core's word that a queue deletion finished cleanly is the proof,
+     *    as before; that word names no address (D8), and Encrogram itself only makes links on our relay.
+     */
+    private fun linkGone(stored: StoredLink.Present, events: LinkedBlockingQueue<Boolean>, waitMs: Long): String? {
+        val probe = stored.probe ?: return if (events.poll(waitMs, TimeUnit.MILLISECONDS) == true) null else "relay_not_confirmed"
+        return linkGoneOnRelay(probe, events, waitMs)
+    }
+
+    /**
+     * D8: asks our relay about [shortLink] with the plan check [connect] uses ([AddressJson.linkProbe]), after each queue
+     * deletion the core reports (any address's: the event can't say) and once more when [waitMs] is over. Only AUTH
+     * proves the link gone. The data still there after an event means another deletion's event: wait for the next one.
+     * Any other answer proves nothing. At most [MAX_LINK_PLANS] questions, all within [waitMs] + [LINK_PLAN_TIMEOUT_MS].
+     */
+    private fun linkGoneOnRelay(shortLink: String, events: LinkedBlockingQueue<Boolean>, waitMs: Long): String? {
+        val waitEnd = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
+        val end = waitEnd + TimeUnit.MILLISECONDS.toNanos(LINK_PLAN_TIMEOUT_MS)
+        val msLeft = { until: Long -> TimeUnit.NANOSECONDS.toMillis(until - System.nanoTime()) }
+        repeat(MAX_LINK_PLANS) {
+            val event = events.poll(msLeft(waitEnd), TimeUnit.MILLISECONDS) != null
+            if (msLeft(end) <= 0) return "relay_unclear"
+            val answer = awaitResult<AddressJson.LinkProbe>(msLeft(end)) { askRelayAboutLink(shortLink, it) }
+            when ((answer as? SecuredResult.Ok)?.value ?: AddressJson.LinkProbe.UNKNOWN) {
+                AddressJson.LinkProbe.GONE -> return null
+                AddressJson.LinkProbe.UNKNOWN -> return "relay_unclear"
+                AddressJson.LinkProbe.STILL_THERE -> if (!event) return "relay_still_has_it"
+            }
+        }
+        return "relay_still_has_it"
+    }
+
+    /** Engine thread, RUNNING: `/_connect plan` for [shortLink] (already checked: our relay) on the network thread. */
+    private fun askRelayAboutLink(shortLink: String, callback: SecuredCallback<AddressJson.LinkProbe>) = post(callback) {
+        if (!ensureRunning(callback)) return@post
+        sendNetAsync(Commands.connectPlan(userId, shortLink), callback) { r -> ok(callback, AddressJson.linkProbe(r)) }
+    }
 
     private fun linkNotRemoved(why: String): MyLinkRemoval {
         SecuredLog.w(Ev.RESET, "my_link_not_removed_$why")
@@ -4372,12 +4480,19 @@ internal class SimplexSecuredEngine internal constructor(
                 }
                 // File states and progress: onMessageChanged / onMediaProgress only, never a new message or notification.
                 in MediaCoordinator.EVENTS -> media.onEvent(reply.type, reply.body)
+                // P14b: a request arrived, or came again with a new name or photo: the list load reads it. D12: a new
+                // one is announced first, while the last list still tells it apart from a repeat.
+                "receivedContactRequest" -> {
+                    SecuredLog.i(Ev.EVENT, reply.type)
+                    announceRequest(AddressJson.receivedRequestId(reply.body))
+                    refreshSoon()
+                }
                 in CHAT_LIST_EVENTS -> {
                     SecuredLog.i(Ev.EVENT, reply.type)
                     refreshSoon()
                 }
                 // The relay finished deleting queues: the personal link's, while "Delete Secured profile" waits for it.
-                "agentRcvQueuesDeleted" -> linkQueueDeleted?.complete(AddressJson.queuesDeletedCleanly(reply.body))
+                "agentRcvQueuesDeleted" -> queueDeletions?.offer(AddressJson.queuesDeletedCleanly(reply.body))
                 "chatErrors" -> SecuredLog.w(Ev.EVENT_ERROR, "chatErrors", reply.body.optJSONArray("chatErrors")?.length())
                 "messageError" -> SecuredLog.w(Ev.EVENT_ERROR, "messageError")
                 else -> Unit
@@ -4860,8 +4975,9 @@ internal class SimplexSecuredEngine internal constructor(
         }
     }
 
+    /** [items] as changed rows, to the open chat. A report only where we may see it ([ReportRows]), whichever path it came by. */
     private fun emitChanged(items: List<CoreItem>) {
-        val messages = localView(items).filter { it.shown }.map { MessageMapper.toMessage(it, roleIn(it.chatId)) }
+        val messages = localView(withoutHiddenReports(items)).filter { it.shown }.map { MessageMapper.toMessage(it, roleIn(it.chatId)) }
         if (messages.isEmpty()) return
         markChanged()
         main.post { for (m in messages) SafeDelivery.each(listeners) { it.onMessageChanged(m) } }
@@ -5209,6 +5325,10 @@ internal class SimplexSecuredEngine internal constructor(
         const val LINK_STEP_TIMEOUT_MS = 30_000L
         /** How long "Delete Secured profile" waits for the relay to confirm the personal link's queue is gone. */
         const val LINK_CONFIRM_TIMEOUT_MS = 20_000L
+        /** D8: the time a last question to our relay about the deleted personal link may take ([linkGoneOnRelay]). */
+        const val LINK_PLAN_TIMEOUT_MS = 10_000L
+        /** D8: questions to our relay at most, so the step's wait stays bounded. */
+        const val MAX_LINK_PLANS = 3
         /** How long findBackup's download is kept for the restore that follows (sealed bytes only). */
         const val FOUND_CACHE_MS = 10L * 60 * 1000
         /** A restored phone's upload counter starts this far above the restored copy's (R6.2 part B). */
@@ -5246,8 +5366,7 @@ internal class SimplexSecuredEngine internal constructor(
         val CHAT_LIST_EVENTS = setOf(
             "contactConnecting", "contactConnected", "contactSndReady", "contactUpdated", "contactDeletedByContact",
             "contactAnotherClient", "contactDisabled", "contactRatchetSync", "acceptingContactRequest",
-            // P14b: a request arrived (or came again with a new name or photo): the list load reads it.
-            "receivedContactRequest",
+            // receivedContactRequest reloads the list too, from its own branch (it may announce a new request first, D12).
             "chatInfoUpdated", "chatCleared",
             "receivedGroupInvitation", "userJoinedGroup", "joinedGroupMember", "joinedGroupMemberConnecting",
             "connectedToGroupMember", "memberAcceptedByOther", "acceptingGroupJoinRequestMember", "memberRole",

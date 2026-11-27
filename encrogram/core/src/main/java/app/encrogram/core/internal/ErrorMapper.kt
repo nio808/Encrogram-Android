@@ -120,6 +120,9 @@ internal object ErrorMapper {
         "reset Secured to start again. If you saved your 12 words, they bring your account back."
     /** The Keystore failed for a few seconds at start ([DbKeyStore.KEYSTORE_BUSY]): the key is still there, so never the reset offer. */
     const val KEYSTORE_BUSY = "Secured couldn't unlock its storage just now. Try again in a moment."
+
+    /** [KEYSTORE_BUSY] for a step that changed nothing and can be tried again (Delete, turning off backup: D5). */
+    fun keystoreBusy(): SecuredError = SecuredError(Kind.ENGINE, KEYSTORE_BUSY)
     const val RESET_INCOMPLETE = "Some Secured files couldn't be deleted. Try the reset again."
     const val RESET_RUNNING = "Secured is already being reset."
 

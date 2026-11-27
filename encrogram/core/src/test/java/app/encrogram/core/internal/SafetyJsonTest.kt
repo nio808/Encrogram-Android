@@ -187,6 +187,31 @@ class SafetyJsonTest {
         assertEquals("hello", r.text)
     }
 
+    @Test
+    fun aReportKeepsTheBlockedMembersMessageItReports() {
+        // D13: a report's quote is the evidence its moderators judge; any other quote of the same message stays blank.
+        val eve = SafetySamples.member(8, "Eve")
+        for (blockedBob in listOf(bobHidden, bobBlockedByAdmin)) {
+            val evidence = quote(10, "buy pills", from = blockedBob)
+            val r = parse(item(30, report("selling", "content"), from = eve, quoted = evidence))
+            val q = r.quote!!
+            assertFalse(q.blockedSender)
+            assertEquals("buy pills", q.text)
+            assertEquals("buy pills", q.shownText)
+            assertEquals("text", q.msgContentType)
+            assertEquals(10L, q.itemId)
+            assertFalse(r.toString().contains("pills"))
+            val shown = MessageMapper.toMessage(r, MemberRole.MODERATOR).replyTo!!
+            assertFalse(shown.blockedSender)
+            assertEquals("buy pills", shown.text)
+
+            val reply = parse(item(31, text("agree"), from = eve, quoted = evidence)).quote!!
+            assertTrue(reply.blockedSender)
+            assertEquals("", reply.text)
+            assertEquals("", reply.shownText)
+        }
+    }
+
     // ---- member flags ------------------------------------------------------------------------------------------------
 
     @Test

@@ -313,6 +313,26 @@ class BackupStoreTest {
     }
 
     @Test
+    fun aDeleteQueueTheKeystoreCannotOpenJustNowIsBusyAndNeverWrittenOver() {
+        // D5: told apart from an empty queue, so nothing is decided from it and nothing is written over it.
+        assertTrue(BackupStore(dir, TestBox()).addPendingDelete(id, tag))
+        fun failing(failure: Exception) = object : BackupStore.Box {
+            override fun seal(plain: ByteArray): ByteArray = TestBox().seal(plain)
+            override fun open(sealed: ByteArray): ByteArray = throw failure
+        }
+        val busy = BackupStore(dir, failing(java.security.ProviderException("keystore")))
+        assertTrue(busy.deleteQueue().busy)
+        assertTrue(busy.pendingDeletes().isEmpty())
+        assertFalse(busy.addPendingDelete(id2))
+        assertFalse(busy.removePendingDelete(id))
+        assertEquals(listOf(id), BackupStore(dir, TestBox()).pendingDeletes())
+        // One that never will open (key gone, not our format) is no queue at all: not busy, as before D5.
+        assertFalse(BackupStore(dir, failing(IllegalStateException("key_missing"))).deleteQueue().busy)
+        assertFalse(BackupStore(dir, failing(IllegalArgumentException("format"))).deleteQueue().busy)
+        assertFalse(BackupStore(dir, TestBox()).deleteQueue().busy)
+    }
+
+    @Test
     fun aBrokenBoxLosesNothingSilently() {
         val broken = object : BackupStore.Box {
             override fun seal(plain: ByteArray): ByteArray = throw IllegalStateException("keystore")

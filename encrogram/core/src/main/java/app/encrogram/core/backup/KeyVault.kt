@@ -7,6 +7,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.security.keystore.UserNotAuthenticatedException
+import app.encrogram.core.internal.DbKeyStore
 import app.encrogram.core.internal.SecuredLog
 import java.io.File
 import java.security.KeyFactory
@@ -46,7 +47,13 @@ internal class KeyVault(private val context: Context, private val dir: File) {
     /** The screen lock was removed or reset since the words were stored: the key is gone for good. */
     class Invalidated : Exception("key invalidated")
     class Missing : Exception("nothing stored")
-    class Unavailable(val reason: String) : Exception(reason)
+
+    /**
+     * Stored secrets that can't be read, or a store that failed. [reason] is a fixed word for logs. [forGood] (D5): they
+     * can never be read on this phone again (no key under the alias, a file not in our format, or one the key doesn't
+     * open); false: a Keystore or file failure that may pass, so a retry can work.
+     */
+    class Unavailable(val reason: String, val forGood: Boolean = false) : Exception(reason)
 
     private val idsFile get() = File(dir, IDS_FILE)
     private val phraseFile get() = File(dir, PHRASE_FILE)
@@ -82,7 +89,11 @@ internal class KeyVault(private val context: Context, private val dir: File) {
         }
     }
 
-    /** The stored secrets, or null when backup is off. Throws [Unavailable] when they exist but can't be read. */
+    /**
+     * The stored secrets, or null when backup is off. Throws [Unavailable] when they exist but can't be read: [forGood]
+     * for a missing key, a file not in our format, or the database key's permanent failures ([DbKeyStore.readLost]: the
+     * key doesn't open the file, it was invalidated, or the Keystore calls its error permanent); any other failure may pass.
+     */
     @Synchronized
     @Throws(Unavailable::class)
     fun loadSecrets(): BackupSecrets? {
@@ -90,8 +101,8 @@ internal class KeyVault(private val context: Context, private val dir: File) {
         if (!file.isFile) return null
         val plain = try {
             val data = file.readBytes()
-            if (data.size < 1 + GCM_IV_BYTES + 16 || data[0] != FORMAT) throw Unavailable("format")
-            val key = keyStore().getKey(IDS_ALIAS, null) as? SecretKey ?: throw Unavailable("key_missing")
+            if (data.size < 1 + GCM_IV_BYTES + 16 || data[0] != FORMAT) throw Unavailable("format", forGood = true)
+            val key = keyStore().getKey(IDS_ALIAS, null) as? SecretKey ?: throw Unavailable("key_missing", forGood = true)
             val cipher = Cipher.getInstance(AES_GCM)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, data, 1, GCM_IV_BYTES))
             cipher.doFinal(data, 1 + GCM_IV_BYTES, data.size - 1 - GCM_IV_BYTES)
@@ -99,10 +110,10 @@ internal class KeyVault(private val context: Context, private val dir: File) {
             throw e
         } catch (e: Exception) {
             SecuredLog.crash(SecuredLog.Ev.VAULT_FAILED, e)
-            throw Unavailable("unreadable")
+            throw if (DbKeyStore.readLost(e)) Unavailable("unreadable", forGood = true) else Unavailable("keystore_busy")
         }
         try {
-            if (plain.size != 64) throw Unavailable("format")
+            if (plain.size != 64) throw Unavailable("format", forGood = true)
             return BackupSecrets(Bip39.hex(plain.copyOfRange(0, 32)), plain.copyOfRange(32, 64))
         } finally {
             plain.fill(0)

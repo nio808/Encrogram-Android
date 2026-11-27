@@ -29,7 +29,7 @@ import javax.net.ssl.HttpsURLConnection
  * bodies capped at [Envelope.MAX_ENVELOPE_BYTES]. The URL contains the backup id, which is a secret: it is never
  * logged, put in an exception message or shown. Blocking: call from the backup thread only.
  */
-internal class BackupClient private constructor(private val base: String) {
+internal class BackupClient private constructor(private val base: String) : BackupServer {
 
     enum class Failure { NETWORK, NOT_FOUND, TOO_LARGE, BUSY, SERVER }
 
@@ -76,7 +76,7 @@ internal class BackupClient private constructor(private val base: String) {
      * ETag when it sends one, else [etagFor] (nginx WebDAV, see the class comment).
      */
     @Throws(HttpFailure::class)
-    fun put(id: String, body: ByteArray, dateSeconds: Long): String {
+    override fun put(id: String, body: ByteArray, dateSeconds: Long): String {
         if (body.size > Envelope.MAX_ENVELOPE_BYTES) throw HttpFailure(Failure.TOO_LARGE, 0)
         val conn = open(id, "PUT")
         try {
@@ -99,7 +99,7 @@ internal class BackupClient private constructor(private val base: String) {
 
     /** The stored envelope and its tag; [Failure.NOT_FOUND] when there is none. */
     @Throws(HttpFailure::class)
-    fun get(id: String): Download {
+    override fun get(id: String): Download {
         val conn = open(id, "GET")
         try {
             val code = conn.responseCode
@@ -121,7 +121,7 @@ internal class BackupClient private constructor(private val base: String) {
      * HEAD: is a copy stored, and with which tag? Never throws: no answer is [Probe.Failed]. Short read timeout,
      * because it runs before every upload while the chat is still receiving.
      */
-    fun head(id: String): Probe {
+    override fun head(id: String): Probe {
         val conn = try {
             open(id, "HEAD")
         } catch (e: HttpFailure) {
@@ -144,7 +144,7 @@ internal class BackupClient private constructor(private val base: String) {
 
     /** Deletes the stored envelope. Already gone (404) counts as success. */
     @Throws(HttpFailure::class)
-    fun delete(id: String) {
+    override fun delete(id: String) {
         val conn = open(id, "DELETE")
         try {
             val code = conn.responseCode

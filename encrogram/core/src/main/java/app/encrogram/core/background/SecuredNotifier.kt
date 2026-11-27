@@ -19,8 +19,8 @@ import androidx.core.app.NotificationManagerCompat
 import app.encrogram.core.internal.SecuredLog
 
 /**
- * Posts Secured's own notifications. Hidden mode only: title "Secured", one combined notification ("5 new messages in 3 chats"), never a
- * sender or message text (see [NotificationText]). It uses only chat ids and counts; it cannot see Telegram's
+ * Posts Secured's own notifications. Hidden mode only: title "Secured", one combined notification ("5 new messages in 3 chats",
+ * new contact requests included, D12), never a sender, a requester or message text (see [NotificationText]). It uses only chat ids and counts; it cannot see Telegram's
  * NotificationsController and Telegram cannot see it.
  */
 internal object SecuredNotifier {
@@ -126,12 +126,19 @@ internal object SecuredNotifier {
      * One more unseen incoming message in [chatId]. Counts at once; the one combined notification is posted on the main
      * thread once per burst, [NotifyBurst.WINDOW_MS] after the first message, alerting once (AR4).
      */
-    fun onIncoming(context: Context, config: NotificationConfig, chatId: Long) {
+    fun onIncoming(context: Context, config: NotificationConfig, chatId: Long) = arrived(context, config) { unread.add(chatId) }
+
+    /** A new contact request (D12), [requestId] as the engine lists it: counted and posted like a message, in the same notification. */
+    fun onContactRequest(context: Context, config: NotificationConfig, requestId: Long) =
+        arrived(context, config) { unread.addRequest(requestId) }
+
+    /** Something new to count ([count]), then the burst's one post. Main thread. */
+    private fun arrived(context: Context, config: NotificationConfig, count: () -> Unit) {
         try {
             // Swiped away (or cancelled by the system): start counting again instead of resurrecting old counts.
             // Not while a burst is waiting: its own count has not been posted yet.
             if (!burst.isPending() && swipedAway(context)) unread.clearAll()
-            unread.add(chatId)
+            count()
             if (burst.onMessage()) {
                 val app = context.applicationContext
                 val r = Runnable { pendingFlush = null; flushBurst(app, config) }
@@ -145,7 +152,7 @@ internal object SecuredNotifier {
 
     private fun flushBurst(context: Context, config: NotificationConfig) {
         try {
-            if (burst.flush() && unread.total() > 0) post(context, config, alert = true)
+            if (burst.flush() && !unread.isEmpty()) post(context, config, alert = true)
         } catch (t: Throwable) {
             SecuredLog.crash(SecuredLog.Ev.BG_NOTIFY_FAILED, t)
         }
@@ -156,13 +163,13 @@ internal object SecuredNotifier {
             .setSmallIcon(config.smallIconRes)
             .setColor(config.accentColor)
             .setContentTitle(NotificationText.TITLE)
-            .setContentText(NotificationText.PUBLIC_TEXT)
+            .setContentText(unread.publicText())
             .build()
         val message = NotificationCompat.Builder(context, MESSAGES_CHANNEL)
             .setSmallIcon(config.smallIconRes)
             .setColor(config.accentColor)
             .setContentTitle(NotificationText.TITLE)
-            .setContentText(NotificationText.combinedText(unread.total(), unread.chats()))
+            .setContentText(unread.text())
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(publicVersion)
@@ -176,15 +183,28 @@ internal object SecuredNotifier {
 
     /** The user has seen [chatId]: drop its share; cancels the notification when nothing unseen is left. */
     fun clear(context: Context, config: NotificationConfig?, chatId: Long) {
+        unread.clear(chatId)
+        lessUnseen(context, config)
+    }
+
+    /**
+     * The engine's requests changed (D12): a counted request no longer in [waiting] was accepted or rejected, so it drops
+     * out like a seen chat. Nothing happens when every counted request still waits.
+     */
+    fun onRequestsChanged(context: Context, config: NotificationConfig?, waiting: Set<Long>) {
+        if (unread.retainRequests(waiting)) lessUnseen(context, config)
+    }
+
+    /** Something left the counts: repost the rest quietly, or cancel when nothing unseen is left. Main thread. */
+    private fun lessUnseen(context: Context, config: NotificationConfig?) {
         try {
-            unread.clear(chatId)
             if (burst.isPending()) {
-                // Not posted yet, so "not shown" says nothing about a swipe: the pending burst posts the other chats.
-                if (unread.total() > 0) return
+                // Not posted yet, so "not shown" says nothing about a swipe: the pending burst posts the rest.
+                if (!unread.isEmpty()) return
                 cancelBurst()
             }
             if (swipedAway(context)) unread.clearAll()  // swiped away: never bring it back
-            if (unread.total() == 0 || config == null) cancel(context)
+            if (unread.isEmpty() || config == null) cancel(context)
             else post(context, config, alert = false)
         } catch (t: Throwable) {
             SecuredLog.crash(SecuredLog.Ev.BG_NOTIFY_FAILED, t)

@@ -18,6 +18,7 @@ class BackgroundTextTest {
         val secretText = "meet at the bridge"
         val secretName = "Alice"
         val all = listOf(1, 2, 3, 99).map { NotificationText.combinedText(it, it) } + NotificationText.PUBLIC_TEXT +
+            listOf(0, 1, 4).map { NotificationText.combinedText(it, it, requests = 2) } + NotificationText.PUBLIC_REQUEST_TEXT +
             NotificationText.TITLE + NotificationText.SERVICE_TEXT + NotificationText.SERVICE_TITLE
         for (s in all) {
             assertFalse(s.contains(secretText))
@@ -32,6 +33,53 @@ class BackgroundTextTest {
         assertEquals("5 new messages", NotificationText.combinedText(5, 1))
         assertEquals("5 new messages in 3 chats", NotificationText.combinedText(5, 3))
         assertEquals("2 new messages in 2 chats", NotificationText.combinedText(2, 2))
+    }
+
+    @Test
+    fun contactRequestsJoinTheOneCombinedText() {
+        // D12 (owner wording pending): the shapes, not the words. Requests alone never read as a message.
+        val alone = NotificationText.combinedText(0, 0, requests = 1)
+        assertFalse(alone.contains("message"))
+        assertTrue(alone.contains("contact request"))
+        assertTrue(NotificationText.combinedText(0, 0, requests = 3).contains("3"))
+        val both = NotificationText.combinedText(5, 3, requests = 1)
+        assertTrue(both.startsWith(NotificationText.combinedText(5, 3)))
+        assertTrue(both.contains("contact request"))
+        assertEquals(NotificationText.combinedText(5, 3), NotificationText.combinedText(5, 3, requests = 0))
+        // Lock screen: no counts either way.
+        assertEquals(NotificationText.PUBLIC_TEXT, NotificationText.publicText(2, 0))
+        assertEquals(NotificationText.PUBLIC_TEXT, NotificationText.publicText(2, 1))
+        assertEquals(NotificationText.PUBLIC_REQUEST_TEXT, NotificationText.publicText(0, 1))
+        assertFalse(NotificationText.PUBLIC_REQUEST_TEXT.any { it.isDigit() })
+    }
+
+    @Test
+    fun aRequestCountsUntilAnsweredOrTheListIsOpened() {
+        val t = UnreadTracker()
+        assertTrue(t.isEmpty())
+        t.addRequest(7)
+        t.addRequest(7)
+        assertFalse(t.isEmpty())
+        assertEquals(0, t.total())
+        assertEquals(1, t.requests())
+        assertEquals(NotificationText.combinedText(0, 0, 1), t.text())
+        assertEquals(NotificationText.PUBLIC_REQUEST_TEXT, t.publicText())
+        // A tap opens the list, where requests show, even when one chat holds every message.
+        t.add(5)
+        assertEquals(null, t.singleChat())
+        assertEquals(NotificationText.combinedText(1, 1, 1), t.text())
+        // Seeing the chat leaves the request; the request still waiting changes nothing.
+        t.clear(5)
+        assertFalse(t.isEmpty())
+        assertFalse(t.retainRequests(setOf(7L, 8L)))
+        assertEquals(1, t.requests())
+        // Accepted or rejected: gone.
+        assertTrue(t.retainRequests(emptySet()))
+        assertTrue(t.isEmpty())
+        // Opening the list clears both.
+        t.addRequest(9); t.add(5); t.clearAll()
+        assertTrue(t.isEmpty())
+        assertEquals(5L, t.apply { add(5) }.singleChat())
     }
 
     @Test

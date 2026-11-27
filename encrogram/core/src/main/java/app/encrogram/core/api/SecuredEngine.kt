@@ -516,6 +516,12 @@ interface SecuredListener {
     fun onMediaProgress(chatId: Long, messageId: Long, transferredBytes: Long, totalBytes: Long) {}
     /** [SecuredEngine.contactRequests] changed (a new request, or one accepted or rejected). */
     fun onContactRequestsChanged() {}
+    /**
+     * A contact request arrived that the last list didn't have (D12): once per request, never for a repeat of a listed
+     * one or for those already waiting at start. [requestId] is its [ContactRequest.requestId]; the list itself follows
+     * through [onContactRequestsChanged]. For the background notification; screens can ignore it.
+     */
+    fun onContactRequestReceived(requestId: Long) {}
 }
 
 fun interface SecuredCallback<T> {
@@ -646,7 +652,8 @@ data class SecuredMessage @JvmOverloads constructor(
 /**
  * [mediaKind]: the quoted message carries media (the UI shows "Photo"... when [text] is empty). [blockedSender]: groups,
  * the quoted message is a blocked member's ([SecuredMessage.blockedSender]); [text] is then empty and [mediaKind] null,
- * and the UI shows the wording of a blocked member's row, never their content.
+ * and the UI shows the wording of a blocked member's row, never their content. A report's quote (moderators only) is
+ * never marked: it shows the reported message as evidence.
  */
 data class QuotePreview @JvmOverloads constructor(
     val messageId: Long?,

@@ -14,8 +14,13 @@ internal enum class ServerCopy {
     DELETED,
     /** Another phone's copy, or one this phone can't prove is its own: left for that phone (R6.3). */
     KEPT,
-    /** The key that names the copy can't be read, so it can't be found from here. */
+    /** The key that names the copy can never be read on this phone ([app.encrogram.core.backup.KeyVault.Unavailable.forGood]), so it can't be found from here. */
     UNREADABLE,
+    /**
+     * D5: the key is there, but the Keystore failed in a way that may pass. Nothing was changed: the caller stops, and a
+     * retry can work.
+     */
+    KEY_BUSY,
     /** The server couldn't be reached or refused, and nothing remembers the copy for a later try. */
     FAILED,
     /** The same, but the copy is queued for a later try ("turn off backup" only). */
@@ -28,7 +33,7 @@ internal enum class ServerCopy {
         KEPT -> SecuredError(SecuredError.Kind.NOT_ALLOWED, ErrorMapper.SERVER_COPY_KEPT)
         UNREADABLE -> SecuredError(SecuredError.Kind.ENGINE, ErrorMapper.SERVER_COPY_UNREACHABLE)
         FAILED_QUEUED -> SecuredError(SecuredError.Kind.NETWORK, ErrorMapper.SERVER_COPY_NOT_DELETED)
-        NONE, DELETED, FAILED, NOT_CONFIGURED -> null
+        NONE, DELETED, FAILED, KEY_BUSY, NOT_CONFIGURED -> null
     }
 }
 
@@ -36,9 +41,12 @@ internal enum class ServerCopy {
 internal enum class MyLinkRemoval {
     /** There was none (or the engine isn't running, so there is no profile to read it from). */
     NONE,
-    /** Deleted on our relay, and the core confirmed the relay deleted its queue. */
+    /**
+     * Deleted, and proven gone (D8): our relay answers that it has no such link any more; for a link on a relay we don't
+     * run, the core reported its queue deleted.
+     */
     DELETED,
-    /** Not confirmed gone: offline, our relay not answering, refused, or no confirmation in time. Nothing else may be deleted. */
+    /** Not proven gone: offline, our relay not answering, refused, or no proof in time. Nothing else may be deleted. */
     FAILED,
 }
 
@@ -50,6 +58,11 @@ internal enum class OldCopies {
     LEFT_FOR_NOW,
     /** Queued, but this build has no backup server to ask: the deletion goes on, and the result says a copy may stay. */
     LEFT_FOR_GOOD,
+    /**
+     * D5: queued, but the backup's own key failed in a way that may pass, so the current copy (never deleted) can't be told
+     * apart from the old ones: none was tried, and a retry can work.
+     */
+    KEY_BUSY,
 }
 
 /**
@@ -68,8 +81,9 @@ internal enum class OldCopies {
  * 5. everything "Reset Secured" does ([Steps.reset]): ends in NEEDS_PROFILE.
  *
  * A server copy this phone can't delete for a reason the network won't fix (another phone's copy, or the key that
- * names it is gone) doesn't stop the deletion: the phone is wiped and the result says what stayed ([ServerCopy.stayed],
- * the sentences "turn off backup" uses). Pure: the engine supplies the steps, tests supply their own.
+ * names it is gone for good) doesn't stop the deletion: the phone is wiped and the result says what stayed
+ * ([ServerCopy.stayed], the sentences "turn off backup" uses). A Keystore failure that may pass stops it like a network
+ * failure, with its own sentence (D5). Pure: the engine supplies the steps, tests supply their own.
  */
 internal class SecuredDelete(private val steps: Steps) {
 
@@ -92,8 +106,10 @@ internal class SecuredDelete(private val steps: Steps) {
             return done(SecuredError(SecuredError.Kind.NETWORK, ErrorMapper.DELETE_MY_LINK_FAILED))
         }
         val old = steps.removeOldCopies()
-        if (old == OldCopies.LEFT_FOR_NOW) {
-            return done(SecuredError(SecuredError.Kind.NETWORK, ErrorMapper.DELETE_SERVER_COPY_FAILED))
+        when (old) {
+            OldCopies.LEFT_FOR_NOW -> return done(SecuredError(SecuredError.Kind.NETWORK, ErrorMapper.DELETE_SERVER_COPY_FAILED))
+            OldCopies.KEY_BUSY -> return done(ErrorMapper.keystoreBusy())
+            OldCopies.NONE_LEFT, OldCopies.LEFT_FOR_GOOD -> Unit
         }
         var stayed: SecuredError? =
             if (old == OldCopies.LEFT_FOR_GOOD) SecuredError(SecuredError.Kind.ENGINE, ErrorMapper.OLD_COPY_STAYED) else null
@@ -102,6 +118,7 @@ internal class SecuredDelete(private val steps: Steps) {
             when (copy) {
                 ServerCopy.FAILED, ServerCopy.FAILED_QUEUED ->
                     return done(SecuredError(SecuredError.Kind.NETWORK, ErrorMapper.DELETE_SERVER_COPY_FAILED))
+                ServerCopy.KEY_BUSY -> return done(ErrorMapper.keystoreBusy())
                 ServerCopy.NOT_CONFIGURED -> return done(ErrorMapper.notAllowed(ErrorMapper.BACKUP_NOT_CONFIGURED))
                 else -> stayed = copy.stayed() ?: stayed
             }

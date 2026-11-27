@@ -19,7 +19,7 @@ import app.encrogram.core.internal.SecuredLog
 
 /**
  * Keeps the process at foreground priority so the engine's relay connections stay open (the same idea as
- * SimpleX's service), and turns incoming messages into notifications. It starts the engine (idempotent) but never
+ * SimpleX's service), and turns incoming messages and new contact requests (D12) into notifications. It starts the engine (idempotent) but never
  * stops it: the UI may be using it.
  */
 class SecuredService : Service() {
@@ -44,6 +44,25 @@ class SecuredService : Service() {
                 // A throw here would reach the engine's event loop (A10): log the class only and carry on.
                 try {
                     onIncoming(message, e)
+                } catch (t: Throwable) {
+                    SecuredLog.crash(SecuredLog.Ev.BG_NOTIFY_FAILED, t)
+                }
+            }
+
+            override fun onContactRequestReceived(requestId: Long) {
+                try {
+                    val config = SecuredBackground.config ?: return
+                    SecuredNotifier.onContactRequest(applicationContext, config, requestId)
+                } catch (t: Throwable) {
+                    SecuredLog.crash(SecuredLog.Ev.BG_NOTIFY_FAILED, t)
+                }
+            }
+
+            // An answered request (accepted or rejected, here or on the list) leaves the notification.
+            override fun onContactRequestsChanged() {
+                try {
+                    val waiting = e.contactRequests().mapTo(HashSet()) { it.requestId }
+                    SecuredNotifier.onRequestsChanged(applicationContext, SecuredBackground.config, waiting)
                 } catch (t: Throwable) {
                     SecuredLog.crash(SecuredLog.Ev.BG_NOTIFY_FAILED, t)
                 }

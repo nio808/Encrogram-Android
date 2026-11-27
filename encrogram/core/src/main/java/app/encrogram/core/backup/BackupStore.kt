@@ -1,5 +1,6 @@
 package app.encrogram.core.backup
 
+import app.encrogram.core.internal.DbKeyStore
 import app.encrogram.core.internal.SecuredLog
 import java.io.File
 import java.security.MessageDigest
@@ -25,7 +26,11 @@ import java.security.MessageDigest
  */
 internal class BackupStore(private val dir: File, private val box: Box? = null) {
 
-    /** Seals small secrets for the files above. Throws on any failure; messages never contain the data. */
+    /**
+     * Seals small secrets for the files above. Throws on any failure; messages never contain the data. [open] throws
+     * IllegalArgumentException or IllegalStateException when a file never will open (not our format, key gone); other
+     * failures are judged by [DbKeyStore.readLost] (D5).
+     */
     interface Box {
         fun seal(plain: ByteArray): ByteArray
         fun open(sealed: ByteArray): ByteArray
@@ -156,21 +161,36 @@ internal class BackupStore(private val dir: File, private val box: Box? = null) 
         override fun toString(): String = "QueuedDelete(redacted)"
     }
 
+    /**
+     * The delete queue as read now. [busy]: its file is there but the Keystore can't open it just now (D5), so
+     * [entries] is empty without the queue being empty: nothing may be decided from it or written over it.
+     */
+    class DeleteQueue(val entries: List<QueuedDelete>, val busy: Boolean)
+
     @Synchronized
     fun pendingDeletes(): List<String> = pendingDeleteEntries().map { it.id }
 
+    /** The queued entries, or none when the queue can't be read ([deleteQueue] tells a busy Keystore apart). */
+    @Synchronized
+    fun pendingDeleteEntries(): List<QueuedDelete> = deleteQueue().entries
+
     /** Lines are `<id>` or `<id> <tag>` (a tag never holds a line break, [BackupClient.cleanTag]). */
     @Synchronized
-    fun pendingDeleteEntries(): List<QueuedDelete> {
+    fun deleteQueue(): DeleteQueue {
+        val text = when (val opened = openSealed(DELETE_FILE)) {
+            is Opened.Text -> opened.text
+            is Opened.Unreadable -> return DeleteQueue(emptyList(), busy = !opened.forGood)
+            Opened.Absent -> return DeleteQueue(emptyList(), busy = false)
+        }
         val out = LinkedHashMap<String, QueuedDelete>()
-        readSealed(DELETE_FILE)?.split('\n')?.forEach { line ->
+        text.split('\n').forEach { line ->
             val id = line.take(64)
             if (!isBackupId(id)) return@forEach
             val tag = if (line.length > 65 && line[64] == ' ') BackupClient.cleanTag(line.substring(65)) else null
             out.remove(id)
             out[id] = QueuedDelete(id, tag)
         }
-        return out.values.toList()
+        return DeleteQueue(out.values.toList(), busy = false)
     }
 
     /**
@@ -180,13 +200,17 @@ internal class BackupStore(private val dir: File, private val box: Box? = null) 
     @Synchronized
     fun addPendingDelete(id: String, tag: String? = null): Boolean {
         if (!isBackupId(id)) return false
-        val list = pendingDeleteEntries().filter { it.id != id } + QueuedDelete(id, BackupClient.cleanTag(tag))
+        val queue = deleteQueue()
+        if (queue.busy) return false   // never written over while it can't be read
+        val list = queue.entries.filter { it.id != id } + QueuedDelete(id, BackupClient.cleanTag(tag))
         return writeDeletes(list.takeLast(MAX_PENDING_DELETES))
     }
 
     @Synchronized
     fun removePendingDelete(id: String): Boolean {
-        val list = pendingDeleteEntries()
+        val queue = deleteQueue()
+        if (queue.busy) return false
+        val list = queue.entries
         if (list.none { it.id == id }) return true
         return writeDeletes(list.filter { it.id != id })
     }
@@ -317,17 +341,26 @@ internal class BackupStore(private val dir: File, private val box: Box? = null) 
 
     // ---- files ----
 
-    private fun readSealed(name: String): String? {
-        val b = box ?: return null
+    /** A sealed file as read now: absent, its text, or there but unopenable ([forGood]: it never will open, D5). */
+    private sealed class Opened {
+        object Absent : Opened()
+        class Text(val text: String) : Opened()
+        class Unreadable(val forGood: Boolean) : Opened()
+    }
+
+    private fun openSealed(name: String): Opened {
         val f = File(dir, name)
-        if (!f.isFile) return null
+        if (!f.isFile) return Opened.Absent
+        val b = box ?: return Opened.Unreadable(forGood = true)
         return try {
-            String(b.open(f.readBytes()), Charsets.UTF_8)
+            Opened.Text(String(b.open(f.readBytes()), Charsets.UTF_8))
         } catch (e: Exception) {
             SecuredLog.crash(SecuredLog.Ev.BACKUP_IO_FAILED, e)
-            null
+            Opened.Unreadable(forGood = e is IllegalArgumentException || e is IllegalStateException || DbKeyStore.readLost(e))
         }
     }
+
+    private fun readSealed(name: String): String? = (openSealed(name) as? Opened.Text)?.text
 
     private fun writeSealed(name: String, text: String): Boolean {
         val b = box ?: return false
