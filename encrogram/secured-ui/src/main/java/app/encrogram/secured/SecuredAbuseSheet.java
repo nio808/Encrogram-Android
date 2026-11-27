@@ -167,7 +167,7 @@ final class SecuredAbuseSheet {
     }
 
     /** The user's own mail app, with the draft filled in. False when the phone has none (the sheet stays open). */
-    private static boolean launchMail(Activity activity, String mailto) {
+    static boolean launchMail(Activity activity, String mailto) {
         if (activity == null) return false;
         try {
             activity.startActivity(new Intent(Intent.ACTION_SENDTO, Uri.parse(mailto)));

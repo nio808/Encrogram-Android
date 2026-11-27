@@ -32,10 +32,12 @@ import org.telegram.ui.Components.RadialProgressView;
 import org.telegram.ui.LaunchActivity;
 
 import app.encrogram.core.api.LinkCheck;
+import app.encrogram.core.api.NameLookup;
 import app.encrogram.core.api.SecuredEngine;
 import app.encrogram.core.api.SecuredEngineKt;
 import app.encrogram.core.api.SecuredError;
 import app.encrogram.core.api.SecuredInvite;
+import app.encrogram.core.api.SecuredNames;
 import app.encrogram.core.api.SecuredResult;
 
 /**
@@ -266,7 +268,7 @@ final class SecuredSheets {
         box.addView(title(context, R.string.sec_connect_title));
 
         final EditText input = new EditText(context);
-        input.setHint(R.string.sec_connect_hint);
+        input.setHint(namesSuffix(engine) != null ? R.string.secname_connect_hint : R.string.sec_connect_hint);
         input.setHintTextColor(Kit.color(Theme.key_windowBackgroundWhiteGrayText));
         input.setTextColor(Kit.color(Theme.key_windowBackgroundWhiteBlackText));
         input.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
@@ -305,64 +307,17 @@ final class SecuredSheets {
         final BottomSheet sheet = builder.create();
 
         connect.setOnClickListener(v -> {
-            final String link = input.getText().toString().trim();
-            LinkCheck check;
-            try {
-                check = engine.checkLink(link);
-            } catch (Throwable t) {
-                check = null; // fail closed: a throwing check counts as invalid
-            }
-            if (check == null || check instanceof LinkCheck.Malformed) {
-                showError(error, context.getString(R.string.sec_connect_malformed));
-                return;
-            }
-            if (check instanceof LinkCheck.UnapprovedRelay) {
-                showError(error, context.getString(R.string.sec_connect_unapproved, ((LinkCheck.UnapprovedRelay) check).getHost()));
-                return;
-            }
-            error.setVisibility(View.GONE);
-            connect.setEnabled(false);
-            connect.setText(R.string.sec_connecting);
-            final Context appContext = context.getApplicationContext();
-            try {
-            engine.connect(link, result -> {
-                if (!sheet.isShowing()) {
-                    // Sheet closed before the result arrived: never drop a failure silently.
-                    if (result instanceof SecuredResult.Err && appContext != null) {
-                        final SecuredError late = ((SecuredResult.Err) result).getError();
-                        if (late.getKind() == SecuredError.Kind.OWN_LINK) {
-                            Toast.makeText(appContext, late.getMessage(), Toast.LENGTH_LONG).show();
-                            return;
-                        }
-                        Toast.makeText(appContext, appContext.getString(R.string.sec_connect_failed, late.getMessage()), Toast.LENGTH_LONG).show();
-                    }
+            final String typed = input.getText().toString().trim();
+            final String suffix = namesSuffix(engine);
+            switch (SecuredNameInput.pathOf(suffix != null, typed, suffix)) {
+                case BAD_NAME:
+                    showError(error, context.getString(R.string.secname_invalid));
                     return;
-                }
-                if (result instanceof SecuredResult.Ok) {
-                    sheet.dismiss();
-                    Toast.makeText(context, R.string.sec_connect_sent, Toast.LENGTH_LONG).show();
-                } else {
-                    connect.setEnabled(true);
-                    connect.setText(R.string.sec_connect);
-                    final SecuredError e = ((SecuredResult.Err) result).getError();
-                    if (e.getKind() == SecuredError.Kind.OWN_LINK) {
-                        // Our own invite: say so, then go to Saved Messages (notes to yourself).
-                        sheet.dismiss();
-                        Toast.makeText(context, e.getMessage(), Toast.LENGTH_LONG).show();
-                        if (fragment instanceof SecuredDialogsActivity) {
-                            ((SecuredDialogsActivity) fragment).openSavedMessages();
-                        } else {
-                            fragment.presentFragment(new SecuredChatActivity(SecuredEngineKt.SAVED_MESSAGES_CHAT_ID));
-                        }
-                        return;
-                    }
-                    showError(error, context.getString(R.string.sec_connect_failed, e.getMessage()));
-                }
-            });
-            } catch (Throwable t) {
-                connect.setEnabled(true);
-                connect.setText(R.string.sec_connect);
-                showError(error, context.getString(R.string.sec_connect_failed, t.getClass().getSimpleName()));
+                case NAME:
+                    lookUpAndConnect(fragment, engine, sheet, connect, error, typed, SecuredNames.label(typed, suffix));
+                    return;
+                default:
+                    connectWithLink(fragment, engine, sheet, connect, error, typed, null);
             }
         });
         if (Kit.show(fragment, sheet) == null) return false;
@@ -370,6 +325,118 @@ final class SecuredSheets {
             input.requestFocus();
         }
         return true;
+    }
+
+    /** The names suffix when this build has @names, else null: names off means the sheet behaves exactly as before. */
+    private static String namesSuffix(SecuredEngine engine) {
+        try {
+            return engine.namesEnabled() ? engine.namesSuffix() : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** The name path: look the label up on our names host, then hand a found link to the one connect path below. */
+    private static void lookUpAndConnect(BaseFragment fragment, SecuredEngine engine, BottomSheet sheet, TextView connect,
+                                         TextView error, String typed, String label) {
+        final Context context = fragment.getParentActivity();
+        final String shown = SecuredNames.display(label);
+        error.setVisibility(View.GONE);
+        connect.setEnabled(false);
+        connect.setText(context.getString(R.string.secname_looking_up, shown));
+        try {
+            engine.lookUpName(typed, result -> {
+                if (!sheet.isShowing()) return;   // closed meanwhile: a lookup changes nothing, so nothing to report
+                if (result instanceof SecuredResult.Ok) {
+                    final NameLookup found = ((SecuredResult.Ok<NameLookup>) result).getValue();
+                    if (found instanceof NameLookup.Found) {
+                        connectWithLink(fragment, engine, sheet, connect, error, ((NameLookup.Found) found).getLink(), shown);
+                        return;
+                    }
+                    resetConnect(connect);
+                    showError(error, context.getString(R.string.secname_free, shown));
+                } else {
+                    resetConnect(connect);
+                    showError(error, ((SecuredResult.Err) result).getError().getMessage());
+                }
+            });
+        } catch (Throwable t) {
+            resetConnect(connect);
+            showError(error, context.getString(R.string.sec_connect_failed, t.getClass().getSimpleName()));
+        }
+    }
+
+    private static void resetConnect(TextView connect) {
+        connect.setEnabled(true);
+        connect.setText(R.string.sec_connect);
+    }
+
+    /** The one connect path, for a pasted link and for a link a name resolved to. [nameShown] ("@alice") only changes the success toast. */
+    private static void connectWithLink(BaseFragment fragment, SecuredEngine engine, BottomSheet sheet, TextView connect,
+                                        TextView error, String link, String nameShown) {
+        final Context context = fragment.getParentActivity();
+        if (context == null) return;
+        LinkCheck check;
+        try {
+            check = engine.checkLink(link);
+        } catch (Throwable t) {
+            check = null; // fail closed: a throwing check counts as invalid
+        }
+        if (check == null || check instanceof LinkCheck.Malformed) {
+            resetConnect(connect);   // a name's lookup may have disabled it
+            showError(error, context.getString(R.string.sec_connect_malformed));
+            return;
+        }
+        if (check instanceof LinkCheck.UnapprovedRelay) {
+            resetConnect(connect);
+            showError(error, context.getString(R.string.sec_connect_unapproved, ((LinkCheck.UnapprovedRelay) check).getHost()));
+            return;
+        }
+        error.setVisibility(View.GONE);
+        connect.setEnabled(false);
+        connect.setText(R.string.sec_connecting);
+        final Context appContext = context.getApplicationContext();
+        try {
+        engine.connect(link, result -> {
+            if (!sheet.isShowing()) {
+                // Sheet closed before the result arrived: never drop a failure silently.
+                if (result instanceof SecuredResult.Err && appContext != null) {
+                    final SecuredError late = ((SecuredResult.Err) result).getError();
+                    if (late.getKind() == SecuredError.Kind.OWN_LINK) {
+                        Toast.makeText(appContext, late.getMessage(), Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    Toast.makeText(appContext, appContext.getString(R.string.sec_connect_failed, late.getMessage()), Toast.LENGTH_LONG).show();
+                }
+                return;
+            }
+            if (result instanceof SecuredResult.Ok) {
+                sheet.dismiss();
+                Toast.makeText(context, nameShown != null ? context.getString(R.string.secname_request_sent, nameShown)
+                        : context.getString(R.string.sec_connect_sent), Toast.LENGTH_LONG).show();
+            } else {
+                connect.setEnabled(true);
+                connect.setText(R.string.sec_connect);
+                final SecuredError e = ((SecuredResult.Err) result).getError();
+                if (e.getKind() == SecuredError.Kind.OWN_LINK) {
+                    // Our own invite: say so, then go to Saved Messages (notes to yourself).
+                    sheet.dismiss();
+                    Toast.makeText(context, e.getMessage(), Toast.LENGTH_LONG).show();
+                    if (fragment instanceof SecuredDialogsActivity) {
+                        ((SecuredDialogsActivity) fragment).openSavedMessages();
+                    } else {
+                        fragment.presentFragment(new SecuredChatActivity(SecuredEngineKt.SAVED_MESSAGES_CHAT_ID));
+                    }
+                    return;
+                }
+                showError(error, context.getString(R.string.sec_connect_failed, e.getMessage()));
+            }
+        });
+        } catch (Throwable t) {
+            connect.setEnabled(true);
+            connect.setText(R.string.sec_connect);
+            showError(error, context.getString(R.string.sec_connect_failed, t.getClass().getSimpleName()));
+        }
     }
 
     private static void showError(TextView view, String message) {
