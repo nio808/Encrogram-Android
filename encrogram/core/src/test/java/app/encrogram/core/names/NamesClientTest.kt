@@ -129,6 +129,24 @@ class NamesClientTest {
         assertEquals(NamesClient.Result.Failed(NamesClient.Failure.NETWORK), cut.get("alice", sfx))
     }
 
+    @Test
+    fun theHttpsHostRefusesAnythingElseBeforeConnecting() {
+        val read = { _: Int, _: Long, _: InputStream? -> throw AssertionError("connected") }
+        for ((base, file) in listOf(
+            "http://encrogram.nytmanager.com/names/" to "alice.$sfx.json",
+            "https://encrogram.nytmanager.com/names" to "alice.$sfx.json",
+            "https://encrogram.nytmanager.com/names/" to "../alice.json",
+            "https://encrogram.nytmanager.com/names/" to "alice.$sfx.json?x=1",
+        )) {
+            try {
+                HttpsNamesHost(base).get(file, read)
+                throw AssertionError("fetched $base$file")
+            } catch (e: IOException) {
+                assertFalse("never names the address", e.message.orEmpty().contains("nytmanager"))
+            }
+        }
+    }
+
     @Test(expected = IllegalArgumentException::class)
     fun onlyALabelBuildsAPath() {
         NamesClient(object : NamesHost {

@@ -82,6 +82,39 @@ class NameRulesTest {
         assertEquals(Refusal.DAMAGED_LINK, refusal(check("alice.$sfx", "https://encrogram.nytmanager.com/a#${MyLinkSamples.KEY.dropLast(5)}")))
     }
 
+    /**
+     * The record exactly as `infra/scripts/names.sh approve` writes it (`json.dumps(rec, indent=2)` plus a newline, ASCII
+     * escapes, the core's short link with `?p=..&c=..`), through the client's reading and the rules: usable.
+     */
+    @Test
+    fun theRecordNamesShWritesIsUsable() {
+        val written = "{\n  \"name\": \"alice.$sfx\",\n  \"nickname\": \"Alic\\u00e9\",\n  \"website\": \"\",\n  \"location\": \"\",\n" +
+            "  \"simplexContact\": [\n    \"${MyLinkSamples.SHORT_ADDRESS}\"\n  ],\n  \"simplexChannel\": [],\n  \"eth\": null,\n" +
+            "  \"btc\": null,\n  \"xmr\": null,\n  \"dot\": null,\n  \"owner\": \"\",\n  \"resolver\": \"\"\n}\n"
+        val found = NamesClient.answer(200, written.length.toLong(), written.byteInputStream()) as NamesClient.Result.Found
+        val c = NameRules.check(found.record, "alice", sfx, checkLink) as Check.Usable
+        assertEquals(MyLinkSamples.SHORT_ADDRESS, c.link)
+        // infra/names/example.json as it is: read fine, but its example host is not our relay.
+        val example = """{
+  "name": "alice.names.example.com",
+  "nickname": "",
+  "website": "",
+  "location": "",
+  "simplexContact": ["https://chat.example.com/a#EXAMPLEKEYEXAMPLEKEYEXAMPLEKEYEXAMPLEKEYEXA?p=5223&c=EXAMPLEKEYHASH"],
+  "simplexChannel": [],
+  "eth": null,
+  "btc": null,
+  "xmr": null,
+  "dot": null,
+  "owner": "",
+  "resolver": ""
+}
+"""
+        val record = NamesClient.parse(example.toByteArray())!!
+        assertEquals("alice.names.example.com", record.name)
+        assertEquals(Refusal.FOREIGN_LINK, refusal(NameRules.check(record, "alice", sfx, checkLink)))
+    }
+
     @Test
     fun myNameStepsBeforeTheRecord() {
         assertEquals(MyName.NoLink, (NameRules.beforeRecord(hasLink = false, label = "alice") as MyNameStep.Known).state)
