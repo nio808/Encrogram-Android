@@ -35,6 +35,26 @@ class AddressJsonTest {
     // ---- commands (Commands.hs:6786-6787, :7017-7027) ------------------------------------------------------------------
 
     @Test
+    fun onlyAuthFromTheRelayProvesADeletedLinkGone() {
+        val probe = { raw: String -> AddressJson.linkProbe(CoreJson.parseReply(raw)) }
+        val server = "\"serverAddress\":\"smp://fp@encrogram.nytmanager.com:5223\""
+        assertEquals(AddressJson.LinkProbe.GONE, probe("""{"error":{"type":"errorAgent","agentError":{"type":"SMP",$server,"smpErr":{"type":"AUTH"}}}}"""))
+        val plan = { tag: String, inner: String ->
+            """{"result":{"type":"connectionPlan","user":${FakeCore.USER},"connLink":{},"connectionPlan":{"type":"$tag",$inner}}}"""
+        }
+        assertEquals(AddressJson.LinkProbe.STILL_THERE, probe(plan("contactAddress", "\"contactAddressPlan\":{\"type\":\"ok\"}")))
+        assertEquals(AddressJson.LinkProbe.STILL_THERE, probe(plan("contactAddress", "\"contactAddressPlan\":{\"type\":\"ownLink\"}")))
+        for (other in listOf(
+            """{"error":{"type":"errorAgent","agentError":{"type":"SMP",$server,"smpErr":{"type":"QUOTA"}}}}""",
+            """{"error":{"type":"errorAgent","agentError":{"type":"BROKER","brokerErr":{"type":"TIMEOUT"}}}}""",
+            """{"error":{"type":"error","errorType":{"type":"invalidConnReq"}}}""",
+            plan("invitationLink", "\"invitationLinkPlan\":{\"type\":\"ok\"}"),
+            FakeCore.OK,
+            "not json",
+        )) assertEquals(other, AddressJson.LinkProbe.UNKNOWN, probe(other))
+    }
+
+    @Test
     fun queueDeletionIsCleanOnlyWithNoErrorAnywhere() {
         val q = """{"agentConnId":"YWJj","server":"smp://fp@encrogram.nytmanager.com:5223","agentQueueId":"cXVl"}"""
         val err = """{"agentConnId":"YWJj","server":"smp://fp@encrogram.nytmanager.com:5223","agentQueueId":"cXVl","agentError_":{"type":"BROKER","brokerErr":{"type":"NETWORK"}}}"""

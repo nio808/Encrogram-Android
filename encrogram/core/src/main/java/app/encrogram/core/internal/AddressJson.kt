@@ -32,7 +32,8 @@ internal object AddressJson {
      * `agentRcvQueuesDeleted {deletedRcvQueues: [{agentConnId, server, agentQueueId, agentError_?}]}` (Controller.hs:1019,
      * :1038-1043; sent from Subscriber.hs:122-123 when the agent finished deleting queues on their relays): true when
      * every queue in it went with no error. The agent sends nothing for a temporary error it will retry
-     * (Agent.hs:2610-2617), so no event at all means "not yet".
+     * (Agent.hs:2610-2617), so no event at all means "not yet". It doesn't say which address a queue was: the proof for a
+     * link on our relay is the relay's own answer ([linkProbe]).
      */
     fun queuesDeletedCleanly(body: JSONObject): Boolean {
         val qs = body.optJSONArray("deletedRcvQueues") ?: return false
@@ -42,6 +43,34 @@ internal object AddressJson {
             if (q.has("agentError_")) return false
         }
         return true
+    }
+
+    /** What our relay said, asked about the personal link just deleted ([linkProbe]). */
+    enum class LinkProbe {
+        /** AUTH: the relay has no queue for the link any more. */
+        GONE,
+        /** The link's data still came back (a `contactAddress` plan): not deleted yet. */
+        STILL_THERE,
+        /** Anything else (no answer, another error): nothing is proven. */
+        UNKNOWN,
+    }
+
+    /**
+     * D8: the `/_connect plan` reply for our own short link after `/_delete_address`. That delete removes the address row
+     * from this phone at once (Commands.hs APIDeleteMyAddress -> deleteUserAddress), so the plan finds nothing locally
+     * (connectPlan's knownLinkPlans, Commands.hs:4395-4402) and reads the link's data from the relay itself
+     * (getShortLinkConnReq -> the agent's getConnShortLink, simplexmq Agent.hs:1161-1164: LGET, no local copy). The
+     * relay answers AUTH once the queue that holds the data is deleted (seen on the emulator: errorAgent SMP AUTH), the
+     * data while it isn't. A full link's plan is answered from this phone's store and proves nothing: never asked.
+     */
+    fun linkProbe(reply: CoreReply): LinkProbe = when (reply) {
+        is CoreReply.Error ->
+            if (reply.error.type == "errorAgent" && reply.error.detail == "SMP" && reply.error.subDetail == "AUTH") LinkProbe.GONE
+            else LinkProbe.UNKNOWN
+        is CoreReply.Result ->
+            if (reply.type == "connectionPlan" && CoreJson.connectionPlanTag(reply.body).startsWith("contactAddress.")) LinkProbe.STILL_THERE
+            else LinkProbe.UNKNOWN
+        CoreReply.Invalid -> LinkProbe.UNKNOWN
     }
 
     /** `userContactLinkCreated` body -> the new address (its settings are the core's defaults: nothing automatic). */

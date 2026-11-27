@@ -41,9 +41,12 @@ internal enum class ServerCopy {
 internal enum class MyLinkRemoval {
     /** There was none (or the engine isn't running, so there is no profile to read it from). */
     NONE,
-    /** Deleted on our relay, and the core confirmed the relay deleted its queue. */
+    /**
+     * Deleted, and proven gone (D8): our relay answers that it has no such link any more; for a link on a relay we don't
+     * run, the core reported its queue deleted.
+     */
     DELETED,
-    /** Not confirmed gone: offline, our relay not answering, refused, or no confirmation in time. Nothing else may be deleted. */
+    /** Not proven gone: offline, our relay not answering, refused, or no proof in time. Nothing else may be deleted. */
     FAILED,
 }
 
