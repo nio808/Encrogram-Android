@@ -8,7 +8,7 @@
     <string name="secfmt_reported">Reported: %1$s</string>
     <!-- Report reasons (SimpleX's reasons: spam, content, community, profile, other). -->
     <string name="secfmt_reason_spam">Spam</string>
-    <string name="secfmt_reason_content">Inappropriate content</string>
+    <string name="secfmt_reason_content">Illegal content</string>
     <string name="secfmt_reason_community">Breaks the group\'s rules</string>
     <string name="secfmt_reason_profile">Inappropriate profile</string>
     <string name="secfmt_reason_other">Other reason</string>
