@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="secmy_title">My link</string>
+    <string name="secmy_explain">Anyone who has your link can send you a contact request. Nothing is accepted automatically: you choose whom to accept. You can delete the link at any time.</string>
+    <string name="secmy_create">Create my link</string>
+    <string name="secmy_loading">Loading…</string>
+    <string name="secmy_creating">Creating your link…</string>
+    <string name="secmy_header">Your link</string>
+    <string name="secmy_qr_title">Scan to send me a request on Secured</string>
+    <string name="secmy_delete">Delete link</string>
+    <string name="secmy_delete_title">Delete your link?</string>
+    <string name="secmy_delete_text">The link stops working for everyone. People you already chat with stay in your chats.</string>
+    <string name="secmy_delete_confirm">Delete</string>
+    <string name="secmy_failed">Could not complete this: %1$s</string>
+    <string name="secmy_retry">Try again</string>
+
+    <string name="secmy_banner_title">Contact requests (%1$d)</string>
+    <string name="secmy_banner_text">People who opened your link are waiting for you.</string>
+    <string name="secmy_req_title">Contact requests</string>
+    <string name="secmy_req_unverified">Name not verified, %1$s</string>
+    <string name="secmy_req_note">Names are chosen by the sender and are not verified. Nobody is told if you reject a request.</string>
+    <string name="secmy_req_accept">Accept</string>
+    <string name="secmy_req_reject">Reject</string>
+    <string name="secmy_req_failed">Could not complete this: %1$s</string>
+    <string name="secmy_req_noname">someone</string>
+</resources>
