@@ -25,6 +25,8 @@ import app.encrogram.core.api.MemberStatus
 import app.encrogram.core.api.MessageInfo
 import app.encrogram.core.api.MessagePage
 import app.encrogram.core.api.MessageStatus
+import app.encrogram.core.api.MyName
+import app.encrogram.core.api.NameLookup
 import app.encrogram.core.api.PreparedMedia
 import app.encrogram.core.api.RelayConfig
 import app.encrogram.core.api.ReportReason
@@ -36,6 +38,7 @@ import app.encrogram.core.api.SecuredInvite
 import app.encrogram.core.api.SecuredListener
 import app.encrogram.core.api.SecuredMentions
 import app.encrogram.core.api.SecuredMessage
+import app.encrogram.core.api.SecuredNames
 import app.encrogram.core.api.SecuredProfile
 import app.encrogram.core.api.SecuredResult
 import app.encrogram.core.api.VoiceRecording
@@ -66,10 +69,15 @@ import app.encrogram.core.internal.media.prep.MediaPreparer
 import app.encrogram.core.internal.media.prep.android.AndroidImageCodec
 import app.encrogram.core.internal.media.prep.android.AndroidVideoTool
 import app.encrogram.core.internal.media.prep.android.ContentInputOpener
+import app.encrogram.core.names.NameResolver
+import app.encrogram.core.names.NameRules
+import app.encrogram.core.names.NamesWiring
+import app.encrogram.core.names.RequestedNameStore
 import org.json.JSONObject
 import java.io.File
 import java.security.SecureRandom
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
@@ -118,6 +126,8 @@ internal class SimplexSecuredEngine internal constructor(
     private val wake: WakeGuard = WakeGuard.NONE,
     /** D9: the backup's server and the seal of its bookkeeping; tests pass fakes. */
     private val backupWiring: BackupWiring = BackupWiring.PRODUCTION,
+    /** `@names`: the names host and the thread lookups run on; tests pass a fake host. */
+    private val namesWiring: NamesWiring = NamesWiring.PRODUCTION,
     /** The database passphrase ([DbKeyStore.obtain]); throws [DbKeyStore.KeyFailure]. */
     private val databaseKey: (databaseExists: Boolean) -> String,
 ) : SecuredEngine {
@@ -126,7 +136,7 @@ internal class SimplexSecuredEngine internal constructor(
     constructor(appContext: Context, config: RelayConfig) : this(
         appContext, config, JniNativeApi, HandlerMainThread(),
         daemonThread("encrogram-secured-engine"), daemonThread("encrogram-secured-net"), PartialWakeGuard(appContext),
-        BackupWiring.PRODUCTION, { exists -> DbKeyStore(appContext).obtain(exists) },
+        BackupWiring.PRODUCTION, NamesWiring.PRODUCTION, { exists -> DbKeyStore(appContext).obtain(exists) },
     )
 
     private class StartFailure(val error: SecuredError, val logTag: String) : Exception(logTag)
@@ -297,6 +307,12 @@ internal class SimplexSecuredEngine internal constructor(
     private val lastAutoSync = HashMap<RepairKey, Long>()
     /** Connections with a re-check queued for when their sync guard ends (R6.6), so at most one each. */
     private val syncRechecks = HashSet<RepairKey>()
+
+    // ---- @names, route A ([NameResolver]) ----
+    /** Null when this build has no usable names address and suffix: names are off. Lookups need nothing from the core. */
+    private val names: NameResolver? = NameResolver.create(config, namesWiring, ::checkLink)
+    /** The label this phone asked for, next to the databases: engine thread only, wiped with the folder by a reset. */
+    private val requestedName: RequestedNameStore get() = RequestedNameStore(File(dataDir, REQUESTED_NAME_FILE))
 
     // ---- media (docs/media-plan.md §4.5) ----
     /** Native file calls vs. the store's close: every chatCloseStore runs in [CtrlGate.close], each open reopens it. */
@@ -841,6 +857,80 @@ internal class SimplexSecuredEngine internal constructor(
         if (requestId == null || requestSnapshot.any { it.requestId == requestId } || !announcedRequests.add(requestId)) return
         SecuredLog.i(Ev.EVENT, "contact_request_new")
         tellListeners { it.onContactRequestReceived(requestId) }
+    }
+
+    // ---- @names, route A ([NameResolver], research/names.md section 3) ----------------------------------------------
+    //
+    // A name is a public record on our own web host pointing at a personal link on our relay. Lookups are one HTTPS GET
+    // on the names thread ([NamesWiring.thread]), never on the engine or network thread: a lookup never waits behind a
+    // relay command or an upload, and needs nothing from the chat core but the pure [checkLink]. Answers are posted to
+    // the main thread like every other callback.
+
+    override fun namesEnabled(): Boolean = names != null
+
+    override fun namesSuffix(): String? = names?.suffix
+
+    override fun lookUpName(input: String, callback: SecuredCallback<NameLookup>) {
+        val n = names ?: return err(callback, ErrorMapper.namesOff())
+        val label = SecuredNames.label(input, n.suffix) ?: return err(callback, ErrorMapper.nameInvalid())
+        runGuarded(n.thread, callback) {
+            when (val r = n.resolve(label)) {
+                is NameResolver.Resolution.Found -> ok(callback, NameLookup.Found(label, r.link))
+                NameResolver.Resolution.Free -> ok(callback, NameLookup.Free(label))
+                is NameResolver.Resolution.Failed -> err(callback, r.error)
+            }
+        }
+    }
+
+    /**
+     * [MyName] in order ([NameRules]): Off from the config alone; then, on the engine thread with the engine running, the
+     * personal link as stored ([storedLink], local) and the stored label; only with both is the record read, on the names
+     * thread, and compared with the link ([NameRules.afterRecord]). The link stays in locals: never in a field, never logged.
+     */
+    override fun myName(callback: SecuredCallback<MyName>) {
+        val n = names ?: return myNameIs(callback, MyName.Off)
+        post(callback) {
+            if (!ensureRunning(callback)) return@post
+            val stored = storedLink()
+            if (stored == StoredLink.Unreadable) return@post err(callback, ErrorMapper.engine("address"))
+            val label = when (val step = NameRules.beforeRecord(hasLink = stored is StoredLink.Present, label = requestedName.get())) {
+                is NameRules.MyNameStep.Known -> return@post myNameIs(callback, step.state)
+                is NameRules.MyNameStep.ReadRecord -> step.label
+            }
+            // Our relay's short form of the link, or null (no short form, or another relay's): then no record matches it.
+            val myLink = (stored as StoredLink.Present).probe
+            runGuarded(n.thread, callback) {
+                when (val r = n.resolve(label)) {
+                    NameResolver.Resolution.Free -> myNameIs(callback, NameRules.afterRecord(label, myLink, null))
+                    is NameResolver.Resolution.Found -> myNameIs(callback, NameRules.afterRecord(label, myLink, r.link))
+                    is NameResolver.Resolution.Failed -> err(callback, r.error)
+                }
+            }
+        }
+    }
+
+    private fun myNameIs(callback: SecuredCallback<MyName>, state: MyName) {
+        SecuredLog.i(Ev.NAMES, NameRules.logWord(state))
+        ok(callback, state)
+    }
+
+    /**
+     * Local only (in v1 the request itself goes to Encrogram by mail). Engine thread with the engine running, so a call
+     * queued during "Reset Secured" (which holds STARTING) can't write into the next profile's folder. Forgetting (null)
+     * is allowed with names off; storing a label is not.
+     */
+    override fun setRequestedName(label: String?, callback: SecuredCallback<Unit>) {
+        val n = names
+        if (label != null) {
+            if (n == null) return err(callback, ErrorMapper.namesOff())
+            if (SecuredNames.label(label, n.suffix) != label) return err(callback, ErrorMapper.nameInvalid())
+        }
+        post(callback) {
+            if (!ensureRunning(callback)) return@post
+            if (!requestedName.set(label)) return@post err(callback, SecuredError(SecuredError.Kind.STORAGE, ErrorMapper.STORAGE))
+            SecuredLog.i(Ev.NAMES, if (label == null) "requested_forgotten" else "requested_set")
+            ok(callback, Unit)
+        }
     }
 
     override fun sendText(chatId: Long, text: String, callback: SecuredCallback<SecuredMessage>) =
@@ -3159,7 +3249,7 @@ internal class SimplexSecuredEngine internal constructor(
     /** Runs [task] on the phrase thread (Keystore and words; never behind an upload). */
     private fun <T> onPhrase(callback: SecuredCallback<T>, task: () -> Unit) = runGuarded(phraseExecutor, callback, task)
 
-    private fun <T> runGuarded(exec: ExecutorService, callback: SecuredCallback<T>, task: () -> Unit) {
+    private fun <T> runGuarded(exec: Executor, callback: SecuredCallback<T>, task: () -> Unit) {
         exec.execute {
             try {
                 task()
@@ -3564,14 +3654,7 @@ internal class SimplexSecuredEngine internal constructor(
      * relay could still hold the link with the user's name).
      */
     internal fun removeMyLinkForDelete(confirmTimeoutMs: Long = LINK_CONFIRM_TIMEOUT_MS): MyLinkRemoval {
-        val stored = onEngineThread(LINK_STEP_TIMEOUT_MS) {
-            if (state != EngineState.RUNNING || ctrl == 0L) StoredLink.None
-            else when (val r = send(Commands.showMyAddress(userId), expected = NO_ADDRESS)) {
-                is CoreReply.Result -> if (r.type == "userContactLink") StoredLink.Present(ourShortLink(AddressJson.shown(r.body))) else StoredLink.Unreadable
-                is CoreReply.Error -> if (isNoAddress(r.error)) StoredLink.None else StoredLink.Unreadable
-                CoreReply.Invalid -> StoredLink.Unreadable
-            }
-        } ?: StoredLink.Unreadable
+        val stored = onEngineThread(LINK_STEP_TIMEOUT_MS) { storedLink() } ?: StoredLink.Unreadable
         val earlier = when (val p = pendingLinkDelete.read()) {
             PendingLinkDelete.Read.None -> null
             // Still on this phone: its delete was refused last time, and the step below sends it again and proves it.
@@ -3608,14 +3691,28 @@ internal class SimplexSecuredEngine internal constructor(
     }
 
     /**
-     * The personal link as stored, for [removeMyLinkForDelete]. [Present.probe]: its short link, normalized, when that is
-     * on our relay ([ourShortLink]); null for a link with no short form or on a relay we don't run.
+     * The personal link as stored, for [removeMyLinkForDelete] and [myName]. [Present.probe]: its short link, normalized,
+     * when that is on our relay ([ourShortLink]); null for a link with no short form or on a relay we don't run.
      */
     private sealed class StoredLink {
         object None : StoredLink()
         object Unreadable : StoredLink()
-        class Present(val probe: String?) : StoredLink()
+        class Present(val probe: String?) : StoredLink() {
+            override fun toString() = "StoredLink.Present"
+        }
     }
+
+    /**
+     * Engine thread: the personal link as stored. `/_show_address` is a local read that never waits behind a network call,
+     * and it takes the link whatever its host or settings. None while the engine isn't running.
+     */
+    private fun storedLink(): StoredLink =
+        if (state != EngineState.RUNNING || ctrl == 0L) StoredLink.None
+        else when (val r = send(Commands.showMyAddress(userId), expected = NO_ADDRESS)) {
+            is CoreReply.Result -> if (r.type == "userContactLink") StoredLink.Present(ourShortLink(AddressJson.shown(r.body))) else StoredLink.Unreadable
+            is CoreReply.Error -> if (isNoAddress(r.error)) StoredLink.None else StoredLink.Unreadable
+            CoreReply.Invalid -> StoredLink.Unreadable
+        }
 
     /** [address]'s short link when our relay holds it ([LinkChecker]), checked and normalized as [connect] does; else null. */
     private fun ourShortLink(address: CoreAddress?): String? {
@@ -5331,6 +5428,8 @@ internal class SimplexSecuredEngine internal constructor(
         const val TELL_CORE_OFFLINE = true
         /** Local-only archive flags ([ArchiveStore]), next to the databases. */
         const val ARCHIVE_FILE = "archived_chats"
+        /** The `@name` this phone asked for ([RequestedNameStore]), next to the databases. */
+        const val REQUESTED_NAME_FILE = "requested_name"
 
         /** Backup files ([BackupStore], [KeyVault]), next to the databases. */
         const val BACKUP_DIR = "backup"
