@@ -299,6 +299,47 @@ interface SecuredEngine {
      * Contacts aren't told; their chats with you stop working. Telegram's files are never touched. Can't be undone.
      */
     fun deleteSecured(callback: SecuredCallback<Unit>) = notYet(callback)
+
+    // ---- Personal link and contact requests (P14b) ---------------------------------------------------------------
+    // One reusable link on our relay, like a username you can hand out. Anyone who opens it sends you a request; a
+    // request is never accepted automatically (a blocked or deleted contact can't walk straight back in).
+
+    /** Your personal link, or null when you have none. */
+    fun myLink(callback: SecuredCallback<SecuredInvite?>) = notYet(callback)
+
+    /** Makes your personal link on our relay (fails with NOT_ALLOWED when one exists: delete it first). */
+    fun createMyLink(callback: SecuredCallback<SecuredInvite>) = notYet(callback)
+
+    /** Deletes your personal link: it stops working for everyone. Contacts you already have stay. */
+    fun deleteMyLink(callback: SecuredCallback<Unit>) = notYet(callback)
+
+    /** Requests waiting for you, newest first. Cheap. Changes arrive through [SecuredListener.onContactRequestsChanged]. */
+    fun contactRequests(): List<ContactRequest> = emptyList()
+
+    /** Accepts a request: the result is the new 1:1 chat's id (it opens like any new contact). */
+    fun acceptRequest(requestId: Long, callback: SecuredCallback<Long>) = notYet(callback)
+
+    /** Rejects a request quietly: the sender isn't told. */
+    fun rejectRequest(requestId: Long, callback: SecuredCallback<Unit>) = notYet(callback)
+
+    // ---- Message retention (B7) -------------------------------------------------------------------------------
+
+    /** Days after which messages are deleted on this phone (the core's chat item TTL), or null to keep them all. */
+    fun messageRetentionDays(callback: SecuredCallback<Int?>) = notYet(callback)
+
+    /** Sets it for every chat ([days] > 0, or null to keep all). Older messages go at once; this can't be undone. */
+    fun setMessageRetentionDays(days: Int?, callback: SecuredCallback<Unit>) = notYet(callback)
+}
+
+/** Someone opened your personal link. [displayName] and [avatar] are what they chose: unverified, untrusted. */
+data class ContactRequest @JvmOverloads constructor(
+    val requestId: Long,
+    val displayName: String,
+    val receivedAtMs: Long,
+    val avatar: MediaPreview? = null,
+) {
+    /** Ids only: names are user content. */
+    override fun toString() = "ContactRequest($requestId)"
 }
 
 /** Why a message is reported (SimpleX's report reasons; the wire names are spam, content, community, profile, other). */
@@ -414,13 +455,22 @@ private fun <T> notYet(callback: SecuredCallback<T>) =
  * uploads are paused here (they would overwrite it). [SecuredEngine.backupNow] uploads anyway and makes this phone
  * the backup phone again.
  */
-data class BackupState(
+data class BackupState @JvmOverloads constructor(
     val enabled: Boolean = false,
     val lastBackupMs: Long? = null,
     val lastError: String? = null,
     val running: Boolean = false,
     val otherPhone: Boolean = false,
+    /** B7: size of the last backup made (encrypted, as uploaded), or null before the first. */
+    val sizeBytes: Long? = null,
+    /** B7: the largest backup the server takes. The UI warns from about 70 % of it. */
+    val limitBytes: Long = BACKUP_LIMIT_BYTES,
+    /** B7: the last attempt was refused for being over [limitBytes]; the copy on the server is from [lastBackupMs]. */
+    val tooLarge: Boolean = false,
 )
+
+/** B7: the largest backup our server takes (the envelope limit, 20 MB). */
+const val BACKUP_LIMIT_BYTES: Long = 20L * 1024 * 1024
 
 /** What [SecuredEngine.findBackup] found: when that backup was made. */
 data class BackupInfo(val createdAtMs: Long)
@@ -447,6 +497,8 @@ interface SecuredListener {
      * Never sent together with onMessageChanged per step: a cell updates its own progress ring, the list doesn't rebuild.
      */
     fun onMediaProgress(chatId: Long, messageId: Long, transferredBytes: Long, totalBytes: Long) {}
+    /** [SecuredEngine.contactRequests] changed (a new request, or one accepted or rejected). */
+    fun onContactRequestsChanged() {}
 }
 
 fun interface SecuredCallback<T> {
