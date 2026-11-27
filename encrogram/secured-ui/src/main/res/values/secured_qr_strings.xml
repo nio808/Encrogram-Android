@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="secqr_show">Show QR code</string>
+    <string name="secqr_title_invite">Scan to chat on Secured</string>
+    <string name="secqr_title_group">Scan to join this group</string>
+    <string name="secqr_title_channel">Scan to join this channel</string>
+    <string name="secqr_hint">Open Encrogram on the other phone and scan, or share the link instead. A one-time invite works once.</string>
+    <string name="secqr_failed">The QR code could not be made. Share the link instead.</string>
+</resources>

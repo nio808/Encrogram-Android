@@ -77,7 +77,7 @@ final class SecuredSheets {
                 try {
                     if (result instanceof SecuredResult.Ok) {
                         final SecuredInvite invite = ((SecuredResult.Ok<SecuredInvite>) result).getValue();
-                        showInviteLink(context, box, invite.getLink());
+                        showInviteLink(fragment, context, box, invite.getLink());
                         showUnusedInvites(fragment, sheet, engine, context, box, invite);
                     } else {
                         final SecuredError e = ((SecuredResult.Err) result).getError();
@@ -98,7 +98,7 @@ final class SecuredSheets {
                 Kit.color(Theme.key_text_RedBold), false), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 16, 0, 8));
     }
 
-    private static void showInviteLink(Context context, LinearLayout box, String link) {
+    private static void showInviteLink(BaseFragment fragment, Context context, LinearLayout box, String link) {
         final TextView linkView = Kit.text(context, link, 14, Kit.color(Theme.key_windowBackgroundWhiteBlackText), false);
         linkView.setMaxLines(6);
         linkView.setEllipsize(TextUtils.TruncateAt.MIDDLE);
@@ -121,7 +121,11 @@ final class SecuredSheets {
         share.setOnClickListener(v -> share(context, link));
         buttons.addView(copy, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 6, 0));
         buttons.addView(share, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 6, 0, 0, 0));
-        box.addView(buttons, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 16, 0, 4));
+        box.addView(buttons, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 16, 0, 0));
+
+        final TextView qr = Kit.button(context, context.getString(R.string.secqr_show), false);
+        qr.setOnClickListener(v -> SecuredQrSheet.show(fragment, link, context.getString(R.string.secqr_title_invite)));
+        box.addView(qr, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 8, 0, 4));
     }
 
     // ---- unused invites (HT-4) -------------------------------------------------------------------------------------
