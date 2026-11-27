@@ -43,6 +43,7 @@ final class SecuredNameSection {
 
     private SecuredNameState state;   // null until first drawn (then LOADING), and again after reset()
     private String error;
+    private final SecuredGeneration generation = new SecuredGeneration();
 
     SecuredNameSection(BaseFragment fragment, SecuredEngine engine, Supplier<String> link, BooleanSupplier alive, Runnable rerender) {
         this.fragment = fragment;
@@ -68,6 +69,7 @@ final class SecuredNameSection {
 
     /** The link is gone or replaced: forget what was shown; the next draw asks again. */
     void reset() {
+        generation.next();   // an answer still on its way is stale now
         state = null;
         error = null;
     }
@@ -96,7 +98,8 @@ final class SecuredNameSection {
                 if (SecuredAbuseSheet.available()) {
                     content.addView(row(c, rp, R.string.secname_send_again, true, v -> mail(c, SecuredNameMail.Kind.REQUEST, label)));
                 }
-                content.addView(row(c, rp, R.string.secname_cancel_request, false, v -> setRequested(null)));
+                content.addView(row(c, rp, R.string.secname_forget, false, v -> setRequested(null)));
+                content.addView(info(c, rp, c.getString(R.string.secname_forget_note)));
                 break;
             case ACTIVE:
                 content.addView(status(c, c.getString(R.string.secname_active, shown)));
@@ -110,16 +113,20 @@ final class SecuredNameSection {
                 break;
             case ELSEWHERE:
                 content.addView(status(c, c.getString(R.string.secname_elsewhere, shown)));
+                if (SecuredAbuseSheet.available()) {
+                    content.addView(row(c, rp, R.string.secname_ask_again, true, v -> mail(c, SecuredNameMail.Kind.REQUEST, label)));
+                }
                 content.addView(row(c, rp, R.string.secname_forget, false, v -> setRequested(null)));
                 break;
             case CHECK_FAILED:
                 content.addView(status(c, c.getString(R.string.secname_check_failed)));
-                content.addView(row(c, rp, R.string.secmy_retry, false, v -> {
+                content.addView(row(c, rp, R.string.secmy_retry, true, v -> {
                     if (state.view == SecuredNameState.View.CHECK_FAILED) {
                         load();
                         rerender.run();
                     }
                 }));
+                content.addView(row(c, rp, R.string.secname_forget, false, v -> setRequested(null)));
                 break;
             default:
                 break;
@@ -136,9 +143,10 @@ final class SecuredNameSection {
     private void load() {
         error = null;
         state = SecuredNameState.LOADING;
+        final int g = generation.next();
         try {
             engine.myName(result -> AndroidUtilities.runOnUIThread(() -> {
-                if (!alive.getAsBoolean() || state == null || state.view != SecuredNameState.View.LOADING) return;
+                if (!alive.getAsBoolean() || !generation.isCurrent(g) || state == null || state.view != SecuredNameState.View.LOADING) return;
                 state = result instanceof SecuredResult.Ok
                         ? SecuredNameState.of(((SecuredResult.Ok<MyName>) result).getValue())
                         : SecuredNameState.CHECK_FAILED;
@@ -154,10 +162,11 @@ final class SecuredNameSection {
         if (state == null || state.view == SecuredNameState.View.LOADING) return;
         error = null;
         state = SecuredNameState.LOADING;
+        final int g = generation.next();
         rerender.run();
         try {
             engine.setRequestedName(label, result -> AndroidUtilities.runOnUIThread(() -> {
-                if (!alive.getAsBoolean()) return;
+                if (!alive.getAsBoolean() || !generation.isCurrent(g)) return;
                 final String why = result instanceof SecuredResult.Err ? failure(((SecuredResult.Err) result).getError()) : null;
                 load();   // shows what is true now
                 error = why;   // a failure stays under it
