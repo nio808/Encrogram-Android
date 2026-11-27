@@ -6,9 +6,11 @@ import app.encrogram.core.backup.BackupClient
 import app.encrogram.core.backup.BackupServer
 import app.encrogram.core.backup.BackupStore
 import app.encrogram.core.backup.BackupWiring
+import app.encrogram.core.backup.KeyVault
 import app.encrogram.core.internal.FakeCore.Companion.storeError
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -18,8 +20,10 @@ import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * D9: "Delete Secured profile" through the engine with a fake backup server ([BackupWiring]): older server copies a past
- * "turn off backup" queued go first, and a failed delete stops everything with the queue kept for the next try.
+ * "Delete Secured profile" and "turn off backup" through the engine with a fake backup server ([BackupWiring]).
+ * D9: older server copies a past "turn off backup" queued go first, and a failed delete stops everything with the
+ * queue kept for the next try. D5: a backup key the Keystore can't read just now stops both with nothing changed; one
+ * that is gone for good doesn't.
  */
 class BackupDeleteEngineTest {
 
@@ -34,18 +38,31 @@ class BackupDeleteEngineTest {
     /** The engine's backup folder, read through a second store on the same files and box. */
     private val store get() = BackupStore(File(dir, "encrogram-secured/backup"), box)
 
+    private val keysFile get() = File(dir, "encrogram-secured/backup/" + KeyVault.IDS_FILE)
+
     @Before
     fun setUp() {
         SecuredLog.enabled = false
         dir = tmp.newFolder("nobackup")
+    }
+
+    @After
+    fun tearDown() {
+        if (::h.isInitialized) h.close()
+    }
+
+    /** Starts the engine; [keys]: backup is on with these stored id+key bytes (the JVM's Keystore can't open them). */
+    private fun start(keys: ByteArray? = null) {
+        if (keys != null) keysFile.apply { parentFile!!.mkdirs() }.writeBytes(keys)
         h = EngineHarness(dir, backup = BackupWiring({ server }, { box }))
         h.startRunning()
         // No personal link: step 1 has nothing to remove, offline or not.
         h.core.exact("/_show_address 1", storeError("userContactLinkNotFound"))
+        // The start's own retry of queued deletes runs on the backup thread first: wait for it (wrong words answer there).
+        val drained = Answer<app.encrogram.core.api.BackupInfo>()
+        h.engine.findBackup(listOf("x"), drained)
+        h.waitFor("the backup thread") { drained.results.isNotEmpty() }
     }
-
-    @After
-    fun tearDown() = h.close()
 
     private fun deleteProfile(): Answer<Unit> {
         val a = Answer<Unit>()
@@ -57,6 +74,7 @@ class BackupDeleteEngineTest {
 
     @Test
     fun aQueuedOldCopyThatCannotBeDeletedStopsTheDeleteAndStaysQueued() {
+        start()
         assertTrue(store.addPendingDelete(OLD_ID, "\"tag-1\""))
         server.head = BackupClient.Probe.Found("\"tag-1\"")
         server.deleteFailure = BackupClient.HttpFailure(BackupClient.Failure.NETWORK, 0)
@@ -73,6 +91,7 @@ class BackupDeleteEngineTest {
 
     @Test
     fun aQueuedOldCopyThatIsDeletedLetsTheDeleteFinish() {
+        start()
         assertTrue(store.addPendingDelete(OLD_ID, "\"tag-1\""))
         server.head = BackupClient.Probe.Found("\"tag-1\"")
 
@@ -85,6 +104,7 @@ class BackupDeleteEngineTest {
 
     @Test
     fun anOldCopyAnotherPhoneUploadedIsLeftAloneAndTheDeleteGoesOn() {
+        start()
         assertTrue(store.addPendingDelete(OLD_ID, "\"tag-1\""))
         server.head = BackupClient.Probe.Found("\"tag-2\"")
 
@@ -95,8 +115,75 @@ class BackupDeleteEngineTest {
         assertEquals(EngineState.NEEDS_PROFILE, h.engine.state())
     }
 
+    // ---- D5: the backup key ----
+
+    @Test
+    fun aBackupKeyTheKeystoreCannotReadJustNowStopsTheDeleteWithNothingChanged() {
+        start(keys = WELL_FORMED)
+        assertTrue(h.engine.backupState().enabled)
+
+        val error = deleteProfile().error()
+
+        assertEquals(ErrorMapper.keystoreBusy(), error)
+        assertTrue("the server was never asked", server.calls.isEmpty())
+        assertTrue("backup still on", keysFile.isFile)
+        assertEquals(EngineState.RUNNING, h.engine.state())
+        assertTrue(h.core.sent(Commands.STOP_CHAT).isEmpty())
+    }
+
+    @Test
+    fun aBackupKeyGoneForGoodLetsTheDeleteFinishAndSaysACopyMayStay() {
+        start(keys = byteArrayOf(9, 9, 9))
+
+        val error = deleteProfile().error()
+
+        assertEquals(ErrorMapper.SERVER_COPY_UNREACHABLE, error.message)
+        assertTrue(server.calls.isEmpty())
+        assertFalse(keysFile.exists())
+        assertEquals(EngineState.NEEDS_PROFILE, h.engine.state())
+    }
+
+    @Test
+    fun aQueuedOldCopyIsNotTriedWhileTheCurrentKeyCannotBeRead() {
+        start(keys = WELL_FORMED)
+        assertTrue(store.addPendingDelete(OLD_ID, "\"tag-1\""))
+        server.head = BackupClient.Probe.Found("\"tag-1\"")
+
+        assertEquals(ErrorMapper.keystoreBusy(), deleteProfile().error())
+        assertTrue("the current copy can't be told apart: none is touched", server.calls.isEmpty())
+        assertEquals(listOf(OLD_ID), store.pendingDeletes())
+    }
+
+    @Test
+    fun turningBackupOffWithAKeyTheKeystoreCannotReadJustNowChangesNothing() {
+        start(keys = WELL_FORMED)
+        val a = Answer<Unit>()
+        h.engine.disableBackup(a)
+        h.waitFor("the answer") { a.results.isNotEmpty() }
+
+        assertEquals(ErrorMapper.keystoreBusy(), a.error())
+        assertTrue(keysFile.isFile)
+        assertTrue(h.engine.backupState().enabled)
+        assertTrue(store.pendingDeletes().isEmpty())
+    }
+
+    @Test
+    fun turningBackupOffWithAKeyGoneForGoodGoesOnAndSaysACopyMayStay() {
+        start(keys = byteArrayOf(9, 9, 9))
+        val a = Answer<Unit>()
+        h.engine.disableBackup(a)
+        h.waitFor("the answer") { a.results.isNotEmpty() }
+
+        assertEquals(ErrorMapper.SERVER_COPY_UNREACHABLE, a.error().message)
+        assertFalse(keysFile.exists())
+        assertFalse(h.engine.backupState().enabled)
+    }
+
     private companion object {
         val OLD_ID = "ab".repeat(32)
+
+        /** The shape the vault writes: format byte, 12-byte IV, ciphertext with its tag. */
+        val WELL_FORMED = byteArrayOf(1) + ByteArray(12) + ByteArray(80)
     }
 }
 

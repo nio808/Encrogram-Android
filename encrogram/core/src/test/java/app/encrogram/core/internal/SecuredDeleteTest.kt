@@ -126,6 +126,19 @@ class SecuredDeleteTest {
     }
 
     @Test
+    fun aKeystoreFailureThatMayPassDeletesNothing() {
+        // D5: the backup key is there but can't be read just now. Not the network: its own sentence, and a retry can work.
+        val current = Steps(on = true, copy = ServerCopy.KEY_BUSY)
+        val (calls, error) = delete(current)
+        assertEquals("nothing after the server step ran", listOf("old_copies", "server"), current.log)
+        assertEquals(1, calls)
+        assertEquals(ErrorMapper.keystoreBusy(), error)
+        val old = Steps(on = true, old = OldCopies.KEY_BUSY)
+        assertEquals(ErrorMapper.keystoreBusy(), delete(old).second)
+        assertEquals("only the old copies were looked at", listOf("old_copies"), old.log)
+    }
+
+    @Test
     fun anOldCopyNoServerCanReachDoesntStopItButIsSaid() {
         val s = Steps(on = false, old = OldCopies.LEFT_FOR_GOOD)
         val (_, error) = delete(s)
@@ -149,6 +162,6 @@ class SecuredDeleteTest {
         assertEquals(ErrorMapper.SERVER_COPY_KEPT, ServerCopy.KEPT.stayed()!!.message)
         assertEquals(ErrorMapper.SERVER_COPY_UNREACHABLE, ServerCopy.UNREADABLE.stayed()!!.message)
         assertEquals(ErrorMapper.SERVER_COPY_NOT_DELETED, ServerCopy.FAILED_QUEUED.stayed()!!.message)
-        for (c in listOf(ServerCopy.NONE, ServerCopy.DELETED, ServerCopy.FAILED, ServerCopy.NOT_CONFIGURED)) assertNull(c.stayed())
+        for (c in listOf(ServerCopy.NONE, ServerCopy.DELETED, ServerCopy.FAILED, ServerCopy.KEY_BUSY, ServerCopy.NOT_CONFIGURED)) assertNull(c.stayed())
     }
 }

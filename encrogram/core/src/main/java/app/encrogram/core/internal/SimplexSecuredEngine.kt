@@ -1704,6 +1704,8 @@ internal class SimplexSecuredEngine internal constructor(
             ServerCopy.NOT_CONFIGURED -> return@onWorker err(callback, ErrorMapper.notAllowed(ErrorMapper.BACKUP_NOT_CONFIGURED))
             // Nothing could remember the id for a later try: change nothing, so the user can try again.
             ServerCopy.FAILED -> return@onWorker err(callback, SecuredError(SecuredError.Kind.NETWORK, ErrorMapper.SERVER_COPY_KEEP_ON))
+            // D5: the id couldn't be read just now, so nothing could be queued either: change nothing, try again.
+            ServerCopy.KEY_BUSY -> return@onWorker err(callback, ErrorMapper.keystoreBusy())
             else -> Unit
         }
         val notDeleted = copy.stayed()
@@ -1722,9 +1724,10 @@ internal class SimplexSecuredEngine internal constructor(
         val secrets = try {
             vault.loadSecrets()
         } catch (e: KeyVault.Unavailable) {
-            // The id that names the server copy is gone with the key: it can't be deleted from here.
-            SecuredLog.w(Ev.BACKUP_FAILED, "delete_unreadable")
-            return ServerCopy.UNREADABLE
+            // D5: gone for good, the id that names the server copy went with the key: it can't be deleted from here, and
+            // the caller goes on. A failure that may pass changes nothing: the caller stops, and a retry can work.
+            SecuredLog.w(Ev.BACKUP_FAILED, if (e.forGood) "delete_unreadable" else "delete_key_busy")
+            return if (e.forGood) ServerCopy.UNREADABLE else ServerCopy.KEY_BUSY
         }
         if (secrets == null) return ServerCopy.NONE
         val id = secrets.id
@@ -2380,6 +2383,8 @@ internal class SimplexSecuredEngine internal constructor(
         val current = try {
             vault.loadSecrets()
         } catch (e: KeyVault.Unavailable) {
+            // D5: with the key there but unreadable just now, the current copy can't be told apart: try none.
+            if (!e.forGood) return OldCopies.KEY_BUSY
             null
         }
         val currentId = current?.id
