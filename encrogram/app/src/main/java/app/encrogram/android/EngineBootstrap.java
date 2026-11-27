@@ -15,7 +15,8 @@ import app.encrogram.core.api.SecuredEngines;
 /**
  * The one place where the app builds the Secured engine. Reads our relay addresses from BuildConfig
  * (written from encrogram/local.properties) and derives the allowed relay hosts from them. The backup base URL
- * comes from encrogram/secured.properties (SECURED_BACKUP_BASE_URL).
+ * and the @names base URL and suffix come from encrogram/secured.properties (SECURED_BACKUP_BASE_URL,
+ * SECURED_NAMES_BASE_URL, SECURED_NAMES_SUFFIX); empty means null (that feature is off).
  * If the factory in :encrogram-core changes shape, only this class needs adjusting.
  */
 final class EngineBootstrap {
@@ -28,8 +29,15 @@ final class EngineBootstrap {
         final Set<String> hosts = new LinkedHashSet<>();
         for (String s : smp) addHost(hosts, s);
         for (String s : xftp) addHost(hosts, s);
-        final String backupUrl = BuildConfig.SECURED_BACKUP_URL.isEmpty() ? null : BuildConfig.SECURED_BACKUP_URL;
-        return SecuredEngines.create(context.getApplicationContext(), new RelayConfig(smp, xftp, new ArrayList<>(hosts), backupUrl));
+        final String backupUrl = emptyToNull(BuildConfig.SECURED_BACKUP_URL);
+        final String namesUrl = emptyToNull(BuildConfig.SECURED_NAMES_BASE_URL);
+        final String namesSuffix = emptyToNull(BuildConfig.SECURED_NAMES_SUFFIX);
+        return SecuredEngines.create(context.getApplicationContext(),
+                new RelayConfig(smp, xftp, new ArrayList<>(hosts), backupUrl, namesUrl, namesSuffix));
+    }
+
+    private static String emptyToNull(String value) {
+        return value == null || value.isEmpty() ? null : value;
     }
 
     /** smp://fingerprint[:password]@host[:port] and xftp://... : the host after the last '@'. */
