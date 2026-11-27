@@ -4,6 +4,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Rect;
+import android.graphics.Typeface;
 import android.os.Build;
 import android.text.Editable;
 import android.text.InputFilter;
@@ -13,6 +14,7 @@ import android.text.style.ClickableSpan;
 import android.text.style.DynamicDrawableSpan;
 import android.text.style.ImageSpan;
 import android.text.style.ReplacementSpan;
+import android.text.style.TypefaceSpan;
 import android.view.ActionMode;
 import android.view.Menu;
 import android.view.MenuItem;
@@ -20,9 +22,15 @@ import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 
+import org.telegram.messenger.AndroidUtilities;
+import org.telegram.messenger.LocaleController;
+import org.telegram.messenger.R;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.Components.AnimatedEmojiSpan;
 import org.telegram.ui.Components.EditTextCaption;
+import org.telegram.ui.Components.URLSpanReplacement;
+
+import app.encrogram.core.api.FormattedText;
 
 /**
  * The Secured message box. Telegram's EditTextCaption with everything that could reach Telegram's network, file or
@@ -30,13 +38,17 @@ import org.telegram.ui.Components.EditTextCaption;
  * <ul>
  * <li>paste is plain text only (no HTML to custom-emoji conversion);</li>
  * <li>copy and cut are plain text and marked sensitive;</li>
- * <li>selection menus keep only cut, copy, paste, select all, undo, redo (no Share, translate, format, link,
- * process-text);</li>
- * <li>an input filter strips image, animated emoji, link and replacement spans from every input path, including
+ * <li>selection menus keep only cut, copy, paste, select all, undo, redo, plus our own formatting items (bold, italic,
+ * monospace, strikethrough, spoiler, link, regular: the ones SimpleX markdown can carry; no underline, quote or date).
+ * They call Telegram's own make-selected methods, which only set spans. Their link dialog is pure UI;</li>
+ * <li>an input filter strips image, animated emoji, link and replacement spans from every input path (typing, IME,
+ * setText), including
  * Emoji.EmojiSpan: its bitmaps come from EmojiPack (which can fetch emoji packs through Telegram's loaders), so the
  * system font renders emoji instead;</li>
  * <li>the keyboard is told not to learn (IME_FLAG_NO_PERSONALIZED_LEARNING).</li>
  * </ul>
+ * A link span comes only from the menu (Editable.setSpan does not pass the filter) or from {@link #setFormattedText}
+ * (trusted, http or https only). {@link #getMarkdown()} gives the text to send.
  */
 public class SecuredComposerEditText extends EditTextCaption {
 
@@ -48,12 +60,22 @@ public class SecuredComposerEditText extends EditTextCaption {
 
     // ---- input ------------------------------------------------------------------------------------------------
 
-    private static boolean isRemote(Object span) {
+    private boolean trustedLinks;
+
+    private boolean isRemote(Object span) {
+        if (trustedLinks && span instanceof URLSpanReplacement
+                && SecuredMarkdownWriter.isHttpUrl(((URLSpanReplacement) span).getURL())) {
+            return false;
+        }
+        return isRemoteSpan(span);
+    }
+
+    private static boolean isRemoteSpan(Object span) {
         return span instanceof AnimatedEmojiSpan || span instanceof ImageSpan || span instanceof DynamicDrawableSpan
                 || span instanceof ReplacementSpan || span instanceof ClickableSpan;
     }
 
-    private static final class SpanStripFilter implements InputFilter {
+    private final class SpanStripFilter implements InputFilter {
         @Override
         public CharSequence filter(CharSequence source, int start, int end, Spanned dest, int dstart, int dend) {
             if (!(source instanceof Spanned)) return null;
@@ -134,8 +156,13 @@ public class SecuredComposerEditText extends EditTextCaption {
 
     // ---- selection and insertion menus --------------------------------------------------------------------------
 
+    private static boolean isFormatting(int id) {
+        return id == R.id.menu_bold || id == R.id.menu_italic || id == R.id.menu_mono || id == R.id.menu_strike
+                || id == R.id.menu_spoiler || id == R.id.menu_link || id == R.id.menu_regular;
+    }
+
     private static boolean allowed(int id) {
-        return id == android.R.id.cut || id == android.R.id.copy || id == android.R.id.paste
+        return isFormatting(id) || id == android.R.id.cut || id == android.R.id.copy || id == android.R.id.paste
                 || id == android.R.id.pasteAsPlainText || id == android.R.id.selectAll
                 || id == android.R.id.undo || id == android.R.id.redo;
     }
@@ -147,7 +174,31 @@ public class SecuredComposerEditText extends EditTextCaption {
         }
     }
 
-    private static ActionMode.Callback restrict(final ActionMode.Callback inner) {
+    private static CharSequence styled(int resId, Object span) {
+        final SpannableStringBuilder b = new SpannableStringBuilder(LocaleController.getString(resId));
+        if (span != null) b.setSpan(span, 0, b.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return b;
+    }
+
+    /** Telegram's formatting items (same ids and titles as its own message box), cut to what SimpleX markdown carries. */
+    private void addFormatting(Menu menu) {
+        if (menu.findItem(R.id.menu_bold) != null || getSelectionStart() == getSelectionEnd()) return;
+        int order = 6;
+        final int g = R.id.menu_groupbolditalic;
+        menu.add(g, R.id.menu_spoiler, order++, LocaleController.getString(R.string.Spoiler));
+        menu.add(g, R.id.menu_bold, order++, styled(R.string.Bold, new TypefaceSpan(AndroidUtilities.bold())));
+        menu.add(g, R.id.menu_italic, order++,
+                styled(R.string.Italic, new TypefaceSpan(AndroidUtilities.getTypeface("fonts/ritalic.ttf"))));
+        menu.add(g, R.id.menu_mono, order++, styled(R.string.Mono, new TypefaceSpan(Typeface.MONOSPACE)));
+        final org.telegram.ui.Components.TextStyleSpan.TextStyleRun run = new org.telegram.ui.Components.TextStyleSpan.TextStyleRun();
+        run.flags |= org.telegram.ui.Components.TextStyleSpan.FLAG_STYLE_STRIKE;
+        menu.add(g, R.id.menu_strike, order++,
+                styled(R.string.Strike, new org.telegram.ui.Components.TextStyleSpan(run)));
+        menu.add(g, R.id.menu_link, order++, LocaleController.getString(R.string.CreateLink));
+        menu.add(g, R.id.menu_regular, order, LocaleController.getString(R.string.Regular));
+    }
+
+    private ActionMode.Callback restrict(final ActionMode.Callback inner) {
         if (inner == null) return null;
         if (Build.VERSION.SDK_INT >= 23) {
             return new ActionMode.Callback2() {
@@ -155,6 +206,7 @@ public class SecuredComposerEditText extends EditTextCaption {
                 public boolean onCreateActionMode(ActionMode mode, Menu menu) {
                     final boolean r = inner.onCreateActionMode(mode, menu);
                     prune(menu);
+                    addFormatting(menu);
                     return r;
                 }
 
@@ -162,6 +214,7 @@ public class SecuredComposerEditText extends EditTextCaption {
                 public boolean onPrepareActionMode(ActionMode mode, Menu menu) {
                     final boolean r = inner.onPrepareActionMode(mode, menu);
                     prune(menu);
+                    addFormatting(menu);
                     return r;
                 }
 
@@ -190,6 +243,7 @@ public class SecuredComposerEditText extends EditTextCaption {
             public boolean onCreateActionMode(ActionMode mode, Menu menu) {
                 final boolean r = inner.onCreateActionMode(mode, menu);
                 prune(menu);
+                addFormatting(menu);
                 return r;
             }
 
@@ -197,6 +251,7 @@ public class SecuredComposerEditText extends EditTextCaption {
             public boolean onPrepareActionMode(ActionMode mode, Menu menu) {
                 final boolean r = inner.onPrepareActionMode(mode, menu);
                 prune(menu);
+                addFormatting(menu);
                 return r;
             }
 
@@ -210,6 +265,46 @@ public class SecuredComposerEditText extends EditTextCaption {
                 inner.onDestroyActionMode(mode);
             }
         };
+    }
+
+    /** Only our seven formatting items (also from accessibility actions): underline, quote, date and translate do nothing. */
+    @Override
+    public boolean performMenuAction(int itemId) {
+        if (itemId == R.id.menu_underline || itemId == R.id.menu_quote || itemId == R.id.menu_date
+                || itemId == R.id.menu_translate) {
+            return true;
+        }
+        return super.performMenuAction(itemId);
+    }
+
+    /** Link dialog result: http or https only; a bare "example.com" becomes https. Anything else gets an empty address, which the writer drops. */
+    @Override
+    protected URLSpanReplacement createUrlSpan(String url) {
+        String u = url == null ? "" : url.trim();
+        if (!u.isEmpty() && !u.matches("(?i)^[a-z][a-z0-9+.-]*:.*")) u = "https://" + u;
+        final String ok = SecuredMarkdownWriter.normalizeUrl(u);
+        return super.createUrlSpan(ok == null ? "" : ok);
+    }
+
+    // ---- formatted text -------------------------------------------------------------------------------------------
+
+    /** The text to send as SimpleX markdown (trim it first if the caller trims). */
+    public String getMarkdown() {
+        final Editable e = getText();
+        return e == null ? "" : SecuredMarkdownWriter.toMarkdown(e);
+    }
+
+    /** Fills the box with a message being edited; links from our own parsed text are kept, others stay stripped. */
+    public void setFormattedText(FormattedText ft) {
+        trustedLinks = true;
+        try {
+            setText(SecuredMarkdownWriter.toSpannable(ft));
+        } finally {
+            trustedLinks = false;
+        }
+        final Editable e = getText();
+        if (e != null) setSelection(e.length());
+        invalidateSpoilers();
     }
 
     @Override
