@@ -8,6 +8,7 @@ import app.encrogram.core.api.MemberStatus
 import app.encrogram.core.api.MessageStatus
 import app.encrogram.core.api.MessageVersion
 import app.encrogram.core.api.ReactionCount
+import app.encrogram.core.api.ReportReason
 import app.encrogram.core.api.SAVED_MESSAGES_CHAT_ID
 import app.encrogram.core.api.SECURED_REACTIONS
 import app.encrogram.core.api.isGroupChatId
@@ -157,6 +158,16 @@ internal data class CoreItem(
     val mentions: Map<String, Long> = emptyMap(),
     /** meta.userMention: someone else's group message that mentions us or replies to one of our messages (Messages.hs:521). */
     val mentionsMe: Boolean = false,
+    /**
+     * A live member report (MCReport, [SafetyJson.reportOf]): [text] is the reporter's comment only, [quote] the reported
+     * message. Never unread (it sits in a support scope `/_read chat` doesn't touch). Shown to moderators and up only.
+     */
+    val report: ReportReason? = null,
+    /**
+     * Groups: sent by a member blocked by us or by an admin ([SafetyJson.blockOf]). [text], [quote], [file], reactions
+     * and mentions are then always empty, and it is never unread.
+     */
+    val blockedSender: Boolean = false,
 ) {
     /** In a group chat ([GROUP_CHAT_ID_BASE] + groupId). */
     val group: Boolean get() = isGroupChatId(chatId)
@@ -253,6 +264,12 @@ internal data class CoreMember(
     val pending: Boolean = false,
     /** memberProfile.image ([Avatars]): untrusted, never logged. */
     val avatar: MediaPreview? = null,
+    /** memberSettings.showMessages is false: we hid their messages on this phone ([SafetyJson.blockedByMe]). */
+    val blockedByMe: Boolean = false,
+    /** blockedByAdmin: a moderator hid their messages for everyone. */
+    val blockedByAdmin: Boolean = false,
+    /** memberSettings as the core sent it (`{"showMessages":true}`), for [SafetyJson.memberSettingsUpdate]; no user content. */
+    val settingsJson: String? = null,
 )
 
 /**
@@ -355,6 +372,10 @@ internal object CoreJson {
         "reaction already added" to "reactionAlreadyAdded",
         "reaction already removed" to "reactionAlreadyRemoved",
         "too many reactions" to "tooManyReactions",
+        // APIBlockMembersForAll (Commands.hs:2969, :2974) and a report with no moderator to receive it (Internal.hs:1825).
+        "can't block/unblock self" to "blockSelf",
+        "can't block/unblock members pending approval" to "blockPending",
+        "no admins support this message" to "noReportRecipients",
     )
 
     private fun commandErrorTag(errorType: JSONObject?): String? =
@@ -623,7 +644,8 @@ internal object CoreJson {
     fun parseAChatItem(aChatItem: JSONObject?): CoreItem? {
         if (aChatItem == null) return null
         val info = aChatItem.optJSONObject("chatInfo")
-        val chatId = chatIdOf(info) ?: return null
+        // A member report lives in the reporter's support scope, which is otherwise never shown ([SafetyJson.scopedReportChatId]).
+        val chatId = chatIdOf(info) ?: SafetyJson.scopedReportChatId(info, aChatItem.optJSONObject("chatItem")) ?: return null
         val group = groupInfoOf(info)
         return parseChatItem(chatId, aChatItem.optJSONObject("chatItem"), peerNameOf(info), joinedByLink(group), joinedAtMs(group))
     }
@@ -717,8 +739,11 @@ internal object CoreJson {
             tagOf(meta.opt("itemDeleted")) == "moderated"
         // sndDeleted/rcvDeleted: legacy deleted items (before meta.itemDeleted existed). Shown as deleted messages.
         val legacyDeleted = contentType == "sndDeleted" || contentType == "rcvDeleted"
-        val isMessage = !moderated && (contentType == "sndMsgContent" || contentType == "rcvMsgContent" || legacyDeleted)
-        val deleted = moderated || legacyDeleted || present(meta, "itemDeleted")
+        // A blocked member's message (P11): a collapsed row, never its text; an admin's placeholder is a row too.
+        val block = if (group && dir == "groupRcv") SafetyJson.blockOf(meta, contentType, senderJson) else null
+        val blocked = block?.hidden == true
+        val isMessage = !moderated && (contentType == "sndMsgContent" || contentType == "rcvMsgContent" || legacyDeleted || block?.placeholder == true)
+        val deleted = moderated || legacyDeleted || (present(meta, "itemDeleted") && block?.marked != true)
         val event = if (moderated) GroupEvent(GroupEvent.Kind.DELETED_BY_ADMIN, sender?.displayName) else serviceEvent(content, contentType, sender, senderJson, joinedByLink, peerName)
         val rcvEventTag = if (contentType == "rcvGroupEvent") tagOf(content?.opt("rcvGroupEvent")) else null
         val linkJoinOf = if (rcvEventTag == "invitedViaGroupLink") sender?.memberId else null
@@ -730,8 +755,11 @@ internal object CoreJson {
         // Media content takes its caption from msgContent.text alone: meta.itemText holds names such as
         // "voice message 0:12" that would otherwise show up as a caption (Protocol.hs:787-790).
         val msgType = tagOf(msgContent)
-        val mediaMsg = !deleted && isMessage && MediaJson.isMediaType(msgType)
-        val text = if (deleted || !isMessage) "" else if (mediaMsg) msgText else msgText.ifEmpty { meta.str("itemText").orEmpty() }
+        val mediaMsg = !deleted && !blocked && isMessage && MediaJson.isMediaType(msgType)
+        // A report's text is its comment alone: meta.itemText reads "report spam: ..." (Protocol.hs:792-795).
+        val report = if (isMessage && !deleted) SafetyJson.reportOf(msgContent) else null
+        val hidden = deleted || blocked
+        val text = if (hidden || !isMessage) "" else if (mediaMsg || report != null) msgText else msgText.ifEmpty { meta.str("itemText").orEmpty() }
         val file = if (mediaMsg) MediaJson.parseFile(item.optJSONObject("file"), msgContent) else null
         val status = meta.optJSONObject("itemStatus")
         val statusTag = tagOf(status)
@@ -751,16 +779,16 @@ internal object CoreJson {
             statusTag = statusTag,
             status = if (local) MessageStatus.DELIVERED else
                 FileStatusMapper.cappedStatus(StatusMapper.map(statusTag, outgoing, status?.str("sndProgress"), group), file, outgoing),
-            unread = !local && !outgoing && statusTag == "rcvNew" && !history,
+            unread = !local && !outgoing && statusTag == "rcvNew" && !history && !blocked && report == null,
             msgContentType = tagOf(msgContent),
-            quote = if (deleted) null else parseQuote(item.optJSONObject("quotedItem")),
+            quote = if (hidden) null else parseQuote(item.optJSONObject("quotedItem")),
             edited = meta.optBoolean("itemEdited", false),
             deleted = deleted,
-            editable = !deleted && meta.optBoolean("editable", false),
-            deletable = !deleted && meta.optBoolean("deletable", false),
+            editable = !hidden && meta.optBoolean("editable", false),
+            deletable = !hidden && meta.optBoolean("deletable", false),
             shared = meta.str("itemSharedMsgId") != null,
             forwarded = present(meta, "itemForwarded"),
-            reactions = if (deleted || local || !isMessage) emptyList() else parseReactions(item),
+            reactions = if (hidden || local || !isMessage) emptyList() else parseReactions(item),
             expiresAtMs = expiresAt,
             local = local,
             sender = sender,
@@ -773,8 +801,10 @@ internal object CoreJson {
             durationSeconds = if (mediaMsg && (msgType == "video" || msgType == "voice")) MediaJson.duration(msgContent) else null,
             relayed = relayed,
             history = history,
-            mentions = if (group && isMessage && !deleted) parseMentions(item.optJSONObject("mentions")) else emptyMap(),
-            mentionsMe = group && isMessage && !outgoing && !deleted && meta.optBoolean("userMention", false),
+            mentions = if (group && isMessage && !hidden) parseMentions(item.optJSONObject("mentions")) else emptyMap(),
+            mentionsMe = group && isMessage && !outgoing && !hidden && meta.optBoolean("userMention", false),
+            report = report,
+            blockedSender = blocked,
         )
     }
 
@@ -1070,6 +1100,9 @@ internal object CoreJson {
             active = statusWord == "connected" || statusWord == "complete",
             pending = statusWord == "pending_approval" || statusWord == "pending_review",
             avatar = memberAvatar(m),
+            blockedByMe = SafetyJson.blockedByMe(m),
+            blockedByAdmin = SafetyJson.blockedByAdmin(m),
+            settingsJson = m.optJSONObject("memberSettings")?.toString(),
         )
     }
 

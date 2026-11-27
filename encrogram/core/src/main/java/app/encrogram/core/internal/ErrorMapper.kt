@@ -62,6 +62,25 @@ internal object ErrorMapper {
     const val ONLY_OWNERS_PHOTO = "Only the group's owner can change its photo."
     const val ONLY_OWNERS_TIMER = "Only the group's owner can change disappearing messages."
 
+    // ---- member block and reports (product v1, P11) ----
+    const val BLOCK_SELF = "You can't block yourself."
+    /** The core's own rule for "block for me" (CECantBlockMemberForSelf, Commands.hs:2041): moderators block for everyone. */
+    const val BLOCK_FOR_ME_MODERATORS = "Admins and moderators can't hide a member just for themselves. Block them for everyone instead."
+    const val ONLY_MODERATORS_BLOCK = "Only admins and moderators can block a member for everyone, and never someone with a higher role."
+    const val REPORT_GROUPS_ONLY = "Only messages in groups can be reported."
+    const val REPORT_OWN = "You can't report your own message."
+    const val REPORT_CANT = "This message can't be reported."
+    const val REPORT_COMMENT_LENGTH = "Report comments can be up to ${InputRules.MAX_REPORT_COMMENT_CHARS} characters."
+    const val REPORT_COMMENT_TOO_LONG = "This comment is too long for this message. Shorten it."
+    /** "no admins support this message" (Internal.hs:1825): no current moderator, admin or owner can receive it. */
+    const val REPORT_NO_RECIPIENTS = "This group has no admins or moderators who can receive reports right now."
+    const val CANT_FORWARD = "This message can't be forwarded."
+
+    // ---- "Delete Secured profile" (product v1, P11) ----
+    /** The server copy couldn't be deleted: nothing else was deleted either. */
+    const val DELETE_SERVER_COPY_FAILED =
+        "Couldn't delete your account's saved data from Encrogram's server, so nothing was deleted. Check your internet connection and try again."
+
     // ---- the database key lost, and "Reset Secured" (b3) ----
     const val KEY_LOST = "Secured's key on this phone can't be read, so its data can't be opened. If restarting the phone doesn't help, " +
         "reset Secured to start again. If you saved your 12 words, they bring your account back."
@@ -163,8 +182,15 @@ internal object ErrorMapper {
                 "groupDuplicateMember", "groupDuplicateMemberId" -> return notAllowed(ALREADY_MEMBER)
                 "groupCantResendInvitation" -> return SecuredError(Kind.ENGINE, INVITATION_GONE)
                 "contactIncognitoCantInvite", "groupIncognitoCantInvite" -> return notAllowed(GROUP_ROLE)
-                // throwCmdError: "reaction already added/removed", "too many reactions", "no shared item ID".
-                "commandError" -> if (op == Op.REACT) return notAllowed(CANT_REACT)
+                "cantBlockMemberForSelf" -> return notAllowed(BLOCK_FOR_ME_MODERATORS)
+                // throwCmdError: "reaction already added/removed", "too many reactions", "no shared item ID"; member
+                // block and reports (CoreJson.COMMAND_ERROR_TAGS).
+                "commandError" -> when (e.subDetail) {
+                    "blockSelf" -> return notAllowed(BLOCK_SELF)
+                    "blockPending" -> return notAllowed(MEMBER_PENDING)
+                    "noReportRecipients" -> return notAllowed(REPORT_NO_RECIPIENTS)
+                    else -> if (op == Op.REACT) return notAllowed(CANT_REACT)
+                }
                 // Files (ChatErrorType, Controller.hs:1479-1494). Tags only: CEFileNotApproved carries the unknown
                 // servers' addresses, CEFileWrite and CEFileSize a path. fileAlreadyReceiving and fileCancel are
                 // answers, not failures: the transport turns them into success before they get here.

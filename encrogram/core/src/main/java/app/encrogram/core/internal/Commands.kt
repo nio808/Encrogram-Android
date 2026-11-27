@@ -1,6 +1,7 @@
 package app.encrogram.core.internal
 
 import app.encrogram.core.api.MemberRole
+import app.encrogram.core.api.ReportReason
 import app.encrogram.core.api.SecuredMentions
 import org.json.JSONArray
 import org.json.JSONObject
@@ -154,17 +155,21 @@ internal object Commands {
         aroundId: Long? = null,
         search: String? = null,
     ): String {
+        val cmd = "/_get chat $chat ${pagination(count, beforeId, afterId, aroundId)}"
+        if (search == null) return cmd
+        require(search.isNotEmpty() && search == InputRules.searchQuery(search)) { "search must be sanitised first" }
+        return "$cmd search=$search"
+    }
+
+    /** ChatPagination (chatPaginationP, Commands.hs:5797-5802): one cursor at most. */
+    private fun pagination(count: Int, beforeId: Long?, afterId: Long?, aroundId: Long?): String {
         require(listOfNotNull(beforeId, afterId, aroundId).size <= 1) { "one cursor at most" }
-        val pagination = when {
+        return when {
             beforeId != null -> "before=$beforeId count=$count"
             afterId != null -> "after=$afterId count=$count"
             aroundId != null -> "around=$aroundId count=$count"
             else -> "count=$count"
         }
-        val cmd = "/_get chat $chat $pagination"
-        if (search == null) return cmd
-        require(search.isNotEmpty() && search == InputRules.searchQuery(search)) { "search must be sanitised first" }
-        return "$cmd search=$search"
     }
 
     /**
@@ -479,6 +484,54 @@ internal object Commands {
         require(shortLink == null || (shortLink.isNotEmpty() && shortLink.all { it.code in 0x21..0x7E })) { "link must be checked first" }
         return "/_connect $userId $fullLink" + if (shortLink != null) " $shortLink" else ""
     }
+
+    // ---- Safety: member block and reports (product v1, P11). Sources: reference/simplex-chat at 7.0.0.12. ----------
+
+    /**
+     * APISetMemberSettings (`/_member settings #<groupId> <groupMemberId> <GroupMemberSettings json>`, Commands.hs:5556;
+     * handler :1879-1885) -> `cmdOk`. Local only: nothing is sent, the member isn't told. With showMessages false their
+     * new messages are stored marked blocked (itemDeleted {type: blocked}, Subscriber.hs:2478-2485). The core checks no
+     * role here (only the name-based `/block #g @m` refuses moderators, :2037-2044): [GroupRules.blockForMeRefusal] does.
+     * [settings] is the WHOLE GroupMemberSettings (Types.hs:1283-1286): build it with [SafetyJson.memberSettingsUpdate].
+     */
+    fun setMemberSettings(groupId: Long, groupMemberId: Long, settings: JSONObject): String {
+        require(groupMemberId > 0) { "member id" }
+        return "/_member settings ${ChatRef.group(groupId)} $groupMemberId " + asciiJson(settings.toString())
+    }
+
+    /**
+     * APIBlockMembersForAll (`/_block #<groupId> <groupMemberIds> blocked=on|off`, Commands.hs:5513; handler
+     * :2965-3011) -> `membersBlockedForAllUser` (Controller.hs:882). Sends x.grp.mem.restrict to every current member
+     * and adds a "blocked" service row. Moderator or higher, and at least the member's role (:2975); never ourselves
+     * (:2969) or a member pending approval (:2974). One member at a time; check [GroupRules.blockForAllRefusal] first.
+     */
+    fun blockForAll(groupId: Long, groupMemberId: Long, blocked: Boolean): String {
+        require(groupMemberId > 0) { "member id" }
+        return "/_block ${ChatRef.group(groupId)} $groupMemberId blocked=${if (blocked) "on" else "off"}"
+    }
+
+    /**
+     * APIReportMessage (`/_report #<groupId> <itemId> reason=<reason>[ <text>]`, Commands.hs:5460; handler :745-750)
+     * -> `newChatItems` (the report, in our own support scope). The report is an MCReport (Protocol.hs:763) quoting the
+     * reported item, sent only to the group's moderators, admins and owners (GCSMemberSupport Nothing,
+     * Internal.hs:1822-1826). Reasons: ReportReason's strEncode (Protocol.hs:311-326). The comment is `textP`
+     * (Commands.hs:5898): plain text to the end of the line, not JSON, so it must come from [InputRules.reportComment].
+     */
+    fun report(groupId: Long, itemId: Long, reason: ReportReason, comment: String): String {
+        require(itemId > 0) { "item id" }
+        require(comment == InputRules.reportComment(comment)) { "comment must be sanitised first" }
+        val cmd = "/_report ${ChatRef.group(groupId)} $itemId reason=${SafetyJson.reasonWord(reason)}"
+        return if (comment.isEmpty()) cmd else "$cmd $comment"
+    }
+
+    /**
+     * APIGetChat with `content=report` (Commands.hs:5449) -> `apiChat`: a group's report items in every scope (the
+     * query has no scope condition, Store/Messages.hs:1542-1547), same pagination as [getChat]; a cursor may be any
+     * item of the group (getGroupChatItem, :3072). Reports live in the reporters' support scopes (Internal.hs:1864-1867),
+     * so the main chat never holds them; moderators get them merged in ([ReportRows.merge]).
+     */
+    fun getReports(groupId: Long, count: Int, beforeId: Long? = null, afterId: Long? = null, aroundId: Long? = null): String =
+        "/_get chat ${ChatRef.group(groupId)} content=report ${pagination(count, beforeId, afterId, aroundId)}"
 
     /** Role words of the core's memberRole parser (Commands.hs:5914-5921). */
     const val ROLE_MEMBER = "member"
