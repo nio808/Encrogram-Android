@@ -42,15 +42,19 @@ final class SecuredTermsSheet {
         }
     }
 
-    /** Runs [onAccepted] at once when the terms were agreed before, else after "Agree". "Not now" does nothing. */
-    static void ensureAccepted(BaseFragment fragment, Runnable onAccepted) {
+    /**
+     * Runs [onAccepted] at once when the terms were agreed before, else after "Agree". "Not now" does nothing.
+     * Returns false only when nothing ran and no sheet showed (no activity, or a screen transition), so a caller holding
+     * something to do (a pending link) can keep it for later.
+     */
+    static boolean ensureAccepted(BaseFragment fragment, Runnable onAccepted) {
         final Context c = fragment != null ? fragment.getParentActivity() : null;
-        if (c == null) return;
+        if (c == null) return false;
         if (isAccepted(c)) {
             onAccepted.run();
-            return;
+            return true;
         }
-        show(fragment, c, onAccepted);
+        return show(fragment, c, onAccepted);
     }
 
     /** Settings: the same text with a Close button. */
@@ -59,7 +63,7 @@ final class SecuredTermsSheet {
         if (c != null) show(fragment, c, null);
     }
 
-    private static void show(BaseFragment fragment, Context c, Runnable onAccepted) {
+    private static boolean show(BaseFragment fragment, Context c, Runnable onAccepted) {
         final LinearLayout box = new LinearLayout(c);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(20), dp(20), dp(20), dp(16));
@@ -95,6 +99,6 @@ final class SecuredTermsSheet {
             close.setOnClickListener(v -> sheet.dismiss());
             box.addView(close, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 20, 0, 0));
         }
-        Kit.show(fragment, sheet);
+        return Kit.show(fragment, sheet) != null;
     }
 }

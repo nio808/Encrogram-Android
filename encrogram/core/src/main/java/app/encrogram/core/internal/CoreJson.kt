@@ -286,6 +286,11 @@ internal data class CoreQuote(
     val sharedMsgId: String? = null,
     /** The quoted message's content type tag (text, image, video, voice, file, link...), when known. */
     val msgContentType: String? = null,
+    /**
+     * [text] as it shows (markers removed, link titles shown, secrets hidden, P8). [text] stays the raw markdown, which
+     * [GroupRules.markOwnHistory] compares with what we sent.
+     */
+    val shownText: String = text,
 )
 
 /** One entry of chatItemsDeleted: [replacement] is the item as it is now when it was only marked deleted. */
@@ -1198,7 +1203,7 @@ internal object CoreJson {
         // A quote shows its text as the core read it (markers removed, link titles shown, secrets hidden, P8): one plain line.
         val raw = content?.str("text").orEmpty()
         val shown = if (raw.isEmpty()) raw else FormattedTextParser.parse(q.optJSONArray("formattedText"), raw)?.textWithSecretsHidden() ?: raw
-        return CoreQuote(itemId, shown, outgoing, author, shared, tagOf(content))
+        return CoreQuote(itemId, raw, outgoing, author, shared, tagOf(content), shown)
     }
 
     /** reactions: [{reaction: {type: "emoji", emoji}, userReacted, totalReacted}]; only the known eight. */

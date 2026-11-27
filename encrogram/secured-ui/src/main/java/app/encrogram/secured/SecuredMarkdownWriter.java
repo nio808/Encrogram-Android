@@ -302,6 +302,9 @@ public final class SecuredMarkdownWriter {
             if (st >= en) continue;
             final TextStyle style = s.getStyle();
             if (style == TextStyle.LINK) {
+                // A bare address the core linked by itself stays plain text: it is linked again on send, and writing it
+                // back as [url](url) would change the message (and percent-encode a ")" into a second address).
+                if (b.subSequence(st, en).toString().equals(s.getUrl())) continue;
                 final String url = normalizeUrl(s.getUrl());
                 if (url != null) b.setSpan(new URLSpanReplacement(url), st, en, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                 continue;

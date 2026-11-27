@@ -259,8 +259,7 @@ final class SecuredSheets {
         final Context context = fragment.getParentActivity();
         if (context == null || engine == null) return false;
         if (!SecuredTermsSheet.isAccepted(context)) {   // P12 (Play UGC): the terms come first, once.
-            SecuredTermsSheet.ensureAccepted(fragment, () -> showConnect(fragment, engine, prefill));
-            return true;
+            return SecuredTermsSheet.ensureAccepted(fragment, () -> showConnect(fragment, engine, prefill));
         }
 
         final LinearLayout box = column(context);

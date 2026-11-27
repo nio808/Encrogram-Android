@@ -37,7 +37,7 @@ internal object MessageMapper {
             timeMs = i.timeMs,
             status = i.status,
             replyTo = if (deleted || service) null else i.quote?.let {
-                QuotePreview(it.itemId, InputRules.preview(MediaMapper.quoteText(it.text)), it.outgoing, MediaMapper.kindOfContentType(it.msgContentType))
+                QuotePreview(it.itemId, InputRules.preview(MediaMapper.quoteText(it.shownText)), it.outgoing, MediaMapper.kindOfContentType(it.msgContentType))
             },
             edited = i.edited,
             deleted = deleted,

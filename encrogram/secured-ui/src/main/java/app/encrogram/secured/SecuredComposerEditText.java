@@ -52,8 +52,11 @@ import app.encrogram.core.api.FormattedText;
  */
 public class SecuredComposerEditText extends EditTextCaption {
 
+    private final Theme.ResourcesProvider rp;
+
     public SecuredComposerEditText(Context context, Theme.ResourcesProvider resourcesProvider) {
         super(context, resourcesProvider);
+        rp = resourcesProvider;
         drawAnimatedEmojiDrawables = false;
         setFilters(new InputFilter[]{new SpanStripFilter()});
     }
@@ -305,6 +308,65 @@ public class SecuredComposerEditText extends EditTextCaption {
         final Editable e = getText();
         if (e != null) setSelection(e.length());
         invalidateSpoilers();
+    }
+
+    /**
+     * Fills the box with a message being edited. [source] is its markdown as sent. Styles come back only when writing
+     * them out again gives exactly [source]; otherwise the markdown shows as typed. So an edit with no change stays a
+     * no-change edit, and a style the box can't make (SimpleX colour, small) is never dropped silently.
+     */
+    public void setEditText(String source, FormattedText ft) {
+        if (ft != null && source.equals(SecuredMarkdownWriter.toMarkdown(SecuredMarkdownWriter.toSpannable(ft)))) {
+            setFormattedText(ft);
+            return;
+        }
+        setText(source);
+        final Editable e = getText();
+        if (e != null) setSelection(e.length());
+    }
+
+    /**
+     * The "Create link" dialog, kept inside the wall. Telegram's own (EditTextCaption.showInputDialog) is a separate
+     * window without FLAG_SECURE and pre-fills from the clipboard, which may hold a copied Secured invite. Same look
+     * (Telegram's AlertDialog and EditTextBoldCursor), a secured window, no clipboard read, no keyboard learning.
+     */
+    @Override
+    public void showInputDialog(String title, String hint, String initial, boolean showPaste, boolean adaptive,
+                                InputDialogCallback callback) {
+        final Context c = getContext();
+        final org.telegram.ui.ActionBar.AlertDialog.Builder b = new org.telegram.ui.ActionBar.AlertDialog.Builder(c, rp);
+        b.setTitle(title);
+        final android.widget.FrameLayout box = new android.widget.FrameLayout(c);
+        final org.telegram.ui.Components.EditTextBoldCursor field = new org.telegram.ui.Components.EditTextBoldCursor(c);
+        field.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 18);
+        field.setText(initial == null ? "" : initial);
+        field.setTextColor(Theme.getColor(Theme.key_dialogTextBlack, rp));
+        field.setHintText(hint);
+        field.setHeaderHintColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueHeader, rp));
+        field.setSingleLine(true);
+        field.setTransformHintToHeader(true);
+        field.setLineColors(Theme.getColor(Theme.key_windowBackgroundWhiteInputField, rp),
+                Theme.getColor(Theme.key_windowBackgroundWhiteInputFieldActivated, rp), Theme.getColor(Theme.key_text_RedRegular, rp));
+        field.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI
+                | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        field.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        field.setBackground(null);
+        field.setPadding(0, 0, 0, 0);
+        box.addView(field, org.telegram.ui.Components.LayoutHelper.createFrame(org.telegram.ui.Components.LayoutHelper.MATCH_PARENT, 64,
+                android.view.Gravity.TOP, 24, 0, 24, 0));
+        b.setView(box);
+        b.setPositiveButton(LocaleController.getString(R.string.OK), (d, w) -> callback.run(field.getText().toString().trim()));
+        b.setNegativeButton(LocaleController.getString(R.string.Cancel), null);
+        final org.telegram.ui.ActionBar.AlertDialog dialog = b.create();
+        Kit.secure(dialog);
+        dialog.setOnShowListener(d -> {
+            field.requestFocus();
+            field.setSelection(field.length());
+            AndroidUtilities.showKeyboard(field);
+        });
+        dialog.setOnDismissListener(d -> requestFocus());
+        dialog.show();
     }
 
     /** Puts back text this box produced itself (a failed send or edit): its own http links are kept, like its styles. */

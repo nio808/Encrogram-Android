@@ -871,6 +871,26 @@ public final class SecuredMessageMapper {
             check(failures, "Alice".equals(g.customName) && g.overrideLinkColor == AvatarDrawable.getColorIndex(Kit.colorKey("Alice"))
                     && g.customAvatarDrawable != null && g.needDrawAvatar(), "group bubble: name, colour, avatar");
             check(failures, g.messageOwner.from_id.user_id == SENTINEL_ID, "group bubble: sentinel sender");
+
+            // Edit round trip (composer): a message's own styles write back to exactly the markdown it was sent as.
+            // A bare address the core linked by itself must stay a bare address, never [url](url) (review, 27 Nov 2026).
+            final String[][] trips = {
+                    {"see https://g.co ok", "4", "16", "LINK", "https://g.co"},
+                    {"https://en.wikipedia.org/wiki/Rust_(language)", "0", "45", "LINK", "https://en.wikipedia.org/wiki/Rust_(language)"},
+                    {"*bold* and _it_", "-", "-", "-", "-"},
+            };
+            for (String[] t : trips) {
+                final FormattedText ft;
+                if ("-".equals(t[1])) {
+                    ft = new FormattedText("bold and it", java.util.Arrays.asList(
+                            new TextSpan(0, 4, TextStyle.BOLD), new TextSpan(9, 11, TextStyle.ITALIC)));
+                } else {
+                    ft = new FormattedText(t[0], Collections.singletonList(
+                            new TextSpan(Integer.parseInt(t[1]), Integer.parseInt(t[2]), TextStyle.valueOf(t[3]), t[4])));
+                }
+                check(failures, t[0].equals(SecuredMarkdownWriter.toMarkdown(SecuredMarkdownWriter.toSpannable(ft))),
+                        "edit round trip keeps the sent markdown (" + t[3] + ")");
+            }
         } catch (Throwable t) {
             failures.add("self-check crashed: " + t.getClass().getSimpleName());
         }

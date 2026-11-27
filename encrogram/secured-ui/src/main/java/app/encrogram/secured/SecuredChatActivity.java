@@ -1438,7 +1438,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         editing = m;
         updateMicVisibility();
         showStrip(org.telegram.messenger.R.drawable.msg_edit, tg(org.telegram.messenger.R.string.EditMessage), m.getDisplayText());
-        if (m.getFormatted() != null) input.setFormattedText(m.getFormatted()); else input.setText(m.getText());
+        input.setEditText(m.getText(), m.getFormatted());   // styles only when they round-trip to the sent markdown
         input.setSelection(input.length());
         openKeyboard();
     }
