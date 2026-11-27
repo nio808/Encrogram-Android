@@ -100,6 +100,11 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
         info.setText(error != null ? error : c.getString(R.string.sec_set_name_info));
         content.addView(info);
 
+        final TextSettingsCell myLink = new TextSettingsCell(c, rp);   // P14b: one reusable link; requests wait for you
+        myLink.setText(c.getString(R.string.secmy_title), false);
+        myLink.setOnClickListener(v -> presentFragment(new SecuredMyLinkActivity()));
+        content.addView(myLink);
+
         final TextSettingsCell backup = new TextSettingsCell(c, rp);
         backup.setText(c.getString(R.string.sec_bk_menu), false);
         backup.setOnClickListener(v -> presentFragment(new SecuredBackupSettingsActivity()));
