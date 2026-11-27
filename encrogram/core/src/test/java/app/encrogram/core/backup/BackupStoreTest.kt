@@ -333,6 +333,24 @@ class BackupStoreTest {
     }
 
     @Test
+    fun aServerTagTheKeystoreCannotOpenJustNowIsBusyNotAbsent() {
+        // Review of the D batch: a busy tag read as "no tag" made this phone's own copy look like another phone's.
+        assertTrue(BackupStore(dir, TestBox()).setServerTag(id, tag))
+        fun failing(failure: Exception) = object : BackupStore.Box {
+            override fun seal(plain: ByteArray): ByteArray = TestBox().seal(plain)
+            override fun open(sealed: ByteArray): ByteArray = throw failure
+        }
+        assertEquals(BackupStore.TagRead.Busy, BackupStore(dir, failing(java.security.ProviderException("keystore"))).serverTagRead(id))
+        assertNull(BackupStore(dir, failing(java.security.ProviderException("keystore"))).serverTag(id))
+        assertEquals(BackupStore.TagRead.Absent, BackupStore(dir, failing(IllegalStateException("key_missing"))).serverTagRead(id))
+        val read = BackupStore(dir, TestBox()).serverTagRead(id)
+        assertEquals(tag, (read as BackupStore.TagRead.Tag).tag)
+        assertFalse("tags are never printed", read.toString().contains(tag))
+        assertEquals(BackupStore.TagRead.Absent, BackupStore(dir, TestBox()).serverTagRead(id2))
+        assertEquals(BackupStore.TagRead.Absent, BackupStore(File(dir, "none"), TestBox()).serverTagRead(id))
+    }
+
+    @Test
     fun aBrokenBoxLosesNothingSilently() {
         val broken = object : BackupStore.Box {
             override fun seal(plain: ByteArray): ByteArray = throw IllegalStateException("keystore")

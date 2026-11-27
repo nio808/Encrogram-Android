@@ -140,11 +140,32 @@ internal class BackupStore(private val dir: File, private val box: Box? = null) 
 
     /** The tag of this phone's last upload of backup [id], or null (none stored, another id, or unreadable). */
     @Synchronized
-    fun serverTag(id: String): String? {
-        val text = readSealed(TAG_FILE) ?: return null
+    fun serverTag(id: String): String? = (serverTagRead(id) as? TagRead.Tag)?.tag
+
+    /**
+     * [serverTag] read three ways, for deleting (review of the D batch, 28 Nov 2026): a tag file the Keystore can't open
+     * just now is [TagRead.Busy], never "no tag", which would make this phone's own copy look like another phone's and
+     * leave it on the server while the phone forgets it. A file that will never open counts as no tag.
+     */
+    @Synchronized
+    fun serverTagRead(id: String): TagRead {
+        val text = when (val opened = openSealed(TAG_FILE)) {
+            is Opened.Text -> opened.text
+            is Opened.Unreadable -> return if (opened.forGood) TagRead.Absent else TagRead.Busy
+            Opened.Absent -> return TagRead.Absent
+        }
         val nl = text.indexOf('\n')
-        if (nl <= 0 || text.substring(0, nl) != seenKey(id)) return null
-        return BackupClient.cleanTag(text.substring(nl + 1))
+        if (nl <= 0 || text.substring(0, nl) != seenKey(id)) return TagRead.Absent
+        return BackupClient.cleanTag(text.substring(nl + 1))?.let { TagRead.Tag(it) } ?: TagRead.Absent
+    }
+
+    /** What [serverTagRead] found. Tags are never logged. */
+    sealed class TagRead {
+        object Absent : TagRead()
+        class Tag(val tag: String) : TagRead() {
+            override fun toString() = "TagRead.Tag(redacted)"
+        }
+        object Busy : TagRead()
     }
 
     /** Stores [tag] for backup [id]; null (or an unusable tag) forgets it. False when it couldn't be written. */

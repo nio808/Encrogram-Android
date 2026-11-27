@@ -236,6 +236,9 @@ internal class SimplexSecuredEngine internal constructor(
     // ---- relays we don't run (b1, [ForeignRelays]): engine thread ----
     /** Contacts and members with a queue on a relay we don't run ([ForeignRelays.mark]); sending to them is paused. */
     private val foreignStore: ArchiveStore by lazy { ArchiveStore(File(dataDir, FOREIGN_RELAYS_FILE)) }
+
+    /** Delete's link step: a personal link whose delete was sent but not yet proven ([removeMyLinkForDelete]). */
+    private val pendingLinkDelete: PendingLinkDelete by lazy { PendingLinkDelete(File(dataDir, PENDING_LINK_DELETE_FILE)) }
     /** Marks a failed write couldn't keep: still refused for the rest of this run (fail closed). */
     private val foreignUnsaved = HashSet<Long>()
     /** Our SMP relays, parsed once. */
@@ -1768,7 +1771,16 @@ internal class SimplexSecuredEngine internal constructor(
         val id = secrets.id
         secrets.wipe()
         val client = backupClient ?: return ServerCopy.NOT_CONFIGURED
-        val tag = backupStore.serverTag(id)
+        val tag = when (val read = backupStore.serverTagRead(id)) {
+            is BackupStore.TagRead.Tag -> read.tag
+            BackupStore.TagRead.Absent -> null
+            // The tag that proves the copy is ours can't be read just now: deciding without it would keep our own copy
+            // as another phone's while this phone forgets it. Change nothing; the caller stops and a retry can work.
+            BackupStore.TagRead.Busy -> {
+                SecuredLog.w(Ev.BACKUP_FAILED, "delete_tag_busy")
+                return ServerCopy.KEY_BUSY
+            }
+        }
         val queued = queueFailure && backupStore.addPendingDelete(id, tag)
         return when (val outcome = deleteIfOurs(client, id, tag)) {
             DeleteOutcome.Deleted, DeleteOutcome.Gone -> {
@@ -3545,9 +3557,11 @@ internal class SimplexSecuredEngine internal constructor(
      * 3. offline, or our relay doesn't answer a queue test now: [MyLinkRemoval.FAILED], nothing deleted;
      * 4. `/_delete_address`, then the proof that the relay deleted it, within [confirmTimeoutMs] ([linkGone]):
      *    [MyLinkRemoval.DELETED]. No proof: FAILED.
-     * After a FAILED at 4 the link is gone from this phone (a retry finds none), and the core keeps retrying the relay's
-     * delete while the app runs. Step 3 keeps that case to a relay lost within those few seconds. The link itself stays
-     * in this call's locals: never in a field, never logged.
+     * `/_delete_address` removes the link from this phone at once, while the relay's delete may still be on its way. So a
+     * link on our relay is remembered ([PendingLinkDelete]) before its delete is sent and forgotten only once our relay
+     * answers that it is gone. A later Delete finds it there, asks our relay about it first, and goes on only on that
+     * answer (review of the D batch, 28 Nov 2026: before, a second Delete found no link and wiped the phone while the
+     * relay could still hold the link with the user's name).
      */
     internal fun removeMyLinkForDelete(confirmTimeoutMs: Long = LINK_CONFIRM_TIMEOUT_MS): MyLinkRemoval {
         val stored = onEngineThread(LINK_STEP_TIMEOUT_MS) {
@@ -3558,15 +3572,34 @@ internal class SimplexSecuredEngine internal constructor(
                 CoreReply.Invalid -> StoredLink.Unreadable
             }
         } ?: StoredLink.Unreadable
-        if (stored == StoredLink.None) return MyLinkRemoval.NONE
-        if (stored !is StoredLink.Present || !online) return linkNotRemoved("unreadable_or_offline")
+        val earlier = when (val p = pendingLinkDelete.read()) {
+            PendingLinkDelete.Read.None -> null
+            // Still on this phone: its delete was refused last time, and the step below sends it again and proves it.
+            is PendingLinkDelete.Read.Link -> p.shortLink.takeIf { stored !is StoredLink.Present || it != stored.probe }
+            PendingLinkDelete.Read.Unreadable -> return linkNotRemoved("earlier_unreadable")
+        }
+        if (stored == StoredLink.None && earlier == null) return MyLinkRemoval.NONE
+        if (stored == StoredLink.Unreadable || !online) return linkNotRemoved("unreadable_or_offline")
         if (awaitResult<Unit>(LINK_STEP_TIMEOUT_MS) { relayAnswers(it) } !is SecuredResult.Ok) return linkNotRemoved("relay_unreachable")
 
         val events = LinkedBlockingQueue<Boolean>()
         queueDeletions = events
         try {
-            if (awaitResult<Unit>(LINK_STEP_TIMEOUT_MS) { deleteMyLink(it) } !is SecuredResult.Ok) return linkNotRemoved("delete_refused")
-            linkGone(stored, events, confirmTimeoutMs)?.let { return linkNotRemoved(it) }
+            // A delete sent by an earlier Delete and never proven: our relay must say it is gone before anything else.
+            if (earlier != null) {
+                linkGoneOnRelay(earlier, events, confirmTimeoutMs)?.let { return linkNotRemoved("earlier_$it") }
+                if (!pendingLinkDelete.forget()) return linkNotRemoved("earlier_not_forgotten")
+            }
+            if (stored is StoredLink.Present) {
+                // Remembered before the delete is sent, so a failure below leaves something a retry can ask about.
+                if (stored.probe != null && !pendingLinkDelete.remember(stored.probe)) return linkNotRemoved("not_remembered")
+                if (awaitResult<Unit>(LINK_STEP_TIMEOUT_MS) { deleteMyLink(it) } !is SecuredResult.Ok) {
+                    // Refused: the link may still be here as well as there. Leave the memory; the next try asks the relay.
+                    return linkNotRemoved("delete_refused")
+                }
+                linkGone(stored, events, confirmTimeoutMs)?.let { return linkNotRemoved(it) }
+                if (stored.probe != null && !pendingLinkDelete.forget()) return linkNotRemoved("not_forgotten")
+            }
         } finally {
             queueDeletions = null
         }
@@ -5277,6 +5310,7 @@ internal class SimplexSecuredEngine internal constructor(
         const val LINK_JOINS_FILE = "link_joins"
         /** [ForeignRelays] marks, next to the databases. */
         const val FOREIGN_RELAYS_FILE = "foreign_relays"
+        const val PENDING_LINK_DELETE_FILE = "my_link_delete_pending"
         /** [DbKeyStore.BusyStreak], next to the databases. */
         const val KEYSTORE_BUSY_FILE = "keystore_busy"
         /** [DbKeyStore.KeyFailure] reasons that mean the existing databases can never be opened again on this phone. */

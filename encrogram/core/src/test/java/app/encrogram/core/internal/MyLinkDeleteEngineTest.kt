@@ -5,6 +5,7 @@ import app.encrogram.core.internal.FakeCore.Companion.storeError
 import app.encrogram.core.internal.MyLinkSamples.FOREIGN_SHORT_ADDRESS
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -27,6 +28,8 @@ class MyLinkDeleteEngineTest {
     val tmp = TemporaryFolder()
 
     private lateinit var h: EngineHarness
+    private lateinit var nobackup: java.io.File
+    private val pendingFile get() = java.io.File(java.io.File(nobackup, "encrogram-secured"), "my_link_delete_pending")
     private val core get() = h.core
     private val logs = CopyOnWriteArrayList<String>()
 
@@ -34,7 +37,8 @@ class MyLinkDeleteEngineTest {
     fun setUp() {
         SecuredLog.enabled = false
         SecuredLog.testSink = { logs.add(it) }
-        h = EngineHarness(tmp.newFolder("nobackup"))
+        nobackup = tmp.newFolder("nobackup")
+        h = EngineHarness(nobackup)
         h.startRunning()
     }
 
@@ -206,6 +210,81 @@ class MyLinkDeleteEngineTest {
         core.push(QUEUE_DELETED)
         h.awaitIdle()
         assertTrue(core.sent("/_delete_address").isEmpty())
+    }
+
+    // ---- a second Delete after a delete that wasn't proven (review of the D batch, 28 Nov 2026) ----
+
+    @Test
+    fun aDeleteNotProvenIsAskedAboutAgainBeforeASecondDeleteGoesOn() {
+        core.exact("/_show_address 1", MyLinkSamples.shown())
+        relayAnswers()
+        deleteAnswers(QUEUE_DELETED)
+        relaySays(STILL_THERE)
+        assertEquals(MyLinkRemoval.FAILED, remove(confirmMs = 300))
+        assertTrue("remembered for the next try", pendingFile.isFile)
+        assertTrue(logs.none { it.contains(MyLinkSamples.KEY) })
+
+        // The core already removed it from this phone: the second Delete finds no link here, and still may not go on.
+        core.exact("/_show_address 1", storeError("userContactLinkNotFound"))
+        relaySays(STILL_THERE)
+        assertEquals(MyLinkRemoval.FAILED, remove(confirmMs = 300))
+        assertTrue(logs.any { it.contains("my_link_not_removed_earlier_relay_still_has_it") })
+        assertEquals("never sent twice", 1, core.sent("/_delete_address 1").size)
+
+        // Once our relay says it is gone, Delete goes on and forgets it.
+        relaySays(AUTH)
+        assertEquals(MyLinkRemoval.DELETED, remove())
+        assertFalse(pendingFile.exists())
+        assertEquals(1, core.sent("/_delete_address 1").size)
+    }
+
+    @Test
+    fun aRememberedLinkIsOnlyAskedAboutWhenOurRelayAnswers() {
+        pendingFile.parentFile!!.mkdirs()
+        pendingFile.writeText(MyLinkSamples.SHORT_ADDRESS)
+        core.exact("/_show_address 1", storeError("userContactLinkNotFound"))
+        relayFails()
+        relaySays(AUTH)
+        assertEquals(MyLinkRemoval.FAILED, remove())
+        assertTrue(core.sent("/_connect plan").isEmpty())
+        assertTrue(pendingFile.isFile)
+    }
+
+    @Test
+    fun aRefusedDeleteIsSentAgainNotWaitedOnForever() {
+        core.exact("/_show_address 1", MyLinkSamples.shown())
+        relayAnswers()
+        core.exact("/_delete_address 1", storeError("userNotFound"))
+        assertEquals(MyLinkRemoval.FAILED, remove())
+        assertTrue(logs.any { it.contains("my_link_not_removed_delete_refused") })
+        assertTrue(pendingFile.isFile)
+
+        // Still here, so the next try deletes it again instead of waiting for the relay to drop a link nobody deleted.
+        deleteAnswers(QUEUE_DELETED)
+        relaySays(AUTH)
+        assertEquals(MyLinkRemoval.DELETED, remove())
+        assertEquals(2, core.sent("/_delete_address 1").size)
+        assertEquals("asked once, after the second delete", 1, core.sent("/_connect plan 1 ").size)
+        assertFalse(pendingFile.exists())
+    }
+
+    @Test
+    fun aMemoryThatCannotBeReadStopsDelete() {
+        pendingFile.mkdirs()   // a folder where the file should be: unreadable
+        core.exact("/_show_address 1", storeError("userContactLinkNotFound"))
+        relayAnswers()
+        assertEquals(MyLinkRemoval.FAILED, remove())
+        assertTrue(logs.any { it.contains("my_link_not_removed_earlier_unreadable") })
+    }
+
+    @Test
+    fun aDeleteThatIsProvenLeavesNothingRemembered() {
+        core.exact("/_show_address 1", MyLinkSamples.shown())
+        relayAnswers()
+        deleteAnswers(QUEUE_DELETED)
+        relaySays(AUTH)
+        assertEquals(MyLinkRemoval.DELETED, remove())
+        assertFalse(pendingFile.exists())
     }
 
     private companion object {

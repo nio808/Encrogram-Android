@@ -16,7 +16,7 @@
 
     <!-- Delete Secured profile: progress while our relay confirms (D8) -->
     <string name="secsafe_deleting_title">Deleting Secured profile</string>
-    <string name="secsafe_deleting_text">Deleting… this can take up to a minute. Please keep the app open.</string>
+    <string name="secsafe_deleting_text">Deleting… this can take a couple of minutes. Please keep the app open.</string>
 
     <!-- Screen readers: a bubble whose secret text could not be blanked in the spoken line (D1) -->
     <string name="secabuse_a11y_hidden">Message with hidden text</string>

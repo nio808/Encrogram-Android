@@ -41,7 +41,15 @@ import javax.crypto.spec.PSource
  * Files live in `noBackupFilesDir` (outside Android backup), never in SharedPreferences. Nothing here is logged.
  * Methods are synchronized: the backup thread, the phrase thread and the engine thread all use the vault.
  */
-internal class KeyVault(private val context: Context, private val dir: File) {
+internal class KeyVault internal constructor(
+    private val context: Context,
+    private val dir: File,
+    /** The AES key under an alias, or null when the Keystore has none. A seam for tests (the JVM has no Keystore). */
+    private val lookUpKey: ((String) -> SecretKey?)? = null,
+    private val pause: (Long) -> Unit = Thread::sleep,
+) {
+
+    constructor(context: Context, dir: File) : this(context, dir, null)
 
     class NeedsUnlock : Exception("unlock needed")
     /** The screen lock was removed or reset since the words were stored: the key is gone for good. */
@@ -50,7 +58,7 @@ internal class KeyVault(private val context: Context, private val dir: File) {
 
     /**
      * Stored secrets that can't be read, or a store that failed. [reason] is a fixed word for logs. [forGood] (D5): they
-     * can never be read on this phone again (no key under the alias, a file not in our format, or one the key doesn't
+     * can never be read on this phone again (no key under the alias after retries, a file not in our format, or one the key doesn't
      * open); false: a Keystore or file failure that may pass, so a retry can work.
      */
     class Unavailable(val reason: String, val forGood: Boolean = false) : Exception(reason)
@@ -102,7 +110,7 @@ internal class KeyVault(private val context: Context, private val dir: File) {
         val plain = try {
             val data = file.readBytes()
             if (data.size < 1 + GCM_IV_BYTES + 16 || data[0] != FORMAT) throw Unavailable("format", forGood = true)
-            val key = keyStore().getKey(IDS_ALIAS, null) as? SecretKey ?: throw Unavailable("key_missing", forGood = true)
+            val key = existingKey(IDS_ALIAS) ?: throw Unavailable("key_missing", forGood = true)
             val cipher = Cipher.getInstance(AES_GCM)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, data, 1, GCM_IV_BYTES))
             cipher.doFinal(data, 1 + GCM_IV_BYTES, data.size - 1 - GCM_IV_BYTES)
@@ -220,7 +228,7 @@ internal class KeyVault(private val context: Context, private val dir: File) {
 
         override fun open(sealed: ByteArray): ByteArray = synchronized(this@KeyVault) {
             if (sealed.size < 1 + GCM_IV_BYTES + 16 || sealed[0] != FORMAT) throw IllegalArgumentException("format")
-            val key = keyStore().getKey(META_ALIAS, null) as? SecretKey ?: throw IllegalStateException("key_missing")
+            val key = existingKey(META_ALIAS) ?: throw IllegalStateException("key_missing")
             val cipher = Cipher.getInstance(AES_GCM)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, sealed, 1, GCM_IV_BYTES))
             cipher.doFinal(sealed, 1 + GCM_IV_BYTES, sealed.size - 1 - GCM_IV_BYTES)
@@ -228,6 +236,25 @@ internal class KeyVault(private val context: Context, private val dir: File) {
     }
 
     private fun keyStore(): KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+
+    /**
+     * The AES key under [alias] for reading, or null when the Keystore still has none after the database key's retries
+     * ([DbKeyStore.RETRY_PAUSES_MS], about 3 s). On Android 8-11 a null is also what a restarting Keystore daemon answers
+     * ([DbKeyStore.KeyGone]), so a single null is never taken as "gone for good" (review of the D batch, 28 Nov 2026:
+     * it let Delete wipe the only record of a server copy that could still have been deleted). Other failures throw as
+     * before and are judged by the caller.
+     */
+    private fun existingKey(alias: String): SecretKey? {
+        val pauses = DbKeyStore.RETRY_PAUSES_MS
+        val lookUp = lookUpKey ?: { a: String -> keyStore().getKey(a, null) as? SecretKey }
+        for (attempt in 0..pauses.size) {
+            val key = lookUp(alias)
+            if (key != null) return key
+            if (attempt < pauses.size) pause(pauses[attempt])
+        }
+        SecuredLog.w(SecuredLog.Ev.VAULT_FAILED, "key_missing_after_retries")
+        return null
+    }
 
     /** The AES key under [alias], created (no user authentication) when missing. */
     private fun aesKey(alias: String): SecretKey {
