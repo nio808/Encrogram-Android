@@ -44,7 +44,7 @@ class NetworkTest {
             assertTrue(cmd, cmd.startsWith("/_network info {"))
             // UserNetworkInfo JSON (simplexmq Agent/Client.hs:2899-2901): exactly these two fields.
             val json = JSONObject(cmd.removePrefix("/_network info "))
-            assertEquals(setOf("networkType", "online"), json.keySet())
+            assertEquals(setOf("networkType", "online"), jsonKeys(json))
             assertEquals(info.type, json.getString("networkType"))
             assertEquals(info.coreOnline, json.getBoolean("online"))
         }

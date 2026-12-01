@@ -37,20 +37,18 @@ dependencies {
     implementation project(':TMessagesProj')
     implementation project(':encrogram-core')
     implementation project(':encrogram-secured-ui')
-    implementation 'org.jetbrains.kotlin:kotlin-stdlib:2.1.0'
+    implementation 'org.jetbrains.kotlin:kotlin-stdlib:2.2.10'
     coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
     testImplementation 'junit:junit:4.13.2'
 }
 
 android {
     namespace 'app.encrogram.android'
-    compileSdkVersion 36
+    compileSdk 36
     buildToolsVersion '36.0.0'
 
-    lintOptions {
-        disable 'MissingTranslation'
-        disable 'ExtraTranslation'
-        disable 'BlockedPrivateApi'
+    lint {
+        disable += ['MissingTranslation', 'ExtraTranslation', 'BlockedPrivateApi']
     }
 
     compileOptions {
@@ -99,7 +97,7 @@ android {
         }
     }
 
-    packagingOptions {
+    packaging {
         jniLibs {
             useLegacyPackaging = true
         }
@@ -107,9 +105,10 @@ android {
 
     defaultConfig {
         applicationId 'app.encrogram.android'
-        minSdkVersion 26          // SimpleX core requires Android 8.0+
-        targetSdkVersion 36
-        versionCode encVersionCode * 10 + 9
+        minSdk 26          // SimpleX core requires Android 8.0+
+        targetSdk 36
+        // Telegram's app plugin appends the flavor digit (afat: 9), so the APK's code stays encVersionCode * 10 + 9.
+        versionCode encVersionCode
         versionName encVersionName
         ndkVersion "27.2.12479018"
         multiDexEnabled true
@@ -125,7 +124,8 @@ android {
             cmake {
                 version '3.22.1'
                 arguments '-DANDROID_STL=c++_static', '-DANDROID_PLATFORM=android-23'
-                targets 'tmessages.49'
+                // twidget: the HTML-widget engine Telegram 13.4 runs in its isolated ":widgets" process.
+                targets 'tmessages.49', 'twidget'
             }
         }
 
@@ -176,15 +176,21 @@ android {
         manifest.srcFile 'src/release/AndroidManifest.xml'
     }
 
-    applicationVariants.all { variant ->
-        variant.outputs.all { output ->
-            outputFileName = "encrogram.apk"
-        }
+    // Telegram's app plugin (org.telegram.build-app-plugin, AGP 9) builds debug variants only for the "afat" flavor of
+    // the "minApi" dimension and takes the version code's last digit from it. One flavor, so tasks read
+    // assembleAfatDebug, testAfatDebugUnitTest, assembleAfatRelease.
+    flavorDimensions = ["minApi"]
+    productFlavors {
+        afat {}
     }
 
     buildFeatures {
         buildConfig = true
     }
+}
+
+telegramApp {
+    apkName = "encrogram.apk"
 }
 
 // Dummy upstream google-services.json plus client entries for our package names (see encrogram/app/README.md).
@@ -234,7 +240,7 @@ gradle.taskGraph.whenReady { graph ->
                 "Raise ENC_VERSION_CODE in encrogram/encrogram.properties.")
     }
 }
-tasks.matching { it.name in ['assembleRelease', 'bundleRelease'] }.configureEach { t ->
+tasks.matching { it.name in ['assembleAfatRelease', 'bundleAfatRelease'] }.configureEach { t ->
     t.doLast {
         releasedFile.text = "# The last Encrogram release built (N-A10). Written by the release build; commit it with the release.\n" +
                 "LAST_RELEASED_VERSION_CODE=${encVersionCode}\n"

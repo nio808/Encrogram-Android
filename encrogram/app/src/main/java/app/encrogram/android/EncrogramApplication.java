@@ -14,6 +14,7 @@ import app.encrogram.core.background.NotificationConfig;
 import app.encrogram.core.api.SecuredDiagnostics;
 import app.encrogram.core.background.SecuredBackground;
 import app.encrogram.secured.SecuredUi;
+import org.telegram.utils.twidget.WidgetEngineService;
 
 /**
  * Encrogram's Application. Replaces upstream's ApplicationLoaderImpl (which lives in TMessagesProj_App).
@@ -33,6 +34,12 @@ public class EncrogramApplication extends ApplicationLoader {
 
     @Override
     public void onCreate() {
+        // Telegram 13.4's HTML-widget engine runs in an isolated ":widgets" process (no files, network or accounts)
+        // that starts this class too. Telegram's own onCreate returns early there; so must every Secured start.
+        if (WidgetEngineService.isEngineProcess()) {
+            super.onCreate();
+            return;
+        }
         // Same two assignments ApplicationLoader.onCreate() makes first; needed before BuildVars is touched.
         applicationLoaderInstance = this;
         applicationContext = getApplicationContext();

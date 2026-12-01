@@ -2,7 +2,7 @@
 # One targeted Gradle build at a time, arm64 only, limited workers.
 # Usage: encrogram/tools/build.sh <gradle task> [more tasks or flags]
 #   e.g. encrogram/tools/build.sh :encrogram-core:compileDebugKotlin
-#        encrogram/tools/build.sh :Encrogram_App:assembleDebug
+#        encrogram/tools/build.sh :Encrogram_App:assembleAfatDebug
 # Waits while any other Gradle or Xcode build runs on this Mac (ours or another project's),
 # holds a lock so two agents never build at once, and logs the wall-clock time.
 set -euo pipefail
@@ -35,7 +35,11 @@ done
 start=$(date +%s)
 status=0
 # The injected ABI makes AGP mark the APK testOnly (a phone refuses to install it from a file); testOnly=false undoes that.
-./gradlew "$@" --max-workers=6 -Pandroid.injected.build.abi=arm64-v8a -Pandroid.injected.testOnly=false --console=plain || status=$?
+# Telegram 13.4's gradle.properties still sets android.defaults.buildfeatures.buildconfig, which AGP 9 removed; on a fresh
+# daemon AGP stops at the first module it configures. We never edit that file (AGENTS.md rule 2), so the build is told to
+# skip that one option check instead. Stock upstream fails the same way without it (checked 2 December 2026).
+./gradlew "$@" --max-workers=6 -Pandroid.injected.build.abi=arm64-v8a -Pandroid.injected.testOnly=false \
+  -Pandroid.suppressUnsupportedOptionWarnings=android.defaults.buildfeatures.buildconfig --console=plain || status=$?
 end=$(date +%s)
 printf '%s\t%ss\texit=%s\t%s\n' "$(date '+%Y-%m-%d %H:%M')" "$((end - start))" "$status" "$*" >> "$LOG"
 exit $status

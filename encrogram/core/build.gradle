@@ -1,15 +1,14 @@
 // :encrogram-core — the Secured engine. Kotlin, Android library, NO dependency on Telegram code.
 // Native libraries (src/main/jniLibs/arm64-v8a, git-ignored) come from encrogram/tools/fetch-simplex-libs.sh.
 apply plugin: 'com.android.library'
-apply plugin: 'kotlin-android'
+// Kotlin: AGP 9 compiles Kotlin itself (built-in Kotlin), so there is no separate kotlin-android plugin.
 
 android {
     namespace 'app.encrogram.core'
-    compileSdkVersion 36
+    compileSdk 36
 
     defaultConfig {
-        minSdkVersion 26          // SimpleX core requires Android 8.0+
-        targetSdkVersion 36
+        minSdk 26          // SimpleX core requires Android 8.0+
         ndk { abiFilters 'arm64-v8a' }   // SimpleX ships ARM libraries; MVP is arm64 only
         consumerProguardFiles 'consumer-rules.pro'
     }
@@ -18,13 +17,8 @@ android {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
-    kotlinOptions {
-        jvmTarget = '17'
-        // Interface default methods (SecuredListener) become Java defaults, so Java screens override only what they use.
-        freeCompilerArgs += ['-Xjvm-default=all']
-    }
 
-    packagingOptions {
+    packaging {
         jniLibs {
             // Prebuilt and pinned by SHA-256: ship them byte for byte, don't re-strip.
             keepDebugSymbols += ['**/libsimplex.so', '**/libsupport.so', '**/libapp-lib.so']
@@ -32,11 +26,20 @@ android {
     }
 
     testOptions { unitTests.returnDefaultValues = true }
-    buildFeatures { buildConfig true }   // BuildConfig.DEBUG: SecuredLog is off in release builds
+    buildFeatures { buildConfig = true }   // BuildConfig.DEBUG: SecuredLog is off in release builds
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+        // Interface default methods (SecuredListener) become Java defaults, so Java screens override only what they use.
+        // NO_COMPATIBILITY is the Kotlin 2.2 name of the old -Xjvm-default=all.
+        jvmDefault = org.jetbrains.kotlin.gradle.dsl.JvmDefaultMode.NO_COMPATIBILITY
+    }
 }
 
 dependencies {
-    implementation 'org.jetbrains.kotlin:kotlin-stdlib:2.1.0'
+    implementation 'org.jetbrains.kotlin:kotlin-stdlib:2.2.10'
     implementation 'androidx.core:core:1.16.0'   // NotificationCompat, ServiceCompat (same version as secured-ui)
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20240303'   // real org.json for JVM unit tests (Android's is a stub)
