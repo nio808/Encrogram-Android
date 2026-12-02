@@ -4,6 +4,7 @@ import android.animation.Animator;
 import android.view.MotionEvent;
 import android.view.View;
 
+import org.telegram.utils.glass.source.GlassSourceRenderNode;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.INavigationLayout;
 import org.telegram.messenger.LiteMode;
@@ -11,7 +12,6 @@ import org.telegram.messenger.SharedConfig;
 import org.telegram.ui.Components.CubicBezierInterpolator;
 import org.telegram.ui.DialogsActivity;
 import org.telegram.ui.MainTabsActivity;
-import org.telegram.ui.Components.blur3.source.BlurredBackgroundSourceRenderNode;
 import org.telegram.ui.ViewPagerActivity;
 
 import android.animation.ValueAnimator;
@@ -284,10 +284,25 @@ public class EncrogramChatsHost extends ViewPagerActivity implements MainTabsAct
     }
 
     @Override
-    public BlurredBackgroundSourceRenderNode getGlassSource() {
+    public void onParentTabAppear() {
+        final BaseFragment f = getCurrentVisibleFragment();
+        if (f instanceof MainTabsActivity.TabFragmentDelegate) {
+            ((MainTabsActivity.TabFragmentDelegate) f).onParentTabAppear();
+        }
+    }
+
+    @Override
+    public GlassSourceRenderNode getGlassSource() {
         final BaseFragment f = getCurrentVisibleFragment();
         return f instanceof MainTabsActivity.TabFragmentDelegate
                 ? ((MainTabsActivity.TabFragmentDelegate) f).getGlassSource() : null;
+    }
+
+    @Override
+    public GlassSourceRenderNode getFrostedGlassSource() {
+        final BaseFragment f = getCurrentVisibleFragment();
+        return f instanceof MainTabsActivity.TabFragmentDelegate
+                ? ((MainTabsActivity.TabFragmentDelegate) f).getFrostedGlassSource() : null;
     }
 
     @Override

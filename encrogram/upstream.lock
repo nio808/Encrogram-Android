@@ -1,0 +1,10 @@
+# The Telegram release this fork is merged with (telegram-upstream skill, step 7).
+# Updated by every upstream sync; the merge commit is on the branch named below.
+UPSTREAM_REPO=https://github.com/DrKLO/Telegram
+UPSTREAM_SHA=378037ad3c81fe838d8e16fbf3af0b4b58e9f0df
+UPSTREAM_VERSION=13.4.0
+UPSTREAM_VERSION_CODE=7371
+PREVIOUS_SHA=3de37c8c
+PREVIOUS_VERSION=13.1.1
+SYNC_BRANCH=sync/tg-7371
+SYNCED_ON=2026-12-02

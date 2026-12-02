@@ -71,7 +71,7 @@ class GroupTimerTest {
         // the retry must send it again.
         val same = CoreJson.groupTimerUpdate(profile(groupInfo(timedTtl = 86400)), 86400)
         assertEquals("""{"enable":"on","ttl":86400}""", same.getJSONObject("groupPreferences").getJSONObject("timedMessages").toString())
-        assertTrue(profile(groupInfo(timedTtl = 86400)).similar(same))
+        assertTrue(sameJson(profile(groupInfo(timedTtl = 86400)), same))
         val stillOff = CoreJson.groupTimerUpdate(profile(groupInfo(timedTtl = null)), null)
         assertEquals("""{"enable":"off"}""", stillOff.getJSONObject("groupPreferences").getJSONObject("timedMessages").toString())
         // No timedMessages at all is the core's default, off: written out as off, everything else kept.

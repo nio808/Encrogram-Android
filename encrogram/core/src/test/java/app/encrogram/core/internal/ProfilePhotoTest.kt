@@ -90,7 +90,7 @@ class ProfilePhotoTest {
         // Everything but the image, exactly as it was.
         val before = JSONObject(groupProfile).apply { remove("image") }
         val after = JSONObject(update.toString()).apply { remove("image") }
-        assertTrue(before.similar(after))
+        assertTrue(sameJson(before, after))
         assertEquals("on", update.getJSONObject("groupPreferences").getJSONObject("history").getString("enable"))
         assertEquals("on", update.getJSONObject("groupPreferences").getJSONObject("comments").getString("enable"))
         assertEquals("admin", update.getJSONObject("groupPreferences").getJSONObject("directMessages").getString("role"))
@@ -101,17 +101,17 @@ class ProfilePhotoTest {
         // Through the command and back, as the core will read it.
         val cmd = Commands.updateGroupProfile(3, update)
         val sent = JSONObject(cmd.removePrefix("/_group_profile #3 "))
-        assertTrue(update.similar(sent))
+        assertTrue(sameJson(update, sent))
     }
 
     @Test
     fun removingTheGroupsPhotoAndTheSamePhotoAgain() {
         val removed = CoreJson.groupProfileUpdate(JSONObject(groupProfile), null)
         assertFalse(removed.has("image"))
-        assertTrue(JSONObject(groupProfile).getJSONObject("groupPreferences").similar(removed.getJSONObject("groupPreferences")))
+        assertTrue(sameJson(JSONObject(groupProfile).getJSONObject("groupPreferences"), removed.getJSONObject("groupPreferences")))
         // Unchanged is still built: a retry after a relay timeout must reach the members (review of 8c89dfd6, finding 1).
-        assertTrue(removed.similar(CoreJson.groupProfileUpdate(removed, null)))
-        assertTrue(JSONObject(groupProfile).similar(CoreJson.groupProfileUpdate(JSONObject(groupProfile), "data:image/jpg;base64,QUJD")))
+        assertTrue(sameJson(removed, CoreJson.groupProfileUpdate(removed, null)))
+        assertTrue(sameJson(JSONObject(groupProfile), CoreJson.groupProfileUpdate(JSONObject(groupProfile), "data:image/jpg;base64,QUJD")))
         // A profile without fullName (required by the core) gets an empty one.
         val bare = CoreJson.groupProfileUpdate(JSONObject("""{"displayName":"G"}"""), photo)
         assertEquals("", bare.getString("fullName"))
