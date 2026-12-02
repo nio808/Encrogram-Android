@@ -87,6 +87,23 @@ public final class SecuredUi {
         return reportAddress != null;
     }
 
+    // ---- privacy policy (Play: reachable inside the app) ------------------------------------------------------
+
+    private static String privacyUrl;
+
+    /**
+     * Our public privacy policy page (a build setting, not a secret), handed over once at start. Not a plain https
+     * address of our own ({@link SecuredWebUrl#ownPage}): the Settings row stays hidden.
+     */
+    public static void setPrivacyUrl(String url) {
+        privacyUrl = SecuredWebUrl.ownPage(url);
+    }
+
+    /** The validated address, or null. */
+    static String privacyUrl() {
+        return privacyUrl;
+    }
+
     // ---- block changes (D2) -----------------------------------------------------------------------------------
 
     private static int blockEpoch;

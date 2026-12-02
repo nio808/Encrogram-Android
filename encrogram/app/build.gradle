@@ -139,6 +139,8 @@ android {
         buildConfigField 'String', 'SECURED_BACKUP_URL', q((securedProps.getProperty('SECURED_BACKUP_BASE_URL') ?: '').trim())
         // Where "Report to Encrogram" and "Send feedback" open the mail app (public; empty hides them).
         buildConfigField 'String', 'SECURED_ABUSE_EMAIL', q((securedProps.getProperty('SECURED_ABUSE_EMAIL') ?: '').trim())
+        // Our privacy policy page, linked from Secured Settings (public; empty hides the row).
+        buildConfigField 'String', 'SECURED_PRIVACY_URL', q((securedProps.getProperty('SECURED_PRIVACY_URL') ?: '').trim())
         // @names (route A): where name records are served and the suffix of full names (public; either empty: names off).
         buildConfigField 'String', 'SECURED_NAMES_BASE_URL', q((securedProps.getProperty('SECURED_NAMES_BASE_URL') ?: '').trim())
         buildConfigField 'String', 'SECURED_NAMES_SUFFIX', q((securedProps.getProperty('SECURED_NAMES_SUFFIX') ?: '').trim())

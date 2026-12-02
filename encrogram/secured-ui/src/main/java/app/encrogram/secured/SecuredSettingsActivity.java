@@ -134,6 +134,14 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
         terms.setOnClickListener(v -> SecuredTermsSheet.showReadOnly(this));
         content.addView(terms);
 
+        final String privacyUrl = SecuredUi.privacyUrl();
+        if (privacyUrl != null) {   // Play: the privacy policy must be reachable in the app; opens in the user's browser
+            final TextSettingsCell privacy = new TextSettingsCell(c, rp);
+            privacy.setText(c.getString(R.string.secsafe_set_privacy), true);
+            privacy.setOnClickListener(v -> openPrivacyPolicy(privacyUrl));
+            content.addView(privacy);
+        }
+
         final TextSettingsCell licences = new TextSettingsCell(c, rp);
         licences.setText(c.getString(R.string.secsafe_set_licences), true);
         licences.setOnClickListener(v -> presentFragment(new SecuredLicencesActivity()));
@@ -159,6 +167,16 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
         delete.setTextColor(Kit.color(Theme.key_text_RedBold));
         delete.setOnClickListener(v -> confirmDeleteProfile(c));
         content.addView(delete);
+    }
+
+    /** Same path as "Open link?" in chats (never Telegram's Browser); with no browser, the address is shown instead. */
+    private void openPrivacyPolicy(String url) {
+        final android.app.Activity activity = getParentActivity();
+        if (activity == null) return;
+        if (!SecuredSheets.openOutside(activity, android.net.Uri.parse(url))) {
+            BulletinFactory.of(this).createErrorBulletin(activity.getString(R.string.secsafe_privacy_no_browser, url),
+                    SecuredResourcesProvider.get()).show();
+        }
     }
 
     /** Version name and code of our own package, read from the package manager (no Telegram call). */

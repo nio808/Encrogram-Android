@@ -4,10 +4,8 @@ import static org.telegram.messenger.AndroidUtilities.dp;
 
 import android.animation.ValueAnimator;
 import android.app.Activity;
-import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.pm.ResolveInfo;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
 import android.graphics.Paint;
@@ -2214,27 +2212,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
     private void openExternally(Uri uri) {
         final Activity activity = getParentActivity();
         if (activity == null) return;
-        final Intent view = new Intent(Intent.ACTION_VIEW, uri);
-        view.addCategory(Intent.CATEGORY_BROWSABLE);
-        try {
-            // Our own app also handles t.me and similar links on its Telegram side: never hand a Secured link there.
-            final ArrayList<ComponentName> ours = new ArrayList<>();
-            final List<ResolveInfo> handlers = activity.getPackageManager().queryIntentActivities(view, 0);
-            for (ResolveInfo ri : handlers) {
-                if (ri.activityInfo != null && activity.getPackageName().equals(ri.activityInfo.packageName)) {
-                    ours.add(new ComponentName(ri.activityInfo.packageName, ri.activityInfo.name));
-                }
-            }
-            if (ours.isEmpty()) {
-                activity.startActivity(view);
-            } else {
-                final Intent chooser = Intent.createChooser(view, null);
-                chooser.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, ours.toArray(new ComponentName[0]));
-                activity.startActivity(chooser);
-            }
-        } catch (Throwable t) {
-            showError(null);
-        }
+        if (!SecuredSheets.openOutside(activity, uri)) showError(null);
     }
 
     // ---- media (docs/tasks.md, Media phase 2) ------------------------------------------------------------------

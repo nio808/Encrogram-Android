@@ -2,12 +2,15 @@ package app.encrogram.secured;
 
 import static org.telegram.messenger.AndroidUtilities.dp;
 
+import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ResolveInfo;
+import android.net.Uri;
 import android.os.Build;
 import android.os.PersistableBundle;
 import android.text.InputType;
@@ -21,6 +24,9 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import java.util.ArrayList;
+import java.util.List;
 
 import org.telegram.ui.ActionBar.AlertDialog;
 import org.telegram.ui.ActionBar.BaseFragment;
@@ -41,7 +47,8 @@ import app.encrogram.core.api.SecuredNames;
 import app.encrogram.core.api.SecuredResult;
 
 /**
- * The invite sheet and the connect sheet. Plain views on Telegram's BottomSheet; all data goes through the engine.
+ * The invite sheet and the connect sheet, plus the small Android helpers Secured screens share (clipboard, share sheet,
+ * opening a web address in the browser). Plain views on Telegram's BottomSheet; all data goes through the engine.
  * Nothing here uses Telegram's network, link preview or browser code.
  */
 final class SecuredSheets {
@@ -241,6 +248,35 @@ final class SecuredSheets {
             }
         } catch (Throwable ignored) {
             // clipboard not accessible: nothing more to do
+        }
+    }
+
+    /**
+     * Opens a web address in another app (the browser): never Telegram's Browser, and never our own app, whose Telegram
+     * side also handles t.me and similar links, so a Secured link can't land there. False when nothing could open it.
+     * Used by "Open link?" in chats and by the privacy policy row in Settings.
+     */
+    static boolean openOutside(Activity activity, Uri uri) {
+        final Intent view = new Intent(Intent.ACTION_VIEW, uri);
+        view.addCategory(Intent.CATEGORY_BROWSABLE);
+        try {
+            final ArrayList<ComponentName> ours = new ArrayList<>();
+            final List<ResolveInfo> handlers = activity.getPackageManager().queryIntentActivities(view, 0);
+            for (ResolveInfo ri : handlers) {
+                if (ri.activityInfo != null && activity.getPackageName().equals(ri.activityInfo.packageName)) {
+                    ours.add(new ComponentName(ri.activityInfo.packageName, ri.activityInfo.name));
+                }
+            }
+            if (ours.isEmpty()) {
+                activity.startActivity(view);
+            } else {
+                final Intent chooser = Intent.createChooser(view, null);
+                chooser.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, ours.toArray(new ComponentName[0]));
+                activity.startActivity(chooser);
+            }
+            return true;
+        } catch (Throwable t) {
+            return false;
         }
     }
 

@@ -96,4 +96,17 @@ public class SecuredWebUrlTest {
         assertFalse(safe("example.com"));
         assertFalse(safe(" https://example.com"));
     }
+
+    /** The privacy policy row: only a plain https address of our own opens; anything else hides the row. */
+    @Test
+    public void ownPageIsPlainHttpsOnly() {
+        assertEquals("https://encrogram.co.uk/privacy.html", SecuredWebUrl.ownPage("https://encrogram.co.uk/privacy.html"));
+        assertEquals("https://encrogram.co.uk/privacy.html", SecuredWebUrl.ownPage("  https://encrogram.co.uk/privacy.html \n"));
+        assertNull("not https", SecuredWebUrl.ownPage("http://encrogram.co.uk/privacy.html"));
+        assertNull("empty: no row", SecuredWebUrl.ownPage(""));
+        assertNull(SecuredWebUrl.ownPage(null));
+        assertNull("user info before the host", SecuredWebUrl.ownPage("https://encrogram.co.uk@evil.example/"));
+        assertNull("a host that only shows in punycode", SecuredWebUrl.ownPage("https://\u0430pple.com/"));
+        assertNull("no host", SecuredWebUrl.ownPage("https:///privacy.html"));
+    }
 }

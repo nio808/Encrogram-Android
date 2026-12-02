@@ -37,6 +37,17 @@ final class SecuredWebUrl {
         return shown(url) != null;
     }
 
+    /**
+     * One of our own pages (the privacy policy link in Settings): an https address that {@link #shown} accepts as it is,
+     * so its host is already plain ASCII. Surrounding spaces are ignored. Null for anything else, so the row stays hidden.
+     */
+    static String ownPage(String url) {
+        if (url == null) return null;
+        final String trimmed = url.trim();
+        if (!trimmed.regionMatches(true, 0, "https://", 0, 8)) return null;
+        return trimmed.equals(shown(trimmed)) ? trimmed : null;
+    }
+
     /** The scheme alone: http or https, in any case. Not enough to open: see {@link #isSafe}. */
     static boolean hasWebScheme(String url) {
         return url != null && (url.regionMatches(true, 0, "https://", 0, 8) || url.regionMatches(true, 0, "http://", 0, 7));

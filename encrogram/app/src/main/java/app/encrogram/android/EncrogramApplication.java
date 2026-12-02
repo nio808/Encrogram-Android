@@ -49,6 +49,7 @@ public class EncrogramApplication extends ApplicationLoader {
         BrandStrings.stripCachedPacks();
         SecuredUi.install(this, EngineBootstrap::create);
         SecuredUi.setReportAddress(BuildConfig.SECURED_ABUSE_EMAIL);
+        SecuredUi.setPrivacyUrl(BuildConfig.SECURED_PRIVACY_URL);
         SecuredBackground.install(this, SecuredUi::engine, new NotificationConfig(
                 R.drawable.notification, Color.parseColor("#4A4FD6"), this::openChatIntent));
         try {
