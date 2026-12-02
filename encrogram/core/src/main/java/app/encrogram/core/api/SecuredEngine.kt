@@ -54,7 +54,7 @@ interface SecuredEngine {
     /** Loads one page of a chat (older, newer, around an id, or a text search), oldest first. */
     fun messages(chatId: Long, page: MessagePage, callback: SecuredCallback<List<SecuredMessage>>)
 
-    /** Creates a one-time invite link on our relay (for example https://encrogram.nytmanager.com/i#...). */
+    /** Creates a one-time invite link on our relay (for example https://chat.encrogram.co.uk/i#...). */
     fun createInvite(callback: SecuredCallback<SecuredInvite>)
 
     /**

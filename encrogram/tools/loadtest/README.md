@@ -52,7 +52,7 @@ Node 22 or newer, built-ins only (it uses Node's global `WebSocket`). No package
 | CLI errors | Command errors, `chatError`/`chatErrors`/`messageError` events, host disconnects, by type |
 | Setup | Contacts, joins, and time to full mesh per group (events, checked with `/_members`) |
 | Relay | One SSH session, read only, every 10 s: load average, available memory, swap, smp-server CPU (from `/proc/<pid>/stat`), RSS, established connections on 5223, system CPU busy, smp-server read/write rate (`/proc/<pid>/io`), queue count from the store log |
-| Landing page | `GET https://encrogram.nytmanager.com/` every 10 s from the Mac |
+| Landing page | HTTPS GET every 10 s from the Mac, using `--landing-url` |
 | Harness | CPU and RSS of node plus every CLI process (`ps`), Mac load; bytes in and out per phase (`nettop`) |
 
 ## Run it
@@ -81,6 +81,7 @@ Options (defaults in brackets):
 | `--steady-sec` [240], `--min-gap` [15], `--max-gap` [45] | Steady phase |
 | `--burst-sec` [2], `--drain-sec` [120], `--settle-sec` [20], `--confirm-sec` [120], `--baseline-sec` [30] | Phases |
 | `--contact-timeout` [600], `--join-timeout` [600], `--mesh-timeout` [1500] | Setup limits, seconds |
+| `--landing-url` [`https://<SECURED_SMP_HOST>/` from `secured.properties`] | Landing page to probe |
 | `--max-load` [1.6], `--load-window` [60], `--min-avail-mb` [800], `--max-rss-mb` [1500], `--max-landing-ms` [2000], `--max-harness-mb` [6000] | Stop thresholds |
 | `--keep-db` | Keep the test databases after a clean teardown |
 | `--no-monitor` | No SSH sampling (local experiments only; never against the shared server under load) |

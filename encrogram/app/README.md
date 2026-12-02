@@ -7,7 +7,7 @@ Modelled on `TMessagesProj_App/build.gradle`, which stays untouched. Output: `en
 - `build.gradle` - identity, signing (upstream dummy keystore, debug only), `versionCode = ENC_VERSION_CODE*10+9` from `encrogram/encrogram.properties`,
   BuildConfig fields from git-ignored `encrogram/local.properties`: `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `SECURED_SMP_SERVER`, `SECURED_XFTP_SERVER`.
 - `src/debug/AndroidManifest.xml` - copy of upstream's debug SDK23 manifest with our label.
-- `src/main/AndroidManifest.xml` - `EncrogramApplication`, and the exported `SecuredLinkActivity` (autoVerify for https://encrogram.nytmanager.com/i and /a).
+- `src/main/AndroidManifest.xml` - `EncrogramApplication`, and the exported `SecuredLinkActivity` (autoVerify for https://chat.encrogram.co.uk/i, /a and /g).
 - `EncrogramApplication` - sets `BuildVars.APP_ID/APP_HASH` (if provided) before Telegram starts, installs the hooks, and installs `SecuredBackground` (notification icon, indigo accent, tap intent `app.encrogram.secured.OPEN_CHAT` + `secured_chat_id` to `LaunchActivity`); restarts the Secured background service at launch if it was on.
 - `EngineBootstrap` - builds `RelayConfig` and the engine; derives allowed hosts from the relay addresses.
 - `google-services.json` - upstream's dummy file plus client entries for our package names. FCM push will not work (sender mismatch); MVP has no push.

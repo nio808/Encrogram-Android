@@ -10,7 +10,7 @@ import org.telegram.ui.LaunchActivity;
 import app.encrogram.secured.SecuredUi;
 
 /**
- * Receives https://encrogram.nytmanager.com/i#..., /a#... and /g#... (group) links.
+ * Receives https://chat.encrogram.co.uk/i#..., /a#... and /g#... (group) links.
  *
  * It only checks the link's shape (https, our host, exact path, length) and contacts nothing; anything else is dropped. It hands the link, in memory only, to the Secured connect flow
  * (which runs the engine's checkLink before connecting) and brings the normal app forward. The Secured page

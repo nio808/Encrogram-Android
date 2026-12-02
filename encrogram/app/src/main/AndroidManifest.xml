@@ -51,7 +51,7 @@
             android:value="false" />
 
         <!--
-            Secured invite / address links (https://encrogram.nytmanager.com/i#... and /a#...).
+            Secured invite / address links (https://chat.encrogram.co.uk/i#... and /a#...).
             A tiny activity of our own, not a LaunchActivity hook. The activity is exported, so explicit intents
             can bypass this filter; the code re-checks https, our host, no user info, default port, exact path
             /i, /a or /g and a length limit, and drops anything else. A valid link goes to the Secured connect
@@ -71,7 +71,7 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" />
-                <data android:host="encrogram.nytmanager.com" />
+                <data android:host="chat.encrogram.co.uk" />
                 <data android:path="/i" />
                 <data android:path="/a" />
                 <data android:path="/g" />

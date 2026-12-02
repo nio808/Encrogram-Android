@@ -42,7 +42,6 @@ const DEFAULTS = {
   'contact-timeout': '600',
   'join-timeout': '600',
   'mesh-timeout': '1500',
-  'landing-url': 'https://encrogram.nytmanager.com/',
   'max-load': '1.6',
   'load-window': '60',
   'min-avail-mb': '800',
@@ -1242,6 +1241,7 @@ done
     const x = parseServer(this.xftp);
     if (!s || s.scheme !== 'smp' || s.fp !== pub.SECURED_SMP_FINGERPRINT || !s.hosts.includes(String(pub.SECURED_SMP_HOST).toLowerCase()) || s.port !== String(pub.SECURED_SMP_PORT)) throw new Error('SMP server in relay props does not match secured.properties');
     if (!x || x.scheme !== 'xftp' || x.fp !== pub.SECURED_XFTP_FINGERPRINT || !x.hosts.includes(String(pub.SECURED_XFTP_HOST).toLowerCase()) || x.port !== String(pub.SECURED_XFTP_PORT)) throw new Error('XFTP server in relay props does not match secured.properties');
+    o.landingUrl ??= `https://${pub.SECURED_SMP_HOST}/`;
     this.results.meta = {
       date: new Date().toISOString(), smp: stripPw(this.smp), xftp: stripPw(this.xftp), cliVersion: await this.cliVersion(),
       procs: o.procs, rts: o.rts, steps: o.steps, membersPerGroup: o.members + 1, steadySec: o.steadySec, gapSec: [o.minGap, o.maxGap],
