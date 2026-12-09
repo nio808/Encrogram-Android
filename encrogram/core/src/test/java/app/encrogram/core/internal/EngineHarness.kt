@@ -4,15 +4,19 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
+import app.encrogram.core.api.LockAccess
 import app.encrogram.core.api.EngineState
 import app.encrogram.core.api.MessageStatus
+import app.encrogram.core.api.RelayAccess
 import app.encrogram.core.api.RelayConfig
 import app.encrogram.core.api.SecuredCallback
 import app.encrogram.core.api.SecuredError
 import app.encrogram.core.api.SecuredListener
 import app.encrogram.core.api.SecuredMessage
 import app.encrogram.core.api.SecuredResult
+import app.encrogram.core.api.WipeState
 import app.encrogram.core.backup.BackupWiring
+import app.encrogram.core.backup.OwedEraseSender
 import app.encrogram.core.names.NamesHost
 import app.encrogram.core.names.NamesWiring
 import org.json.JSONObject
@@ -43,6 +47,18 @@ internal class EngineHarness(
     /** `@names`: a fake host, whose lookups run on [namesThread]; null: production's wiring (no names in [CONFIG]: off). */
     namesHost: NamesHost? = null,
     config: RelayConfig = CONFIG,
+    /** G3: the relay passwords and plan limits; OPEN (no plan gate) unless a test passes a [FakeRelayAccess]. */
+    access: RelayAccess = RelayAccess.OPEN,
+    /** Secured's locks; NONE (nothing is ever locked) unless a test passes a fake. */
+    lock: LockAccess = LockAccess.NONE,
+    /** K5: the group password carrier in the profile's fullName ([GroupLock.CARRIER_ENABLED]); false proves the switch. */
+    carrier: Boolean = GroupLock.CARRIER_ENABLED,
+    /** The rounds a "password to open" check value may ask for ([GroupLock.ROUNDS]); wider to read cheap test values. */
+    openRounds: IntRange = GroupLock.ROUNDS,
+    /** The installed wipe's state as the engine asks it; IDLE (no wipe owed) unless a test says otherwise. */
+    wipeState: () -> WipeState = { WipeState.IDLE },
+    /** F9: the process's sender of what an erase owes; none (the engine makes its own) unless a test passes one. */
+    owedSender: () -> OwedEraseSender? = { null },
 ) : AutoCloseable {
     val core = FakeCore()
     val main = TestMain()
@@ -50,8 +66,13 @@ internal class EngineHarness(
     val netThread = CountingThread("test-net")
     val namesThread = CountingThread("test-names")
     val listener = Recorder()
+    /** The engine's elapsedRealtime (the link drop's back-off): moved by hand, never by itself. */
+    val elapsed = AtomicLong(ELAPSED_START)
     private val names = namesHost?.let { host -> NamesWiring({ host }, { namesThread }) } ?: NamesWiring.PRODUCTION
-    val engine = SimplexSecuredEngine(TestContext(dir), config, core, main, engineThread, netThread, wake, backup, names) { "test-db-key" }
+    val engine = SimplexSecuredEngine(
+        TestContext(dir), config, core, main, engineThread, netThread, wake, backup, names, access, lock, carrier, openRounds,
+        { elapsed.get() }, wipeState, owedSender,
+    ) { "test-db-key" }
 
     /** Waits until the engine, network, names and main threads are empty and every pushed event reached the engine. */
     fun awaitIdle(timeoutMs: Long = 10_000) {
@@ -101,6 +122,9 @@ internal class EngineHarness(
     }
 
     companion object {
+        /** elapsedRealtime when a test starts: the phone has been up an hour. */
+        const val ELAPSED_START = 3_600_000L
+
         val CONFIG = RelayConfig(
             listOf(Samples.SMP),
             listOf(Samples.XFTP),

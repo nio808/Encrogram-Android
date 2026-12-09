@@ -2,6 +2,7 @@ package app.encrogram.core.background
 
 import app.encrogram.core.internal.SecuredLog
 import app.encrogram.core.internal.TestContext
+import app.encrogram.core.wipe.WipeLatch
 import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -70,5 +71,33 @@ class BackgroundStateTest {
         assertTrue(File(dir, "encrogram-secured").mkdirs())
         assertTrue(flag.createNewFile())
         assertTrue(BackgroundState.isEnabled(TestContext(dir)))
+    }
+
+    @Test
+    fun whileAWipeRunsNeitherTheFlagNorANewTapTokenIsWritten() {
+        val context = TestContext(dir)
+        WipeLatch.close()
+        try {
+            BackgroundState.setEnabled(context, true)
+            SecuredBackground.start(context)
+            BackgroundState.openToken(context)
+            assertFalse(File(dir, "encrogram-secured").exists())
+            assertFalse("nothing kept in memory either", BackgroundState.isEnabled(context))
+        } finally {
+            WipeLatch.open()
+        }
+        BackgroundState.setEnabled(context, true)
+        assertTrue("open again: written as before", flag.isFile)
+    }
+
+    @Test
+    fun theServiceStopsAtAnyStateCallAfterAWipeBeganEvenOnceTheLatchIsOpenAgain() {
+        val atStart = SecuredBackground.wipeCount()
+        assertFalse(SecuredService.stopsForWipe(atStart, SecuredBackground.wipeCount(), latchClosed = false))
+        assertTrue(SecuredService.stopsForWipe(atStart, SecuredBackground.wipeCount(), latchClosed = true))
+        SecuredBackground.wipeStarted()
+        assertTrue("a short wipe already opened the latch again", SecuredService.stopsForWipe(atStart, SecuredBackground.wipeCount(), latchClosed = false))
+        val later = SecuredBackground.wipeCount()
+        assertFalse("a service started after the wipe runs as before", SecuredService.stopsForWipe(later, SecuredBackground.wipeCount(), latchClosed = false))
     }
 }

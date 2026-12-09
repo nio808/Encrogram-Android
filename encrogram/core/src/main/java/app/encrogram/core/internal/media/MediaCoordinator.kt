@@ -71,6 +71,11 @@ internal class MediaCoordinator(
     private val pins: UploadPins = UploadPins(File(ledger.folder, PINS_FILE)),
     /** What retention passes measure file ages against: never ahead of the time that really passed. Next to the ledger. */
     private val retentionClock: RetentionClock = RetentionClock(File(ledger.folder, CLOCK_FILE), host::nowMs, host::elapsedMs),
+    /**
+     * The plan's say on a prepared file of this many plaintext bytes (G3, [app.encrogram.core.internal.PlanLimitRules]):
+     * null to keep it, else the refusal. Asked on the prep thread once the size is known; the file is then deleted.
+     */
+    private val sendCheck: (Long) -> SecuredError? = { null },
 ) {
     private val lock = Any()
     private var generation = 0L
@@ -116,6 +121,10 @@ internal class MediaCoordinator(
                 release(input)
                 val error = if (input is MediaInput.Recorded) voiceError(t) else prepError(t)
                 return@launch fail(callback, error, Ev.MEDIA_PREPARE_FAILED, tagOf(t))
+            }
+            sendCheck(p.sealed.plainSize)?.let { refusal ->
+                deleteSealed(p)
+                return@launch fail(callback, refusal, Ev.MEDIA_PREPARE_FAILED, "plan_size")
             }
             val token = synchronized(lock) {
                 if (gen == generation) tokens.incrementAndGet().also { prepared[it] = p } else null
@@ -461,6 +470,8 @@ internal class MediaCoordinator(
             "rcvFileError", "rcvFileSndCancelled", "sndFileError", "sndFileCancelled" -> {
                 if (ev.tag.startsWith("rcv") && file != null) ledger.remove(file.fileId)
                 if (ev.tag.startsWith("snd")) pins.remove(item.chatId, item.itemId)
+                // F10: refused for the file server's password; the row still shows its failure below.
+                if (ev.tag == "sndFileError" && file != null && FileStatusMapper.uploadAccessRefused(file)) host.uploadAccessRefused()
                 forget(item.chatId, item.itemId)
                 // Failure plus the core's error type (auth, blocked, noFile, relay, other): fixed tokens, never its text.
                 SecuredLog.w(Ev.MEDIA_FAILED, file?.let { f ->

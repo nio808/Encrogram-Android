@@ -12,6 +12,8 @@ import android.graphics.Color;
 
 import app.encrogram.core.background.NotificationConfig;
 import app.encrogram.core.api.SecuredDiagnostics;
+import app.encrogram.core.api.SecuredPlan;
+import app.encrogram.core.api.SecuredPlans;
 import app.encrogram.core.background.SecuredBackground;
 import app.encrogram.secured.SecuredUi;
 import org.telegram.utils.twidget.WidgetEngineService;
@@ -47,6 +49,14 @@ public class EncrogramApplication extends ApplicationLoader {
         applyIdentity();
         // Before Telegram reads its cached language packs: our app name must not come back as "Telegram".
         BrandStrings.stripCachedPacks();
+        // First of all Secured: a wipe that a dead process left is finished here, before any store is opened.
+        SecuredUi.setWipe(EngineBootstrap.wipe(this));
+        // The paid gate (no plan address in the build: a "not required" plan, and nothing changes). Before the engine can
+        // be asked for, so its first start already knows whether Secured is unlocked.
+        final SecuredPlan plan = EngineBootstrap.plan(this);
+        SecuredUi.setPlan(plan);
+        // Secured's own passcode and duress code: a peer of the plan, so it works whatever state the engine is in.
+        SecuredUi.setLock(EngineBootstrap.lock(this));
         SecuredUi.install(this, EngineBootstrap::create);
         SecuredUi.setReportAddress(BuildConfig.SECURED_ABUSE_EMAIL);
         SecuredUi.setPrivacyUrl(BuildConfig.SECURED_PRIVACY_URL);
@@ -57,6 +67,9 @@ public class EncrogramApplication extends ApplicationLoader {
         } catch (Throwable ignored) {
             // Android may refuse a foreground start from the background; the next launch or boot retries.
         }
+        // Picks up a renewal or a relay password change when the stored plan is due for a check. Never needed for the
+        // plan to keep working, and never locks Secured when it fails.
+        SecuredPlans.refreshIfDue(plan);
 
         super.onCreate();
         BrandStrings.install();

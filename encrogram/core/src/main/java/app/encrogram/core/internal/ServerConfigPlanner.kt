@@ -20,8 +20,12 @@ internal object ServerConfigPlanner {
 
     private val PROTOCOLS = listOf("smp" to "smpServers", "xftp" to "xftpServers")
 
-    /** A config problem, as a stable tag (safe for logs and error messages), or null when the config is usable. */
-    fun configProblem(config: RelayConfig): String? {
+    /**
+     * A config problem, as a stable tag (safe for logs and error messages), or null when the config is usable.
+     * [fromPlan]: the relay passwords come from the plan ([app.encrogram.core.api.RelayAccess.fromPlan]), so a gate-on
+     * build must hold none of its own: any written password is `password_in_build` (G3).
+     */
+    fun configProblem(config: RelayConfig, fromPlan: Boolean = false): String? {
         if (config.smpServers.isEmpty()) return "no_smp_server"
         if (config.xftpServers.isEmpty()) return "no_xftp_server"
         if (config.allowedHosts.isEmpty()) return "no_allowed_hosts"
@@ -31,6 +35,7 @@ internal object ServerConfigPlanner {
         if (xftp.any { it.scheme != "xftp" }) return "bad_xftp_address"
         // Our invites are short links on our SMP host: that host must pass our own link check.
         if (smp.any { s -> s.hosts.any { it !in config.allowedHosts } }) return "smp_host_not_allowed"
+        if (fromPlan && (config.smpServers + config.xftpServers).any { RelayAddresses.hasPassword(it) }) return "password_in_build"
         return null
     }
 
@@ -105,11 +110,18 @@ internal object ServerConfigPlanner {
      * re-added host never collides with its old row. Operator groups are not sent: their operators are disabled,
      * which already excludes their servers.
      */
-    fun customServersUpdate(body: JSONObject, config: RelayConfig): JSONArray {
+    fun customServersUpdate(body: JSONObject, config: RelayConfig): JSONArray =
+        customServersUpdate(body, config.smpServers, config.xftpServers)
+
+    /**
+     * The same for these [smp] and [xftp] addresses: the effective ones ([RelayAddresses.effective]), which carry the
+     * plan's passwords. The payload holds them, so it is sent to the core and never logged.
+     */
+    fun customServersUpdate(body: JSONObject, smp: List<String>, xftp: List<String>): JSONArray {
         val custom = customGroup(body)
         val group = JSONObject().put("operator", JSONObject.NULL)
         for ((scheme, key) in PROTOCOLS) {
-            val desired = (if (scheme == "smp") config.smpServers else config.xftpServers).mapNotNull { ServerAddress.parse(it) }
+            val desired = (if (scheme == "smp") smp else xftp).mapNotNull { ServerAddress.parse(it) }
             val deletions = JSONArray()
             val updates = JSONArray()
             val matched = HashSet<Int>()
@@ -154,7 +166,11 @@ internal object ServerConfigPlanner {
      * Checks a `userServers` body (read back after configuring) the way the engine will use it.
      * Returns null when the effective SMP and XFTP servers are exactly our relays, else a problem tag.
      */
-    fun verifyUserServers(body: JSONObject, config: RelayConfig): String? {
+    fun verifyUserServers(body: JSONObject, config: RelayConfig): String? =
+        verifyUserServers(body, config.smpServers, config.xftpServers)
+
+    /** The same for these [smp] and [xftp] addresses. Identity only: passwords are checked by [passwordsApplied]. */
+    fun verifyUserServers(body: JSONObject, smp: List<String>, xftp: List<String>): String? {
         val groups = body.optJSONArray("userServers") ?: return "no_user_servers"
         val operatorDomains = ArrayList<String>()
         groups.forEachObject { g ->
@@ -163,7 +179,7 @@ internal object ServerConfigPlanner {
             op.optJSONArray("serverDomains")?.let { ds -> for (i in 0 until ds.length()) ds.optString(i).takeIf { it.isNotEmpty() }?.let(operatorDomains::add) }
         }
         for ((scheme, key) in PROTOCOLS) {
-            val desired = (if (scheme == "smp") config.smpServers else config.xftpServers).mapNotNull { ServerAddress.parse(it) }
+            val desired = (if (scheme == "smp") smp else xftp).mapNotNull { ServerAddress.parse(it) }
             // A disabled operator's domain covering our host would make the engine drop our server (then fall back).
             if (desired.any { d -> d.hosts.any { h -> operatorDomains.any { dom -> h.endsWith(dom.lowercase()) } } }) {
                 return "${scheme}_host_matches_operator_domain"
@@ -191,6 +207,28 @@ internal object ServerConfigPlanner {
             if (leftover) return "${scheme}_leftover_custom_server"
         }
         return null
+    }
+
+    /**
+     * A `userServers` body read back holds exactly the passwords of [smp] and [xftp] (G3): every used custom entry for
+     * one of these relays carries that address's password (none when it has none). The core writes the server with its
+     * auth part (ProtoServerWithAuth's JSON), so this proves the plan's passwords reached it. Pair with
+     * [verifyUserServers], which proves the relays themselves. Never logs a password.
+     */
+    fun passwordsApplied(body: JSONObject, smp: List<String>, xftp: List<String>): Boolean {
+        val custom = customGroup(body) ?: return false
+        for ((scheme, key) in PROTOCOLS) {
+            val desired = (if (scheme == "smp") smp else xftp).map { (ServerAddress.parse(it) ?: return false) to RelayAddresses.passwordOf(it) }
+            val used = ArrayList<String>()
+            custom.optJSONArray(key).forEachObject { srv ->
+                if (srv.optBoolean("enabled", false) && !srv.optBoolean("deleted", false)) srv.str("server")?.let(used::add)
+            }
+            for ((addr, password) in desired) {
+                val entries = used.filter { u -> ServerAddress.parse(u)?.sameRelayExact(addr) == true }
+                if (entries.isEmpty() || entries.any { RelayAddresses.passwordOf(it) != password }) return false
+            }
+        }
+        return true
     }
 
     private fun customGroup(body: JSONObject): JSONObject? {

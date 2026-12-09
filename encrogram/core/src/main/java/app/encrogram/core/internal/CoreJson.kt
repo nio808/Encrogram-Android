@@ -241,6 +241,11 @@ internal data class CoreGroup(
     val avatar: MediaPreview? = null,
     /** The group's disappearing-message timer in seconds while it is on ([CoreJson.groupTimedTtl]), else null. */
     val timedTtlSeconds: Int? = null,
+    /**
+     * groupProfile.fullName exactly as the owner's phone wrote it ([CoreJson.groupLockText]): the carrier of the group's
+     * password settings, read only through [CoreJson.groupLock]. Never shown, never part of a name, never logged.
+     */
+    val lockText: String = "",
 ) {
     val chatId: Long get() = GROUP_CHAT_ID_BASE + groupId
     val invited: Boolean get() = myStatus == "invited"
@@ -600,6 +605,36 @@ internal object CoreJson {
         if (!p.has("fullName") || p.isNull("fullName")) p.put("fullName", "")
         return p
     }
+
+    // ---- the group's password settings in its profile's fullName ([GroupLock]) ----
+
+    /**
+     * The GroupProfile for `/_group_profile` with the group's password settings ([GroupLock.format]) as its `fullName`:
+     * [GroupLock.Settings.NONE] writes the empty fullName every group had before. Like [groupProfileUpdate], [groupProfile]
+     * is the group's profile as stored now and every other field is copied as it is; it is built also when the value is
+     * already that (a retry after a relay timeout must still reach the members). With [carrier] off the fullName is left
+     * as it is: nothing is ever written there then.
+     */
+    fun groupLockUpdate(groupProfile: JSONObject, settings: GroupLock.Settings, carrier: Boolean = GroupLock.CARRIER_ENABLED): JSONObject {
+        val p = groupProfile.deepCopy()
+        if (carrier) p.put("fullName", GroupLock.format(settings))
+        if (!p.has("fullName") || p.isNull("fullName")) p.put("fullName", "")
+        return p
+    }
+
+    /** A GroupProfile's `fullName` as it is, the carrier of [GroupLock] (empty when absent). Never shown or logged. */
+    fun groupLockText(groupProfile: JSONObject?): String = groupProfile?.str("fullName").orEmpty()
+
+    /** [g]'s password settings ([GroupLock.read]: null = damaged, NONE with [carrier] off; [rounds]: [GroupLock.ROUNDS]). */
+    fun groupLock(g: CoreGroup, carrier: Boolean = GroupLock.CARRIER_ENABLED, rounds: IntRange = GroupLock.ROUNDS): GroupLock.Settings? =
+        GroupLock.read(g.lockText, carrier, rounds)
+
+    /** The same from a GroupProfile as stored now (the owner's edit, so the other switch is kept as it is). */
+    fun groupLockInProfile(
+        groupProfile: JSONObject?,
+        carrier: Boolean = GroupLock.CARRIER_ENABLED,
+        rounds: IntRange = GroupLock.ROUNDS,
+    ): GroupLock.Settings? = GroupLock.read(groupLockText(groupProfile), carrier, rounds)
 
     /** Sets (or removes, null) a profile's `image`; true when that changed it. */
     private fun setImage(profile: JSONObject, dataUrl: String?): Boolean {
@@ -1076,6 +1111,7 @@ internal object CoreJson {
                 ?.optLong("byContactId", 0L)?.takeIf { it > 0 },
             avatar = Avatars.of(profile?.str("image")),
             timedTtlSeconds = groupTimedTtl(g),
+            lockText = groupLockText(profile),
         )
     }
 

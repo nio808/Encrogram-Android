@@ -14,6 +14,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -43,6 +44,9 @@ abstract class SecuredBackupScreen extends BaseFragment implements SecuredScreen
     protected LinearLayout content;
     private ScrollView scroll;
     private FlagSecureReason flagSecure;
+    private SecuredLockCurtain curtain;
+    /** The area under the action bar the curtain lies over. */
+    private FrameLayout body;
 
     abstract int titleRes();
 
@@ -54,15 +58,33 @@ abstract class SecuredBackupScreen extends BaseFragment implements SecuredScreen
         return SecuredResourcesProvider.get();
     }
 
+    /**
+     * Also after onFragmentDestroy on this same instance (a tablet's pane re-layout, see
+     * {@link SecuredChatActivity#onFragmentCreate}): with the view kept, the curtain is attached again and the screen
+     * gets {@link #onRevived}. FLAG_SECURE comes back in onResume.
+     */
     @Override
     public boolean onFragmentCreate() {
+        destroyed = false;
         try {
             engine = SecuredUi.engine();
         } catch (Throwable t) {
             engine = null;
         }
-        return super.onFragmentCreate();
+        if (!super.onFragmentCreate()) return false;
+        if (fragmentView != null && body != null) {
+            Kit.reviveFragment(this);
+            attachCurtain();
+            onRevived();
+        }
+        return true;
     }
+
+    /**
+     * The view was kept through a destroy and create (a pane re-layout): bring back what this screen's onFragmentDestroy
+     * took down beyond the base's (a field's ticker, a listener that onResume does not add again). Nothing by default.
+     */
+    void onRevived() {}
 
     @Override
     public View createView(Context context) {
@@ -90,18 +112,47 @@ abstract class SecuredBackupScreen extends BaseFragment implements SecuredScreen
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(24), dp(20), dp(24), dp(24));
         scroll.addView(content, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        column.addView(scroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 0, 1f));
+        // The area under the action bar, so the passcode's cover can lie over it (a LinearLayout can't stack) and
+        // the back arrow stays usable.
+        body = new FrameLayout(context);
+        body.addView(scroll, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
+        column.addView(body, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 0, 1f));
 
         // The 12 words must never reach a password manager's "save password" offer.
         column.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         fragmentView = column;
         onBuild(context);
+        attachCurtain();
         return fragmentView;
+    }
+
+    /** One curtain per view, over [body] (createView can run again on a theme change; a revived view keeps its body). */
+    private void attachCurtain() {
+        if (curtain != null) curtain.detach();
+        curtain = SecuredLockCurtain.attach(this, body, this::onCovered, this::onUnlocked);
+    }
+
+    /** The passcode's cover appeared over this screen: forget anything half-typed. */
+    void onCovered() {}
+
+    /** The cover went away: load again what the engine refused meanwhile. */
+    void onUnlocked() {}
+
+    /** True while the passcode's cover is over this screen. */
+    protected boolean covered() {
+        return curtain != null && curtain.covered();
+    }
+
+    @Override
+    public void onPause() {
+        super.onPause();
+        if (curtain != null) curtain.onPause();
     }
 
     @Override
     public void onResume() {
         super.onResume();
+        if (curtain != null) curtain.onResume();
         SecuredUi.nudgeLink();   // a link that waited (passcode, transition) shows now that this screen is resumed
         // Same protection as the other Secured screens: out of Recents thumbnails and screenshots.
         if (flagSecure == null && getParentActivity() != null) {
@@ -128,6 +179,7 @@ abstract class SecuredBackupScreen extends BaseFragment implements SecuredScreen
     @Override
     public void onFragmentDestroy() {
         destroyed = true;
+        if (curtain != null) curtain.detach();
         if (flagSecure != null) flagSecure.detach();
         super.onFragmentDestroy();
     }
@@ -172,6 +224,16 @@ abstract class SecuredBackupScreen extends BaseFragment implements SecuredScreen
     }
 
     protected static void setError(TextView view, CharSequence message) {
+        setLine(view, message, Theme.key_text_RedBold);
+    }
+
+    /** The error line used for a plain note that is not an error (grey, like {@link #para}); null hides it. */
+    protected static void setNote(TextView view, CharSequence message) {
+        setLine(view, message, Theme.key_windowBackgroundWhiteGrayText);
+    }
+
+    private static void setLine(TextView view, CharSequence message, int colorKey) {
+        view.setTextColor(Kit.color(colorKey));
         view.setText(message);
         view.setVisibility(message == null ? View.GONE : View.VISIBLE);
     }

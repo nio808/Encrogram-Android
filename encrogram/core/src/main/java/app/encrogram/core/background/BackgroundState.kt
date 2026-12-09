@@ -6,6 +6,7 @@ package app.encrogram.core.background
 
 import android.content.Context
 import app.encrogram.core.internal.SecuredLog
+import app.encrogram.core.wipe.WipeLatch
 import java.io.File
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -21,8 +22,8 @@ internal object BackgroundState {
 
     /**
      * The flag as this process last read or wrote it; null until then (H11: setEnabled runs on the main thread, on
-     * every Secured screen). The file changes only through this object and "Reset Secured", which deletes the whole
-     * folder and then calls [forget].
+     * every Secured screen). The file changes only through this object, "Reset Secured" and "Erase Secured on this
+     * phone", which delete the whole folder; [forget] follows (the wipe's in the engine's reopen).
      */
     @Volatile private var enabled: Boolean? = null
 
@@ -37,8 +38,12 @@ internal object BackgroundState {
         }
     }
 
-    /** Touches the disk only when [value] differs from what this process last knew. */
+    /**
+     * Touches the disk only when [value] differs from what this process last knew. Not at all while "Erase Secured on
+     * this phone" runs ([WipeLatch]): the flag goes with the folder, and writing it would make the folder again.
+     */
     fun setEnabled(context: Context, value: Boolean) {
+        if (WipeLatch.closed) return
         if (enabled == value) return
         synchronized(this) {
             if (enabled == value) return
@@ -58,7 +63,7 @@ internal object BackgroundState {
         }
     }
 
-    /** "Reset Secured" deleted the folder with the flag in it: the next call reads or writes the disk again. */
+    /** "Reset Secured" or a wipe deleted the folder with the flag in it: the next call reads or writes the disk again. */
     fun forget() {
         synchronized(this) { enabled = null }
     }
@@ -73,20 +78,27 @@ internal object BackgroundState {
     fun openToken(context: Context): String {
         token?.let { return it }
         val f = file(context, "open_token")
-        val t = try {
+        val stored = try {
             if (f.isFile) f.readText().trim().takeIf { it.length == 32 } else null
         } catch (_: Throwable) {
             null
-        } ?: ByteArray(16).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }.also {
-            try {
-                f.parentFile?.mkdirs()
-                f.writeText(it)
-            } catch (e: Throwable) {
-                SecuredLog.crash(SecuredLog.Ev.BG_START_REFUSED, e)
-            }
         }
-        token = t
-        return t
+        if (stored != null) {
+            token = stored
+            return stored
+        }
+        val fresh = ByteArray(16).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
+        // A wipe runs ([WipeLatch]): neither written (it would make the folder again) nor kept, so a tap intent read
+        // meanwhile matches nothing, and the token is made for good once the wipe is over.
+        if (WipeLatch.closed) return fresh
+        try {
+            f.parentFile?.mkdirs()
+            f.writeText(fresh)
+        } catch (e: Throwable) {
+            SecuredLog.crash(SecuredLog.Ev.BG_START_REFUSED, e)
+        }
+        token = fresh
+        return fresh
     }
 
     fun isOpenToken(context: Context, candidate: String?): Boolean =

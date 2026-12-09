@@ -39,6 +39,12 @@ final class AvatarPhotos {
     private AvatarPhotos() {
     }
 
+    /** A wipe started ({@link SecuredUi#forgetAll}): the decoded photos of the old profile's contacts go with it. */
+    static synchronized void forget() {
+        CACHE.evictAll();
+        BAD.clear();
+    }
+
     /** The decoded photo, or null when there is none or it cannot be used. Never recycle the result. */
     @Nullable
     static synchronized Bitmap bitmap(@Nullable MediaPreview preview) {

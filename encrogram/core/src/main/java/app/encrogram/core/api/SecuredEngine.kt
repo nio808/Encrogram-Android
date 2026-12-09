@@ -78,6 +78,14 @@ interface SecuredEngine {
      */
     fun connect(link: String, callback: SecuredCallback<Unit>)
 
+    /**
+     * Connects using a locked group link ([LinkCheck.NeedsPassword]) and the password typed for it. Ok: what the password
+     * led to ([LockAnswer]): OPENED means the link opened and the join has started as in [connect]; WRONG that it didn't
+     * open (nothing was sent anywhere); WIPED that it was this phone's duress code. Err: as [connect].
+     * [password] is overwritten when done.
+     */
+    fun connect(link: String, password: CharArray, callback: SecuredCallback<LockAnswer>) = notYet(callback)
+
     /** Sends text. Same as `sendMessage(chatId, text, null, callback)`. */
     fun sendText(chatId: Long, text: String, callback: SecuredCallback<SecuredMessage>)
 
@@ -164,8 +172,9 @@ interface SecuredEngine {
      * Deletes Secured from this phone and starts over (b3). Stops the engine, then deletes both databases, the database
      * key and its Keystore key, every media file, the 12 words and the backup's local records, archive flags and every
      * other Secured file, and clears Secured notifications. Contacts are not told. Telegram's files are never touched.
-     * Works when RUNNING and when FAILED; ends in [EngineState.NEEDS_PROFILE] (create a profile, or [restore] with the
-     * 12 words). Can't be undone. Fails with [SecuredError.Kind.STORAGE] when a file couldn't be deleted (try again).
+     * Works when RUNNING, when FAILED and when locked ([EngineState.NEEDS_PLAN]); ends in [EngineState.NEEDS_PROFILE]
+     * (create a profile, or [restore] with the 12 words), or, with no plan, in NEEDS_PLAN with no profile ([profile] is
+     * null). Can't be undone. Fails with [SecuredError.Kind.STORAGE] when a file couldn't be deleted (try again).
      */
     fun resetSecured(callback: SecuredCallback<Unit>) = notYet(callback)
 
@@ -197,6 +206,37 @@ interface SecuredEngine {
 
     /** Leaves the group; the chat stays until deleted. */
     fun leaveGroup(chatId: Long, callback: SecuredCallback<Unit>) = notYet(callback)
+
+    // ---- group passwords (research/locks-and-duress.md section 3.3). Two independent locks, each set by the owner. ----
+
+    /** Which passwords the group has, and whether this phone may change them. Memory and the local store only. */
+    fun groupProtection(chatId: Long, callback: SecuredCallback<GroupProtection>) = notYet(callback)
+
+    /**
+     * "Password to join": locks the group's invite link with [password] (null turns it off). Owner only. Either way the
+     * group gets a NEW link (the one shared before must die); Ok carries it: the locked link when a password was set,
+     * the plain one when it was turned off. While it is on, [groupLink] answers the locked link and only the owner can
+     * get a link. It locks the invite only: adding a contact directly still works, and nobody is removed.
+     * Err [SecuredError.Kind.NOT_ALLOWED]: not the owner, or shorter than [GroupProtection.MIN_PASSWORD_LENGTH].
+     * [password] is overwritten when done.
+     */
+    fun setJoinPassword(chatId: Long, password: CharArray?, callback: SecuredCallback<SecuredInvite>) = notYet(callback)
+
+    /**
+     * "Password to open": every member's phone asks for [password] before it shows this group (null turns it off).
+     * Owner only; the setting travels to members in the group's profile. A lock on the screen, not extra encryption:
+     * builds before 0.3.0 and changed apps do not ask. Err as [setJoinPassword]. [password] is overwritten when done.
+     */
+    fun setOpenPassword(chatId: Long, password: CharArray?, callback: SecuredCallback<Unit>) = notYet(callback)
+
+    /**
+     * Tries [typed] as the group's "password to open". Ok: what it led to ([LockAnswer]); OPENED opens the group until
+     * [closeGroup], the passcode session's end or the app's restart. [typed] is overwritten when done.
+     */
+    fun openGroup(chatId: Long, typed: CharArray, callback: SecuredCallback<LockAnswer>) = notYet(callback)
+
+    /** The chat screen closed: a group with a "password to open" is locked again. */
+    fun closeGroup(chatId: Long) {}
 
     // ---- media (docs/media-plan.md). Handles are (chatId, messageId); nothing here names a server or protocol. ----
     // File events never reach onMessageReceived (one message, one notification): states arrive as onMessageChanged,
@@ -303,14 +343,19 @@ interface SecuredEngine {
     /**
      * Settings, "Delete Secured profile": deletes your personal link on our relay first, then the backup copies on our
      * server (when backup is on; a failure stops here with NETWORK, nothing deleted), then everything [resetSecured]
-     * deletes. Ends in [EngineState.NEEDS_PROFILE]. Contacts aren't told; their chats with you stop working. Telegram's
+     * deletes. Ends in [EngineState.NEEDS_PROFILE], or, with no plan, in NEEDS_PLAN with no profile. Contacts aren't told; their chats with you stop working. Telegram's
      * files are never touched. Can't be undone.
      *
      * The personal link counts as gone only when our relay says so. When it can't be proven gone (offline, our relay not
      * answering, a delete sent earlier that the relay still holds, a link this phone can't ask about), Delete stops with
      * [SecuredError.Kind.LINK_NOT_CONFIRMED] and nothing deleted, unless [linkMayStay]: the user chose "Delete anyway",
      * so Delete goes on and the result says the link may stay on our server (an error message on a finished Delete,
-     * like a backup copy that stayed; [EngineState.NEEDS_PROFILE] tells a finished Delete from a stopped one).
+     * like a backup copy that stayed; a null [profile] in NEEDS_PROFILE or NEEDS_PLAN tells a finished Delete from a
+     * stopped one).
+     *
+     * While locked ([EngineState.NEEDS_PLAN]) the phone has no relay password, so a personal link can't be removed from
+     * our relay: with a link stored or a link delete still remembered, Delete stops with [SecuredError.Kind.NEEDS_PLAN]
+     * and nothing deleted, unless [linkMayStay]. With no link it runs as usual.
      */
     fun deleteSecured(linkMayStay: Boolean, callback: SecuredCallback<Unit>) = notYet(callback)
 
@@ -540,7 +585,18 @@ const val BACKUP_LIMIT_BYTES: Long = 20L * 1024 * 1024
 /** What [SecuredEngine.findBackup] found: when that backup was made. */
 data class BackupInfo(val createdAtMs: Long)
 
-enum class EngineState { NOT_STARTED, STARTING, NEEDS_PROFILE, RUNNING, FAILED }
+/**
+ * [NEEDS_PLAN]: Secured is locked because there is no active plan ([RelayAccess.grant] is null). It is not a failure
+ * and is never shown as one. The database is open and the SimpleX core is NOT started: nothing is sent or received and
+ * no relay is contacted. What still works: [SecuredEngine.profile], [SecuredEngine.chats], [SecuredEngine.showPhrase],
+ * [SecuredEngine.deleteSecured] and [SecuredEngine.resetSecured]. So the chat LIST shows, but one chat's messages do
+ * not open: the core serves that read only with the chat started (its `withUser`; seen on a device, 6 December 2026),
+ * and the engine answers [SecuredError.Kind.NEEDS_PLAN] with a readable sentence. The read is still passed to the
+ * core, so a later core that can serve it stopped would work without a change here. Either way nothing reaches a
+ * relay. The engine leaves this state by itself when the plan unlocks (to [NEEDS_PROFILE] or [RUNNING]) and returns to
+ * it when the plan ends while running.
+ */
+enum class EngineState { NOT_STARTED, STARTING, NEEDS_PROFILE, RUNNING, FAILED, NEEDS_PLAN }
 
 interface SecuredListener {
     fun onStateChanged(state: EngineState) {}
@@ -596,6 +652,22 @@ data class SecuredError(val kind: Kind, val message: String) {
          * from our relay. Nothing was deleted. The UI offers "Try again" and "Delete anyway" (`linkMayStay = true`).
          */
         LINK_NOT_CONFIRMED,
+        /** Secured is locked ([EngineState.NEEDS_PLAN]). The UI offers "Enter code". */
+        NEEDS_PLAN,
+        /** [SecuredPlan.activate]: the server refused the code (unknown, ended, revoked, in use on too many phones). Nothing changed. */
+        CODE_REFUSED,
+        /**
+         * The plan on this phone is working but doesn't include this ([PlanLimits]: a guest pass sending a file or
+         * creating a group, a file or a group above the plan's size, an @name). The message says what; the UI shows the
+         * message as it is. Last, so the kinds before it keep their ordinals.
+         */
+        PLAN_LIMIT,
+        /**
+         * The content is behind a lock on this phone that hasn't been opened: Secured's passcode ([SecuredLock]) or the
+         * group's "password to open" ([SecuredEngine.openGroup]). Nothing is wrong with the engine; the UI shows the lock
+         * view. After [PLAN_LIMIT], so the kinds before it keep their ordinals.
+         */
+        LOCKED,
     }
 }
 
@@ -643,7 +715,29 @@ data class ChatSummary @JvmOverloads constructor(
      */
     val foreignRelay: Boolean = false,    /** The contact's or group's photo, untrusted: decode with bounds. */
     val avatar: MediaPreview? = null,
+    /** Group: its invite link is locked with a password ([SecuredEngine.setJoinPassword]). */
+    val joinPassword: Boolean = false,
+    /** Group: members' phones ask for a password before showing it ([SecuredEngine.setOpenPassword]). */
+    val openPassword: Boolean = false,
+    /**
+     * This chat's content is withheld right now: the passcode session is locked, or the group has a "password to open"
+     * that hasn't been typed in this session. The preview fields above are then empty, and [SecuredEngine.messages]
+     * answers [SecuredError.Kind.LOCKED].
+     */
+    val contentLocked: Boolean = false,
 )
+
+/**
+ * A group's two password locks.
+ *
+ * @param canChange this phone is the group's owner.
+ */
+data class GroupProtection(val joinPassword: Boolean, val openPassword: Boolean, val canChange: Boolean) {
+    companion object {
+        const val MIN_PASSWORD_LENGTH = 8
+        const val MAX_PASSWORD_LENGTH = 64
+    }
+}
 
 data class SecuredMessage @JvmOverloads constructor(
     val chatId: Long,
@@ -775,4 +869,6 @@ sealed class LinkCheck {
     object Approved : LinkCheck()
     data class UnapprovedRelay(val host: String) : LinkCheck()
     object Malformed : LinkCheck()
+    /** A group link locked with a password, on our own host: [SecuredEngine.connect] with the password opens it. */
+    object NeedsPassword : LinkCheck()
 }

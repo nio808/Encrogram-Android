@@ -41,6 +41,8 @@ final class ChatRowMapper {
         EventWords events;
         /** A contact or a group member is on a relay Encrogram does not run: sending is paused. */
         String pausedDirect = "Paused", pausedGroup = "Paused";
+        /** The chat's content is withheld (a group's password to open, or the passcode): its row says only this. */
+        String locked = "🔒 Locked";
 
         interface EventWords {
             String text(app.encrogram.core.api.GroupEvent event, app.encrogram.core.api.ChatKind kind);
@@ -95,6 +97,11 @@ final class ChatRowMapper {
         boolean group;
         boolean invited;
         boolean channel;
+        /**
+         * The engine withholds this chat's content ({@link ChatSummary#getContentLocked}): the row says "Locked", never a
+         * preview or a draft, and TalkBack reads "Locked" with no time.
+         */
+        boolean locked;
         /** Contact or group photo from the engine (untrusted bytes); null keeps the letter avatar. */
         app.encrogram.core.api.MediaPreview avatar;
 
@@ -102,7 +109,7 @@ final class ChatRowMapper {
         boolean sameAs(Row o) {
             return o != null && chatId == o.chatId && outgoing == o.outgoing && tick == o.tick && pinned == o.pinned
                     && muted == o.muted && unread == o.unread && dateSeconds == o.dateSeconds && timed == o.timed && archived == o.archived
-                    && saved == o.saved && group == o.group && invited == o.invited && channel == o.channel
+                    && saved == o.saved && group == o.group && invited == o.invited && channel == o.channel && locked == o.locked
                     && (avatar == o.avatar || (avatar != null && avatar.equals(o.avatar)))
                     && java.util.Objects.equals(name, o.name) && java.util.Objects.equals(message, o.message);
         }
@@ -131,6 +138,10 @@ final class ChatRowMapper {
         }
         if (r.invited) {
             r.message = labels.invitation;   // no preview of anything before you join
+        } else if (c.getContentLocked()) {
+            // The engine already blanked the preview; the row still never builds one from what is left (no "You:", tick or sender).
+            r.locked = true;
+            r.message = labels.locked;
         } else if (c.getForeignRelay() && !r.saved) {
             r.message = r.group ? labels.pausedGroup : labels.pausedDirect;   // honest status instead of a preview
         } else if (!c.getReady() && !r.saved) {
@@ -151,8 +162,9 @@ final class ChatRowMapper {
                 r.message = String.format(labels.senderFormat, c.getLastMessageSender(), text);
             }
         }
-        // AR9: an unsent draft replaces the preview (grey: Telegram's red "Draft:" needs an upstream hook).
-        final SecuredUi.Draft draft = r.invited || c.getForeignRelay() || (!c.getReady() && !r.saved) ? null : SecuredUi.draft(r.chatId);
+        // AR9: an unsent draft replaces the preview (grey: Telegram's red "Draft:" needs an upstream hook). A locked row
+        // never shows one: the draft is the chat's content too.
+        final SecuredUi.Draft draft = r.invited || r.locked || c.getForeignRelay() || (!c.getReady() && !r.saved) ? null : SecuredUi.draft(r.chatId);
         if (draft != null) {
             r.message = SecuredUi.draftLabel() + draft.text.replace('\n', ' ');
             r.outgoing = false;
@@ -292,6 +304,12 @@ final class ChatRowMapper {
                 ChatKind.GROUP, 3, app.encrogram.core.api.MemberRole.MEMBER, false, "Ann", true);
         r = map(g, labels, now);
         check(bad, "invited row: invitation text, no preview", "Invitation to join".equals(r.message) && r.invited);
+        g = new ChatSummary(gBase + 4, "Club", "secret", 1000, 1, false, true, true, MessageStatus.DELIVERED, false, false, false, null,
+                ChatKind.GROUP, 3, app.encrogram.core.api.MemberRole.MEMBER, true, "Ann", false, null, false, null, false, null,
+                false, true, true);
+        r = map(g, labels, now);
+        check(bad, "locked row: Locked, no preview, no tick, no time", r.locked && labels.locked.equals(r.message)
+                && !r.outgoing && r.tick == Tick.NONE && !r.timed);
         return bad;
     }
 

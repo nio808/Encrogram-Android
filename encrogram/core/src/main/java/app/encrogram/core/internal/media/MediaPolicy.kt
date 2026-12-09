@@ -9,7 +9,10 @@ internal data class MediaPolicyConfig(
     val autoVoiceBytes: Long = 2L * MIB,
     val autoGifBytes: Long = 5L * MIB,
     val autoVideoBytes: Long = 10L * MIB,
-    /** Largest file we send or receive while on the shared server. */
+    /**
+     * Largest file we send or receive: the product's own ceiling (the same as PlanLimits.PRODUCT_MAX_FILE_BYTES). A plan
+     * may lower what we send ([app.encrogram.core.internal.PlanLimitRules.fileSize]); receiving always uses this.
+     */
     val capBytes: Long = 100L * MIB,
     /** Largest file [readMediaBytes] loads into the heap. */
     val readBytesLimit: Long = 16L * MIB,

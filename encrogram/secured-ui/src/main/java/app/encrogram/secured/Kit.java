@@ -17,6 +17,7 @@ import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.PopupWindow;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.core.graphics.ColorUtils;
@@ -25,8 +26,15 @@ import org.telegram.messenger.AndroidUtilities;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.Components.AvatarDrawable;
+import org.telegram.ui.Components.Bulletin;
+import org.telegram.ui.Components.ItemOptions;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Map;
+import java.util.Set;
+import java.util.WeakHashMap;
 
 /** Small view helpers for the Secured screens. Colours come from our provider, so they follow the theme. */
 final class Kit {
@@ -49,10 +57,140 @@ final class Kit {
         }
     }
 
-    /** The one way a Secured screen shows a dialog or sheet: FLAG_SECURE first, then Telegram's showDialog (null during a screen transition). */
+    /**
+     * A tablet's pane re-layout (LaunchActivity.checkLayout) runs onFragmentDestroy and then onFragmentCreate on the same
+     * screen and keeps its view. BaseFragment's own part of that destroy is undone here: finished (finishFragment and
+     * removeSelfFromStack, which a wipe uses to close the screen, would do nothing) and the action bar switched off (its
+     * back arrow). Called from onFragmentCreate when the view was kept.
+     */
+    static void reviveFragment(BaseFragment fragment) {
+        fragment.isFinished = false;
+        fragment.setFinishing(false);
+        final org.telegram.ui.ActionBar.ActionBar bar = fragment.getActionBar();
+        if (bar != null) bar.setEnabled(true);
+    }
+
+    // ---- what a screen shows, for the passcode's cover ------------------------------------------------------------
+    //
+    // Every dialog, sheet and popup a Secured screen opens is remembered per screen (weak keys and weak values: a closed
+    // screen or dialog is simply forgotten), so the cover can close them all (dismissAll). While a screen is covered,
+    // show and showOver open nothing: a late callback (a picker result, a timer, an engine answer) must not put a sheet
+    // on top of the cover. Main thread only.
+
+    private static final Map<BaseFragment, ArrayList<WeakReference<Object>>> shown = new WeakHashMap<>();
+    private static final Set<BaseFragment> covered = Collections.newSetFromMap(new WeakHashMap<>());
+
+    /**
+     * The one way a Secured screen shows a dialog or sheet: FLAG_SECURE first, then Telegram's showDialog. Null during a
+     * screen transition, and while the passcode covers the screen (callers already treat null as "not shown").
+     */
     static Dialog show(BaseFragment fragment, Dialog d) {
         secure(d);
-        return fragment.showDialog(d);
+        if (covered.contains(fragment)) return null;
+        final Dialog result = fragment.showDialog(d);
+        if (result != null) remember(fragment, result);
+        return result;
+    }
+
+    /**
+     * For the lock's own dialogs ("Forgot passcode?", "Erase everything?") and the few that reveal nothing of Secured
+     * (signing in to Telegram): shown over the cover too, still secured and remembered.
+     */
+    static Dialog showAlways(BaseFragment fragment, Dialog d) {
+        secure(d);
+        final Dialog result = fragment.showDialog(d);
+        if (result != null) remember(fragment, result);
+        return result;
+    }
+
+    /**
+     * A dialog or sheet on top of one the screen already shows (showDialog would close that one): FLAG_SECURE, shown,
+     * remembered. Null, and nothing shown, while the passcode covers the screen.
+     */
+    static Dialog showOver(BaseFragment fragment, Dialog d) {
+        secure(d);
+        if (fragment == null || covered.contains(fragment)) return null;
+        d.show();
+        remember(fragment, d);
+        return d;
+    }
+
+    /** A Dialog, PopupWindow or Telegram ItemOptions menu the screen opened itself, so {@link #dismissAll} closes it. */
+    static void remember(BaseFragment fragment, Object window) {
+        if (fragment == null || window == null) return;
+        ArrayList<WeakReference<Object>> list = shown.get(fragment);
+        if (list == null) {
+            list = new ArrayList<>();
+            shown.put(fragment, list);
+        }
+        for (int i = list.size() - 1; i >= 0; i--) {
+            if (list.get(i).get() == null) list.remove(i);
+        }
+        list.add(new WeakReference<>(window));
+    }
+
+    /** Closes everything this screen showed through Kit, and Telegram's own dialog slot of the screen. */
+    static void dismissAll(BaseFragment fragment) {
+        if (fragment == null) return;
+        final ArrayList<WeakReference<Object>> list = shown.remove(fragment);
+        if (list != null) {
+            for (WeakReference<Object> ref : list) dismiss(ref.get());
+        }
+        try {
+            fragment.dismissCurrentDialog();
+        } catch (Throwable ignored) {
+            // already gone
+        }
+    }
+
+    /** The passcode covers [fragment] (true) or no longer does: {@link #show} and {@link #showOver} follow it. */
+    static void setCovered(BaseFragment fragment, boolean on) {
+        if (fragment == null) return;
+        if (on) covered.add(fragment);
+        else covered.remove(fragment);
+    }
+
+    static boolean isCovered(BaseFragment fragment) {
+        return fragment != null && covered.contains(fragment);
+    }
+
+    /**
+     * The one way a Secured screen shows a bulletin. Telegram adds a bulletin to the screen's parent, above the
+     * passcode's (or a group's) cover, so nothing shows while [fragment] is covered: an "action failed" or "copied"
+     * line, or the recorder's "stopped", would sit on the lock screen. Null when not shown.
+     */
+    static Bulletin showBulletin(BaseFragment fragment, Bulletin bulletin) {
+        if (fragment == null || bulletin == null || isCovered(fragment)) return null;
+        return bulletin.show();
+    }
+
+    /**
+     * A system toast for an answer that can arrive late (its sheet or screen may be gone). A toast is drawn above every
+     * window, the cover included, so nothing shows while Secured is covered (the passcode, a lock that can't be read,
+     * a wipe). Under the cover the answer is dropped, as the cover's own rule: nothing of Secured above it.
+     */
+    static void toast(Context context, CharSequence text, int duration) {
+        if (context == null || text == null || SecuredLockCurtain.coveredNow()) return;
+        Toast.makeText(context, text, duration).show();
+    }
+
+    static void toast(Context context, int textRes, int duration) {
+        if (context == null) return;
+        toast(context, context.getString(textRes), duration);
+    }
+
+    private static void dismiss(Object window) {
+        try {
+            if (window instanceof Dialog) {
+                if (((Dialog) window).isShowing()) ((Dialog) window).dismiss();
+            } else if (window instanceof PopupWindow) {
+                if (((PopupWindow) window).isShowing()) ((PopupWindow) window).dismiss();
+            } else if (window instanceof ItemOptions) {
+                ((ItemOptions) window).dismiss();
+            }
+        } catch (Throwable ignored) {
+            // its window is gone already
+        }
     }
 
     /**

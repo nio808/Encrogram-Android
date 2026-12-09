@@ -43,12 +43,20 @@ public final class SecuredResourcesProvider implements Theme.ResourcesProvider {
 
     /** Chat background: the theme's grey with the same faint indigo cast (the "Encro Lattice" wallpaper comes later). */
     public static int chatBackground() {
-        return ColorUtils.blendARGB(Theme.getColor(Theme.key_windowBackgroundGray), INDIGO_FILL_LIGHT, dark() ? 0.06f : 0.05f);
+        return opaque(ColorUtils.blendARGB(Theme.getColor(Theme.key_windowBackgroundGray), INDIGO_FILL_LIGHT, dark() ? 0.06f : 0.05f));
+    }
+
+    /**
+     * blendARGB truncates its float sums, so two opaque colours can come back with alpha 254. A page background must be
+     * fully opaque: the lock cover is drawn in it, and at alpha 254 what lies beneath shows through at 1/255 contrast.
+     */
+    static int opaque(int color) {
+        return color | 0xFF000000;
     }
 
     private static int tinted(int key) {
         // A barely visible indigo cast on the page and the bar: blend 4 percent (light) or 6 percent (dark).
-        return ColorUtils.blendARGB(Theme.getColor(key), INDIGO_FILL_LIGHT, dark() ? 0.06f : 0.04f);
+        return opaque(ColorUtils.blendARGB(Theme.getColor(key), INDIGO_FILL_LIGHT, dark() ? 0.06f : 0.04f));
     }
 
     @Override

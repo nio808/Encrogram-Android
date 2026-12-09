@@ -138,8 +138,11 @@ final class SecuredSendMediaSheet {
             if (!sending) discardOnce();
             notifyClosed();
         });
-        Kit.secure(sheet);
-        sheet.show();
+        // Remembered for the passcode's cover, which closes it (and so discards the file). Covered already: never shown.
+        if (Kit.showOver(host.fragment(), sheet) == null) {
+            discardOnce();
+            notifyClosed();
+        }
     }
 
     private View fileRow(Context context, int textColor, int grayColor) {

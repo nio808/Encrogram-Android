@@ -165,7 +165,7 @@ final class SecuredBackupSettingsActivity extends SecuredBackupScreen {
                 if (result instanceof SecuredResult.Err) {
                     actionError = c.getString(R.string.sec_bs_action_failed);
                 } else {
-                    Toast.makeText(c, R.string.sec_bs_now_done, Toast.LENGTH_SHORT).show();
+                    Kit.toast(c, R.string.sec_bs_now_done, Toast.LENGTH_SHORT);   // a late answer: nothing above the cover
                 }
                 refresh();
             }));

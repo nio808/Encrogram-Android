@@ -94,6 +94,12 @@ final class SecuredNewGroupActivity extends SecuredGroupScreen {
         return addToChatId != 0;
     }
 
+    /** Adding people to a group is one of its sub-screens: its "password to open" covers it like the chat. */
+    @Override
+    long lockedGroupId() {
+        return adding() ? addToChatId : SecuredLockCurtain.NO_GROUP;
+    }
+
     @Override
     CharSequence title(Context context) {
         return context.getString(adding() ? (channel ? R.string.secgroup_add_subscribers : R.string.secgroup_add_members)
@@ -274,13 +280,13 @@ final class SecuredNewGroupActivity extends SecuredGroupScreen {
                 final boolean failed = result instanceof SecuredResult.Err;
                 if (thenOpen) {
                     if (failed && appContext != null) {
-                        Toast.makeText(appContext, appContext.getString(R.string.secgroup_add_partial_failed, errorText((SecuredResult.Err) result)), Toast.LENGTH_LONG).show();
+                        Kit.toast(appContext, appContext.getString(R.string.secgroup_add_partial_failed, errorText((SecuredResult.Err) result)), Toast.LENGTH_LONG);
                     }
                     openChat(chatId);
                 } else if (failed) {
                     showError(getParentActivity().getString(R.string.secgroup_action_failed, errorText((SecuredResult.Err) result)));
                 } else {
-                    if (appContext != null) Toast.makeText(appContext, R.string.secgroup_add_done, Toast.LENGTH_SHORT).show();
+                    if (appContext != null) Kit.toast(appContext, R.string.secgroup_add_done, Toast.LENGTH_SHORT);   // not over a cover
                     finishFragment();
                 }
             }));

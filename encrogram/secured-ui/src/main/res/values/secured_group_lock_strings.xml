@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- A group's two passwords (owner, 7 December 2026; research/locks-and-duress.md section 3.3). Plain and honest:
+         "password to open" is a lock on the screen, not extra encryption; "password to join" locks the invite link only.
+         Never "encrypted with a password", never "nobody can read". -->
+
+    <!-- Group info (owner): the section, its two switches and their help lines -->
+    <string name="secgrouplock_section">Passwords</string>
+    <string name="secgrouplock_join">Password to join</string>
+    <string name="secgrouplock_join_help">People need this password to use the group\'s invite link. It locks the link only: you can still add contacts directly, and nobody is removed.</string>
+    <string name="secgrouplock_open">Password to open</string>
+    <string name="secgrouplock_open_help">Every member\'s phone asks for this password before it shows the group. It is a lock on the screen, not extra encryption. Members on older versions of the app are not asked.</string>
+    <string name="secgrouplock_change">Change password</string>
+    <string name="secgrouplock_changing">Changing…</string>
+    <string name="secgrouplock_join_on">Password to join is on</string>
+    <string name="secgrouplock_open_on">Password to open is on</string>
+
+    <!-- Turning a password on or changing it: the sheet -->
+    <string name="secgrouplock_password">Group password</string>
+    <string name="secgrouplock_again">Enter it again</string>
+    <string name="secgrouplock_too_short">At least %1$d characters</string>
+    <string name="secgrouplock_mismatch">The two entries don\'t match</string>
+    <string name="secgrouplock_join_new_link">The group gets a new invite link. The old link stops working.</string>
+
+    <!-- Turning a password off: the question -->
+    <string name="secgrouplock_join_off_text">The group gets a new invite link without a password. The locked link stops working.</string>
+    <string name="secgrouplock_open_off_text">Members\' phones stop asking for a password before they show the group.</string>
+    <string name="secgrouplock_turn_off">Turn off</string>
+
+    <!-- Group info (members): one line per lock that is on -->
+    <string name="secgrouplock_member_join">This group\'s invite link has a password.</string>
+    <string name="secgrouplock_member_open">This group asks for a password before it opens.</string>
+
+    <!-- The invite link sheet while the password to join is on -->
+    <string name="secgrouplock_link_needs">This link needs the group\'s password. Send the password separately.</string>
+    <string name="secgrouplock_link_new_how">For a new link, change the password to join.</string>
+
+    <!-- The connect sheet: a locked group link -->
+    <string name="secgrouplock_connect_needs">This group link has a password.</string>
+    <string name="secgrouplock_join_button">Join</string>
+
+    <!-- Opening a group with a password to open -->
+    <string name="secgrouplock_open_title">This group asks for a password</string>
+    <string name="secgrouplock_open_button">Open</string>
+    <string name="secgrouplock_ask_owner">Ask the group\'s owner.</string>
+    <!-- The same cover on the owner's own phone, which is asked like every member's -->
+    <string name="secgrouplock_owner_hint">You set this password. Type it to open the group on this phone; then you can change it or turn it off in the group\'s info.</string>
+    <string name="secgrouplock_wrong">Wrong password</string>
+
+    <!-- Outside the chat -->
+    <string name="secgrouplock_locked">Locked</string>
+    <string name="secgrouplock_row_locked">🔒 Locked</string>
+    <string name="secgrouplock_open_first">Open the group first.</string>
+</resources>

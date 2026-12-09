@@ -15,7 +15,11 @@ import java.nio.file.Path
  *    CtrlGate closed around the store's close, so no native file call is still writing);
  * 2. phrase thread: [Steps.wipePhrase], after any "show / store 12 words" in flight;
  * 3. backup thread: [Steps.wipeBackup], after any upload or restore fetch in flight;
- * 4. engine thread again: [Steps.wipeFiles], then [Steps.reopen] (a fresh, empty store: NEEDS_PROFILE), then [Steps.end].
+ * 4. engine thread again, by [Scope]:
+ *    - [Scope.RESET]: [Steps.wipeFiles], then [Steps.reopen] (a fresh, empty store: NEEDS_PROFILE), then [Steps.end];
+ *    - [Scope.QUIESCE] (a wipe's quiesce, [app.encrogram.core.wipe.WipePart]): [Steps.dropMemory], then [Steps.end].
+ *      The wipe destroys the keys and deletes the files itself and reopens the engine later, so [Steps.wipeFiles] and
+ *      [Steps.reopen] are never called.
  *
  * A step that throws is logged; the chain still reaches [Steps.end], with an error when the stop, the file wipe or
  * the reopen failed. Pure: the engine supplies the hops and the steps, tests supply their own.
@@ -25,13 +29,19 @@ internal class SecuredReset(
     private val onPhrase: (() -> Unit) -> Unit,
     private val onWorker: (() -> Unit) -> Unit,
     private val steps: Steps,
+    private val scope: Scope = Scope.RESET,
 ) {
+    /** Where the chain ends: the whole reset, or a wipe's quiesce (everything stopped and dropped, nothing deleted). */
+    enum class Scope { RESET, QUIESCE }
+
     interface Steps {
-        /** Engine thread. False when a reset is already under way: nothing else runs. */
+        /** Engine thread. False when a reset (or, for [Scope.QUIESCE], another clearing) is already under way: nothing else runs. */
         fun begin(): Boolean
         fun stopEngine()
         fun wipePhrase()
         fun wipeBackup()
+        /** [Scope.QUIESCE] only, engine thread: what is held in memory of the store's files goes. (RESET does it in [wipeFiles].) */
+        fun dropMemory() {}
         /** False when something couldn't be deleted. */
         fun wipeFiles(): Boolean
         /** Null when the new store is open and the engine waits for a profile; else why not. */
@@ -53,6 +63,10 @@ internal class SecuredReset(
     }
 
     private fun finish() {
+        if (scope == Scope.QUIESCE) {
+            attempt("memory") { steps.dropMemory() }
+            return steps.end(null)
+        }
         var wiped = false
         attempt("files") { wiped = steps.wipeFiles() }
         if (!wiped) return steps.end(SecuredError(SecuredError.Kind.STORAGE, ErrorMapper.RESET_INCOMPLETE))

@@ -22,13 +22,16 @@ import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.Cells.HeaderCell;
 import org.telegram.ui.Cells.ShadowSectionCell;
 import org.telegram.ui.Cells.TextCell;
+import org.telegram.ui.Cells.TextCheckCell;
 import org.telegram.ui.Cells.TextInfoPrivacyCell;
 import org.telegram.ui.Components.AvatarDrawable;
+import org.telegram.ui.Components.BulletinFactory;
 import org.telegram.ui.Components.ItemOptions;
 import org.telegram.ui.Components.LayoutHelper;
 import org.telegram.ui.Components.RecyclerListView;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -36,22 +39,28 @@ import app.encrogram.core.api.ChatAction;
 import app.encrogram.core.api.ChatKind;
 import app.encrogram.core.api.ChatSummary;
 import app.encrogram.core.api.GroupMember;
+import app.encrogram.core.api.GroupProtection;
 import app.encrogram.core.api.MediaPreview;
 import app.encrogram.core.api.MemberRole;
 import app.encrogram.core.api.MemberStatus;
+import app.encrogram.core.api.SecuredInvite;
 import app.encrogram.core.api.SecuredResult;
 
 /**
  * Group and channel info, opened from the chat header. Built on the ChannelAdminLogActivity pattern (a plain screen
  * of Telegram cells), never on ProfileActivity, which is Telegram-bound.
  *
- * Reuse: HeaderCell, TextCell, TextInfoPrivacyCell, ShadowSectionCell, ItemOptions, AlertDialog and AvatarDrawable as
- * they are; {@link SecuredMemberRow} for people; {@link SecuredGroupDialogs#confirmDelete} for leave and delete; the
- * profile header look is a small copy ({@link ProfileHeader}).
+ * Reuse: HeaderCell, TextCell, TextCheckCell, TextInfoPrivacyCell, ShadowSectionCell, ItemOptions, AlertDialog and
+ * AvatarDrawable as they are; {@link SecuredMemberRow} for people; {@link SecuredGroupDialogs#confirmDelete} for leave and
+ * delete; the profile header look is a small copy ({@link ProfileHeader}).
+ * <p>
+ * "Passwords" (owner, 7 December 2026): the rows and what each does come from {@link SecuredGroupLockState} (the table);
+ * the password itself from {@link SecuredGroupPasswordSheet}; the state from {@code groupProtection}, read again after
+ * every change and on every chat-list change. While a call runs its switch says "Changing…" and nothing else is tappable.
  */
 final class SecuredGroupInfoActivity extends SecuredGroupScreen {
 
-    private static final int T_PROFILE = 0, T_SHADOW = 1, T_ACTION = 2, T_INFO = 3, T_HEADER = 4, T_MEMBER = 5;
+    private static final int T_PROFILE = 0, T_SHADOW = 1, T_ACTION = 2, T_INFO = 3, T_HEADER = 4, T_MEMBER = 5, T_CHECK = 6;
     private static final int A_ADD = 1, A_LINK = 2, A_LEAVE = 3, A_DELETE = 4;
     private static final int I_FACTS = 1, I_MEMBERS_ERROR = 2, I_PAUSED = 3;
     private static final int A_PHOTO = 5, A_PHOTO_REMOVE = 6, A_REPORT = 8, REQUEST_PHOTO = 0x5EC4;
@@ -59,15 +68,28 @@ final class SecuredGroupInfoActivity extends SecuredGroupScreen {
     private static final class Row {
         final int type;
         final int id;
+        /** A row of the "Passwords" section (its cell type is [type]); null for every other row. */
+        final SecuredGroupLockState.Row lock;
 
         Row(int type, int id) {
+            this(type, id, null);
+        }
+
+        Row(int type, int id, SecuredGroupLockState.Row lock) {
             this.type = type;
             this.id = id;
+            this.lock = lock;
         }
     }
 
     private final long chatId;
     private ChatSummary summary;
+    /** The group's two passwords as last read; null until read (or when this build has none): no section. */
+    private GroupProtection protection;
+    /** The password call that runs, or null. Separate from [busy] (the photo and leave calls). */
+    private SecuredGroupLockState.Busy lockBusy;
+    /** Bumped per read: an older read's answer never overwrites the one after a change. */
+    private int protectionSeq;
     private final List<GroupMember> members = new ArrayList<>();
     private String membersError;
     private final List<Row> rows = new ArrayList<>();
@@ -83,6 +105,12 @@ final class SecuredGroupInfoActivity extends SecuredGroupScreen {
 
     @Override
     long watchedChatId() {
+        return chatId;
+    }
+
+    /** The group's "password to open" covers its info like its chat. */
+    @Override
+    long lockedGroupId() {
         return chatId;
     }
 
@@ -117,10 +145,12 @@ final class SecuredGroupInfoActivity extends SecuredGroupScreen {
         listView.setOnItemClickListener((view, position) -> {
             if (position < 0 || position >= rows.size()) return;
             final Row r = rows.get(position);
-            if (r.type == T_ACTION) onAction(r.id);
+            if (r.lock != null) onLockRow(r.lock);
+            else if (r.type == T_ACTION) onAction(r.id);
             else if (r.type == T_MEMBER) onMember(view, r.id);
         });
         loadMembers();
+        loadProtection();
         return v;
     }
 
@@ -128,6 +158,7 @@ final class SecuredGroupInfoActivity extends SecuredGroupScreen {
     void onEngineChanged() {
         refreshSummary();
         loadMembers();
+        loadProtection();
     }
 
     private void refreshSummary() {
@@ -187,6 +218,11 @@ final class SecuredGroupInfoActivity extends SecuredGroupScreen {
         if (admin()) {
             rows.add(new Row(T_ACTION, A_ADD));
             rows.add(new Row(T_ACTION, A_LINK));
+            rows.add(new Row(T_SHADOW, 0));
+        }
+        final List<SecuredGroupLockState.Row> lockRows = SecuredGroupLockState.rows(protection);
+        if (!lockRows.isEmpty()) {
+            for (SecuredGroupLockState.Row lr : lockRows) rows.add(new Row(cellTypeOf(lr), 0, lr));
             rows.add(new Row(T_SHADOW, 0));
         }
         rows.add(new Row(T_HEADER, 0));
@@ -265,6 +301,124 @@ final class SecuredGroupInfoActivity extends SecuredGroupScreen {
         return false;
     }
 
+    // ---- passwords (owner, 7 December 2026) --------------------------------------------------------------------
+
+    private static int cellTypeOf(SecuredGroupLockState.Row r) {
+        if (r.isSwitch()) return T_CHECK;
+        if (r.isChange()) return T_ACTION;
+        if (r.isLine()) return T_INFO;
+        return T_HEADER;
+    }
+
+    private boolean joinPasswordOn() {
+        return SecuredGroupLockState.on(SecuredGroupLockState.Lock.JOIN, protection) || (summary != null && summary.getJoinPassword());
+    }
+
+    /** Reads the two passwords again; an Err keeps what was known (the engine enforces either way). */
+    private void loadProtection() {
+        if (engine == null || destroyed) return;
+        final int mine = ++protectionSeq;
+        try {
+            engine.groupProtection(chatId, result -> ui(() -> {
+                if (destroyed || mine != protectionSeq) return;
+                if (result instanceof SecuredResult.Ok) {
+                    protection = ((SecuredResult.Ok<GroupProtection>) result).getValue();
+                }
+                rebuild();
+            }));
+        } catch (Throwable ignored) {
+            // no section: the passwords stay as the engine has them
+        }
+    }
+
+    private void onLockRow(SecuredGroupLockState.Row row) {
+        if (engine == null || destroyed || covered()) return;
+        final SecuredGroupLockState.Lock lock = row.lock;
+        switch (SecuredGroupLockState.tap(row, protection, lockBusy)) {
+            case ASK_NEW:
+                SecuredGroupPasswordSheet.show(this, lock == SecuredGroupLockState.Lock.JOIN, password -> setPassword(lock, password));
+                break;
+            case CONFIRM_OFF:
+                confirmOff(lock);
+                break;
+            default:
+                break;
+        }
+    }
+
+    private void confirmOff(SecuredGroupLockState.Lock lock) {
+        final Context c = getParentActivity();
+        if (c == null) return;
+        final boolean join = lock == SecuredGroupLockState.Lock.JOIN;
+        final AlertDialog.Builder b = new AlertDialog.Builder(c, SecuredResourcesProvider.get());
+        b.setTitle(c.getString(join ? R.string.secgrouplock_join : R.string.secgrouplock_open));
+        b.setMessage(c.getString(join ? R.string.secgrouplock_join_off_text : R.string.secgrouplock_open_off_text));
+        b.setNegativeButton(c.getString(R.string.sec_list_cancel), null);
+        b.setPositiveButton(c.getString(R.string.secgrouplock_turn_off), (d, w) -> setPassword(lock, null));
+        Kit.show(this, b.create());
+    }
+
+    /**
+     * Sets ([password]) or turns off (null) one password. The switch says "Changing…" until the answer; the engine
+     * overwrites [password], and so does the answer here (a build whose engine lacks the call never touched it).
+     */
+    private void setPassword(SecuredGroupLockState.Lock lock, char[] password) {
+        if (engine == null || destroyed || lockBusy != null) {
+            zero(password);
+            return;
+        }
+        final SecuredGroupLockState.Busy call = new SecuredGroupLockState.Busy(lock, password != null);
+        lockBusy = call;
+        rebuild();
+        try {
+            if (lock == SecuredGroupLockState.Lock.JOIN) {
+                engine.setJoinPassword(chatId, password, result -> ui(() -> {
+                    zero(password);
+                    final boolean ok = result instanceof SecuredResult.Ok;
+                    passwordSet(call, ok ? null : (SecuredResult.Err) result,
+                            ok ? ((SecuredResult.Ok<SecuredInvite>) result).getValue() : null);
+                }));
+            } else {
+                engine.setOpenPassword(chatId, password, result -> ui(() -> {
+                    zero(password);
+                    passwordSet(call, result instanceof SecuredResult.Ok ? null : (SecuredResult.Err) result, null);
+                }));
+            }
+        } catch (Throwable t) {
+            zero(password);   // the call threw before the engine took it
+            if (lockBusy == call) lockBusy = null;
+            rebuild();
+            showThrown(t, R.string.secgroup_action_failed);
+        }
+    }
+
+    /** [err] null: Ok. The protection moves to the call's result until the re-read; an Err leaves it, so the switch goes back. */
+    private void passwordSet(SecuredGroupLockState.Busy call, SecuredResult.Err err, SecuredInvite invite) {
+        if (lockBusy == call) lockBusy = null;
+        if (destroyed) return;
+        if (err != null) {
+            showError(errorText(err));
+            rebuild();
+            loadProtection();
+            return;
+        }
+        protection = SecuredGroupLockState.applied(protection, call);
+        rebuild();
+        loadProtection();
+        if (!call.turnsOn) return;
+        if (call.lock == SecuredGroupLockState.Lock.JOIN) {
+            // The new locked link (the old one stopped working): shown at once, to share with the password sent apart.
+            SecuredGroupLinkSheet.showInvite(this, engine, chatId, channel(), true, invite);
+        } else if (getParentActivity() != null) {
+            Kit.showBulletin(this, BulletinFactory.of(this).createSimpleBulletin(org.telegram.messenger.R.raw.chats_infotip,
+                    getParentActivity().getString(R.string.secgrouplock_open_on)));
+        }
+    }
+
+    private static void zero(char[] code) {
+        if (code != null) Arrays.fill(code, '\0');
+    }
+
     private String displayName() {
         return summary != null ? summary.getDisplayName() : "";
     }
@@ -288,7 +442,7 @@ final class SecuredGroupInfoActivity extends SecuredGroupScreen {
         } else if (id == A_ADD) {
             presentFragment(new SecuredNewGroupActivity(chatId, channel()));
         } else if (id == A_LINK) {
-            SecuredGroupLinkSheet.show(this, engine, chatId, channel());
+            SecuredGroupLinkSheet.show(this, engine, chatId, channel(), joinPasswordOn());
         } else if (id == A_REPORT) {
             SecuredAbuseSheet.showForChat(this, true, displayName());
         } else if (id == A_LEAVE) {
@@ -389,6 +543,7 @@ final class SecuredGroupInfoActivity extends SecuredGroupScreen {
         }
         o.show();
         Kit.securePopup(o.actionBarPopupWindow);
+        Kit.remember(this, o);   // the passcode's cover closes it
     }
 
     /** One plain sentence, then the engine call; the list reloads either way so "Blocked" shows the real state. */
@@ -522,6 +677,11 @@ final class SecuredGroupInfoActivity extends SecuredGroupScreen {
         adapter = new RecyclerListView.SelectionAdapter() {
             @Override
             public boolean isEnabled(RecyclerView.ViewHolder holder) {
+                final int pos = holder.getAdapterPosition();
+                if (pos >= 0 && pos < rows.size() && rows.get(pos).lock != null) {
+                    // A password row: the table decides (off while a call runs, never for lines and the header).
+                    return SecuredGroupLockState.enabled(rows.get(pos).lock, protection, lockBusy);
+                }
                 final int t = holder.getItemViewType();
                 return t == T_ACTION || t == T_MEMBER;
             }
@@ -553,6 +713,9 @@ final class SecuredGroupInfoActivity extends SecuredGroupScreen {
                     case T_INFO:
                         v = new TextInfoPrivacyCell(context, SecuredResourcesProvider.get());
                         break;
+                    case T_CHECK:
+                        v = new TextCheckCell(context, SecuredResourcesProvider.get());
+                        break;
                     case T_HEADER:
                         v = new HeaderCell(context, SecuredResourcesProvider.get());
                         break;
@@ -568,9 +731,14 @@ final class SecuredGroupInfoActivity extends SecuredGroupScreen {
             public void onBindViewHolder(RecyclerView.ViewHolder holder, int position) {
                 final Row r = rows.get(position);
                 final Context c = holder.itemView.getContext();
+                if (r.lock != null) {
+                    bindLockRow(holder.itemView, r.lock, c);
+                    return;
+                }
                 switch (r.type) {
                     case T_ACTION: {
                         final TextCell cell = (TextCell) holder.itemView;
+                        cell.setAlpha(1f);   // a recycled "Change password" row may have been dimmed
                         final boolean nextIsAction = position + 1 < rows.size() && rows.get(position + 1).type == T_ACTION;
                         final boolean ch = channel();
                         if (r.id == A_PHOTO) {
@@ -618,6 +786,50 @@ final class SecuredGroupInfoActivity extends SecuredGroupScreen {
             }
         };
         return adapter;
+    }
+
+    /** One row of the "Passwords" section, drawn from the table only. */
+    private void bindLockRow(View itemView, SecuredGroupLockState.Row lr, Context c) {
+        final boolean join = lr.lock == SecuredGroupLockState.Lock.JOIN;
+        if (lr.isSwitch()) {
+            final TextCheckCell cell = (TextCheckCell) itemView;
+            final String label = c.getString(join ? R.string.secgrouplock_join : R.string.secgrouplock_open);
+            final boolean checked = SecuredGroupLockState.checked(lr, protection, lockBusy);
+            if (SecuredGroupLockState.progress(lr, lockBusy)) {
+                cell.setTextAndValueAndCheck(label, c.getString(R.string.secgrouplock_changing), checked, false, false);
+            } else {
+                cell.setTextAndCheck(label, checked, false);   // its help line follows: no divider
+                // Telegram's cell only hides the value: a screen reader would go on reading "Changing…".
+                cell.getValueTextView().setText(null);
+            }
+            cell.setEnabled(SecuredGroupLockState.enabled(lr, protection, lockBusy), null);
+        } else if (lr.isChange()) {
+            final TextCell cell = (TextCell) itemView;
+            cell.setTextAndIcon(c.getString(R.string.secgrouplock_change), org.telegram.messenger.R.drawable.msg_edit, false);
+            cell.setColors(Theme.key_windowBackgroundWhiteBlueIcon, Theme.key_windowBackgroundWhiteBlueText4);
+            cell.setAlpha(SecuredGroupLockState.enabled(lr, protection, lockBusy) ? 1f : 0.5f);
+        } else if (lr.isLine()) {
+            final TextInfoPrivacyCell cell = (TextInfoPrivacyCell) itemView;
+            final int text;
+            switch (lr) {
+                case JOIN_HELP:
+                    text = R.string.secgrouplock_join_help;
+                    break;
+                case OPEN_HELP:
+                    text = R.string.secgrouplock_open_help;
+                    break;
+                case JOIN_INFO:
+                    text = R.string.secgrouplock_member_join;
+                    break;
+                default:
+                    text = R.string.secgrouplock_member_open;
+                    break;
+            }
+            cell.setText(c.getString(text));
+            cell.setBackgroundColor(Kit.color(Theme.key_windowBackgroundWhite));
+        } else {
+            ((HeaderCell) itemView).setText(c.getString(R.string.secgrouplock_section));
+        }
     }
 
     // ---- profile header (small copy of the look of ProfileActivity's header) ----------------------------------

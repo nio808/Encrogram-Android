@@ -120,8 +120,8 @@ final class SecuredReportSheet {
                     }
                     sheet.dismiss();
                     if (fragment.getParentActivity() != null) {
-                        BulletinFactory.of(fragment).createSimpleBulletin(org.telegram.messenger.R.raw.chats_infotip,
-                                c.getString(R.string.secsafe_report_sent)).show();
+                        Kit.showBulletin(fragment, BulletinFactory.of(fragment).createSimpleBulletin(org.telegram.messenger.R.raw.chats_infotip,
+                                c.getString(R.string.secsafe_report_sent)));
                     }
                 }));
             } catch (Throwable t) {

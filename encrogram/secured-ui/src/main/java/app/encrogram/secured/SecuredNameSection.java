@@ -57,6 +57,11 @@ final class SecuredNameSection {
 
     /** The suffix when this build has @names, else null (the section is hidden). Never contacts a server. */
     private String suffix() {
+        return suffixOf(engine);
+    }
+
+    /** The same answer for screens that only mention @names (the Plan screen). */
+    static String suffixOf(SecuredEngine engine) {
         try {
             return engine != null && engine.namesEnabled() ? engine.namesSuffix() : null;
         } catch (Throwable t) {
@@ -80,6 +85,7 @@ final class SecuredNameSection {
         if (suffix() == null) return;
         if (state == null) load();
         if (state.view == SecuredNameState.View.HIDDEN) return;
+        final boolean claimAllowed = SecuredPlanGate.allows(SecuredPlanLimits.Feature.CLAIM_NAME);
 
         final HeaderCell header = new HeaderCell(c, rp);
         header.setText(c.getString(R.string.secname_header));
@@ -93,7 +99,8 @@ final class SecuredNameSection {
                 content.addView(info(c, rp, c.getString(R.string.secname_loading)));
                 break;
             case NONE:
-                content.addView(info(c, rp, c.getString(R.string.secname_none_text)));
+                // A plan without an @name (a guest pass) says so instead of offering "Get".
+                content.addView(info(c, rp, c.getString(claimAllowed ? R.string.secname_none_text : R.string.secplan_name_not_included)));
                 break;
             case REQUESTED:
                 content.addView(status(c, c.getString(R.string.secname_requested, shown)));
@@ -113,6 +120,7 @@ final class SecuredNameSection {
         // The actions come from the one tested table, in its order; a mail action needs an address to mail to.
         final List<SecuredNameActions.Action> actions = new ArrayList<>();
         for (SecuredNameActions.Action action : SecuredNameActions.of(state.view)) {
+            if (action == SecuredNameActions.Action.GET && !claimAllowed) continue;   // the plan's limits (one helper)
             if (!SecuredNameActions.needsMail(action) || SecuredAbuseSheet.available()) actions.add(action);
         }
         for (int i = 0; i < actions.size(); i++) {

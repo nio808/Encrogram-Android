@@ -156,8 +156,8 @@ final class SecuredContactInfoActivity extends SecuredGroupScreen {
                         new ChatAction.SetDisappearing(ttl == 0 ? null : Integer.valueOf(ttl)), () -> {
                             final Context c = getParentActivity();
                             if (c != null && ttl != 0) {
-                                BulletinFactory.of(this).createSimpleBulletin(org.telegram.messenger.R.raw.chats_infotip,
-                                        c.getString(R.string.secchat_disappear_saved, name())).show();
+                                Kit.showBulletin(this, BulletinFactory.of(this).createSimpleBulletin(org.telegram.messenger.R.raw.chats_infotip,
+                                        c.getString(R.string.secchat_disappear_saved, name())));
                             }
                         }));
                 break;
@@ -187,15 +187,26 @@ final class SecuredContactInfoActivity extends SecuredGroupScreen {
         }
     }
 
+    /** Locked: the plan's code sheet (that is what is missing). Otherwise the engine is simply not up yet. */
+    private void showNotRunning() {
+        final Context c = getParentActivity();
+        if (c == null) return;
+        if (SecuredPlanGate.isLocked(engine)) {
+            SecuredPlanGate.showCodeSheet(this, null);
+            return;
+        }
+        showError(c.getString(R.string.sec_r2i_not_running));
+    }
+
     private void fail(SecuredResult.Err err) {
+        if (SecuredPlanGate.offerCodeFor(this, err.getError())) return;   // locked: the code sheet, not a bare message
         final Context c = getParentActivity();
         showError(c == null ? err.getError().getMessage() : c.getString(R.string.sec_r2i_failed, err.getError().getMessage()));
     }
 
     private void chatAction(ChatAction action, Runnable onOk) {
         if (!running()) {
-            final Context c = getParentActivity();
-            if (c != null) showError(c.getString(R.string.sec_r2i_not_running));
+            showNotRunning();
             return;
         }
         try {
@@ -212,8 +223,7 @@ final class SecuredContactInfoActivity extends SecuredGroupScreen {
 
     private void openVerify() {
         if (!running()) {
-            final Context c = getParentActivity();
-            if (c != null) showError(c.getString(R.string.sec_r2i_not_running));
+            showNotRunning();
             return;
         }
         try {
@@ -245,8 +255,8 @@ final class SecuredContactInfoActivity extends SecuredGroupScreen {
                     if (code != null && !verified) {
                         showError(c.getString(R.string.secchat_verify_failed));
                     } else {
-                        BulletinFactory.of(this).createSimpleBulletin(org.telegram.messenger.R.raw.chats_infotip,
-                                c.getString(code != null ? R.string.secchat_verify_done : R.string.secchat_verify_cleared)).show();
+                        Kit.showBulletin(this, BulletinFactory.of(this).createSimpleBulletin(org.telegram.messenger.R.raw.chats_infotip,
+                                c.getString(code != null ? R.string.secchat_verify_done : R.string.secchat_verify_cleared)));
                     }
                 }
                 refreshSummary();

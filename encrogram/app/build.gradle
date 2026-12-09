@@ -32,6 +32,25 @@ def encVersionName = encProps.getProperty('ENC_VERSION_NAME', '0.1.0-mvp')
 def securedProps = loadProps(rootProject.file('encrogram/secured.properties'))
 def smpHost = (securedProps.getProperty('SECURED_SMP_HOST') ?: '').trim()
 def q = { String s -> '"' + (s ?: '').replace('\\', '\\\\').replace('"', '\\"') + '"' }
+// Paid gate (docs/plan-protocol.md): where the plan service lives and its public keys. Public, not secrets. Read
+// from encrogram/secured.properties; encrogram/local.properties may override both for a test build. Empty base
+// address: no gate, and Secured works as before.
+def planProp = { String k -> ((localProps.getProperty(k) ?: securedProps.getProperty(k)) ?: '').trim() }
+def planBase = planProp('SECURED_PLAN_BASE_URL')
+def planKeys = planProp('SECURED_PLAN_KEYS')
+def planOn = !planBase.isEmpty()
+// A typo here would otherwise open Secured to everyone (an address the app can't use means "no gate"), so stop the build.
+if (planOn && !(planBase ==~ 'https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/([A-Za-z0-9._~-]+/)*')) {
+    throw new GradleException("SECURED_PLAN_BASE_URL must look like https://<host>/v1/plan/ (https, no query, ends with '/').")
+}
+if (planOn && !(planKeys ==~ '[A-Za-z0-9_-]+:[A-Za-z0-9+/=]+([,; ]+[A-Za-z0-9_-]+:[A-Za-z0-9+/=]+)*')) {
+    throw new GradleException("SECURED_PLAN_KEYS must be set when SECURED_PLAN_BASE_URL is (k1:<base64>, as `activation.sh key-show` prints it).")
+}
+// A build with the gate on must hold no relay secret: the passwords arrive with the plan. So the password part of
+// smp://fingerprint:password@host is cut here, before the address becomes a constant in the APK. (The engine also
+// refuses a password in an address when grants come from a plan: `password_in_build`.)
+def stripRelayPasswords = { String s -> (s ?: '').replaceAll('(?<=://)([^:@/\\s,;]+):[^@\\s,;]+@', '$1@') }
+def relayAddress = { String s -> planOn ? stripRelayPasswords(s) : (s ?: '') }
 
 dependencies {
     implementation project(':TMessagesProj')
@@ -133,8 +152,11 @@ android {
         buildConfigField 'int', 'TELEGRAM_API_ID', (localProps.getProperty('TELEGRAM_API_ID') ?: '0').trim()
         buildConfigField 'String', 'TELEGRAM_API_HASH', q((localProps.getProperty('TELEGRAM_API_HASH') ?: '').trim())
         buildConfigField 'String', 'SECURED_LINK_HOST', q(smpHost)
-        buildConfigField 'String', 'SECURED_SMP_SERVER', q((localProps.getProperty('SECURED_SMP_SERVER') ?: '').trim())
-        buildConfigField 'String', 'SECURED_XFTP_SERVER', q((localProps.getProperty('SECURED_XFTP_SERVER') ?: '').trim())
+        buildConfigField 'String', 'SECURED_SMP_SERVER', q(relayAddress((localProps.getProperty('SECURED_SMP_SERVER') ?: '').trim()))
+        buildConfigField 'String', 'SECURED_XFTP_SERVER', q(relayAddress((localProps.getProperty('SECURED_XFTP_SERVER') ?: '').trim()))
+        // Paid gate: the plan service's address and its public keys (public; an empty address means no gate).
+        buildConfigField 'String', 'SECURED_PLAN_BASE_URL', q(planBase)
+        buildConfigField 'String', 'SECURED_PLAN_KEYS', q(planKeys)
         // Where encrypted 12-word backups go (public, from encrogram/secured.properties).
         buildConfigField 'String', 'SECURED_BACKUP_URL', q((securedProps.getProperty('SECURED_BACKUP_BASE_URL') ?: '').trim())
         // Where "Report to Encrogram" and "Send feedback" open the mail app (public; empty hides them).

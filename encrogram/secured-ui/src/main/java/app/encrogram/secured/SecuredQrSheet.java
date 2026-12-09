@@ -81,8 +81,8 @@ final class SecuredQrSheet {
             image.setImageDrawable(null);
             if (toFree != null && !toFree.isRecycled()) toFree.recycle();
         });
-        Kit.secure(sheet);
-        sheet.show();   // not fragment.showDialog: that would close the link sheet underneath
+        // Not fragment.showDialog: that would close the link sheet underneath. Kit remembers it for the passcode's cover.
+        if (Kit.showOver(fragment, sheet) == null && toFree != null && !toFree.isRecycled()) toFree.recycle();
     }
 
     /** Black modules on white with a 4-module quiet zone, error correction M, whole pixels per module. */

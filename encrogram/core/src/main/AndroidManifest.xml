@@ -11,6 +11,12 @@
             android:stopWithTask="false"
             android:foregroundServiceType="remoteMessaging" />
 
+        <!-- F9: sends what a duress erase owes on our server while the app is closed. Only the system binds it. -->
+        <service
+            android:name="app.encrogram.core.backup.OwedEraseJobService"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:exported="false" />
+
         <!-- Exported for the system's boot and update broadcasts only; it checks the action itself. -->
         <receiver
             android:name="app.encrogram.core.background.SecuredBootReceiver"

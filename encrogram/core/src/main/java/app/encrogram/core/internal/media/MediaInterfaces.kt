@@ -55,6 +55,9 @@ internal interface MediaHost {
 
     /** SystemClock.elapsedRealtime: time since boot, deep sleep included; nobody can set it ([RetentionClock]). */
     fun elapsedMs(): Long
+
+    /** F10: an upload was refused for the file server's password ([FileStatusMapper.uploadAccessRefused]). Engine thread. */
+    fun uploadAccessRefused()
 }
 
 /** Sending, receiving and cancelling files. Today SimplexMediaTransport (XFTP through the SimpleX core). Engine thread. */

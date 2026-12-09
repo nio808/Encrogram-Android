@@ -4,13 +4,22 @@ import android.content.Context;
 
 import java.net.URI;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
+import app.encrogram.core.api.PlanConfig;
 import app.encrogram.core.api.RelayConfig;
 import app.encrogram.core.api.SecuredEngine;
 import app.encrogram.core.api.SecuredEngines;
+import app.encrogram.core.api.SecuredLock;
+import app.encrogram.core.api.SecuredLocks;
+import app.encrogram.core.api.SecuredPlan;
+import app.encrogram.core.api.SecuredPlans;
+import app.encrogram.core.api.SecuredWipe;
+import app.encrogram.core.api.SecuredWipes;
+import app.encrogram.secured.SecuredUi;
 
 /**
  * The one place where the app builds the Secured engine. Reads our relay addresses from BuildConfig
@@ -18,10 +27,37 @@ import app.encrogram.core.api.SecuredEngines;
  * and the @names base URL and suffix come from encrogram/secured.properties (SECURED_BACKUP_BASE_URL,
  * SECURED_NAMES_BASE_URL, SECURED_NAMES_SUFFIX); empty means null (that feature is off).
  * If the factory in :encrogram-core changes shape, only this class needs adjusting.
+ *
+ * Paid gate (docs/plan-protocol.md): {@link #plan} builds the one plan from SECURED_PLAN_BASE_URL and SECURED_PLAN_KEYS.
+ * With an address, the build has already cut the relay passwords out of the two server addresses (app/build.gradle),
+ * and the engine gets them from the plan at each start. With no address the plan is "not required" and everything is
+ * as before.
  */
 final class EngineBootstrap {
 
     private EngineBootstrap() {}
+
+    /** The process's plan; cheap, and safe to call more than once (same settings, same object). */
+    static SecuredPlan plan(Context context) {
+        return SecuredPlans.create(context.getApplicationContext(),
+                new PlanConfig(emptyToNull(BuildConfig.SECURED_PLAN_BASE_URL), PlanConfig.parseKeys(BuildConfig.SECURED_PLAN_KEYS)));
+    }
+
+    /**
+     * "Erase Secured on this phone" (duress code, forgot passcode). Must be the FIRST Secured call of the process: it
+     * finishes a wipe that a dead process left before any store is opened. Cheap when there is nothing to finish. The
+     * backup address (the engine's, below) lets it send what an erase of everything still owes on our server, with no
+     * engine and no Telegram (F9).
+     */
+    static SecuredWipe wipe(Context context) {
+        return SecuredWipes.install(context.getApplicationContext(), Collections.singletonList(SecuredUi.UI_PREFS),
+                emptyToNull(BuildConfig.SECURED_BACKUP_URL));
+    }
+
+    /** The process's lock (Secured passcode, duress code, groups opened with their password); cheap, same object each call. */
+    static SecuredLock lock(Context context) {
+        return SecuredLocks.create(context.getApplicationContext());
+    }
 
     static SecuredEngine create(Context context) {
         final List<String> smp = splitServers(BuildConfig.SECURED_SMP_SERVER);
@@ -33,7 +69,8 @@ final class EngineBootstrap {
         final String namesUrl = emptyToNull(BuildConfig.SECURED_NAMES_BASE_URL);
         final String namesSuffix = emptyToNull(BuildConfig.SECURED_NAMES_SUFFIX);
         return SecuredEngines.create(context.getApplicationContext(),
-                new RelayConfig(smp, xftp, new ArrayList<>(hosts), backupUrl, namesUrl, namesSuffix));
+                new RelayConfig(smp, xftp, new ArrayList<>(hosts), backupUrl, namesUrl, namesSuffix),
+                SecuredPlans.accessOf(plan(context)), SecuredLocks.accessOf(lock(context)));
     }
 
     private static String emptyToNull(String value) {

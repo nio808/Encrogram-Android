@@ -150,6 +150,10 @@ final class SecuredRequestsSheet {
 
     /** Accept or Reject [id]: busy until the engine answers; every answer redraws the list from the states. */
     private void start(long id, boolean accept) {
+        if (accept && SecuredPlanGate.isLocked(engine)) {   // paid gate: accepting makes a queue on our relay
+            SecuredPlanGate.showCodeSheet(fragment, null);
+            return;
+        }
         if (!busy.add(id)) return;
         failed.remove(id);
         refill();
@@ -162,14 +166,18 @@ final class SecuredRequestsSheet {
                         if (sheet.isShowing()) sheet.dismiss();
                         if (fragment.getParentActivity() != null) openChat.open(chatId);
                     } else {
-                        failed.put(id, reason(((SecuredResult.Err) result).getError()));
+                        final SecuredError e = ((SecuredResult.Err) result).getError();
+                        if (!SecuredPlanGate.offerCodeFor(fragment, e)) failed.put(id, reason(e));   // locked: the code sheet
                         refill();
                     }
                 }));
             } else {
                 engine.rejectRequest(id, result -> AndroidUtilities.runOnUIThread(() -> {
                     busy.remove(id);
-                    if (result instanceof SecuredResult.Err) failed.put(id, reason(((SecuredResult.Err) result).getError()));
+                    if (result instanceof SecuredResult.Err) {
+                        final SecuredError e = ((SecuredResult.Err) result).getError();
+                        if (!SecuredPlanGate.offerCodeFor(fragment, e)) failed.put(id, reason(e));   // locked: the code sheet
+                    }
                     refill();
                 }));
             }

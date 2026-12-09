@@ -38,6 +38,7 @@ import org.telegram.ui.Components.RadialProgressView;
 import org.telegram.ui.LaunchActivity;
 
 import app.encrogram.core.api.LinkCheck;
+import app.encrogram.core.api.LockAnswer;
 import app.encrogram.core.api.NameLookup;
 import app.encrogram.core.api.SecuredEngine;
 import app.encrogram.core.api.SecuredEngineKt;
@@ -60,6 +61,10 @@ final class SecuredSheets {
     static void showInvite(BaseFragment fragment, SecuredEngine engine) {
         final Context context = fragment.getParentActivity();
         if (context == null || engine == null) return;
+        if (SecuredPlanGate.isLocked(engine)) {   // paid gate: a code first, then the invite is made
+            SecuredPlanGate.showCodeSheet(fragment, () -> showInvite(fragment, engine));
+            return;
+        }
 
         final LinearLayout box = column(context);
         box.addView(title(context, R.string.sec_invite_title));
@@ -177,9 +182,7 @@ final class SecuredSheets {
         b.setNegativeButton(context.getString(R.string.sec_bs_cancel), null);
         b.setPositiveButton(context.getString(R.string.sec_invite_revoke_ok), (d, w) -> revoke(fragment, sheet, engine, context, box, invite, line, button));
         final AlertDialog dialog = b.create();
-        Kit.secure(dialog);
-        dialog.show();
-        dialog.redPositive();
+        if (Kit.showOver(fragment, dialog) != null) dialog.redPositive();   // remembered for the passcode's cover
     }
 
     private static void revoke(BaseFragment fragment, BottomSheet sheet, SecuredEngine engine, Context context, LinearLayout box,
@@ -241,13 +244,18 @@ final class SecuredSheets {
             if (cm == null) return;
             final ClipDescription d = cm.getPrimaryClipDescription();
             if (d != null && d.getLabel() != null && !label.contentEquals(d.getLabel())) return;
-            if (Build.VERSION.SDK_INT >= 28) {
-                cm.clearPrimaryClip();
-            } else {
-                cm.setPrimaryClip(ClipData.newPlainText("", ""));
-            }
+            clearClipboard(cm);
         } catch (Throwable ignored) {
             // clipboard not accessible: nothing more to do
+        }
+    }
+
+    /** Empties the clipboard. The caller has decided that what is on it is ours to remove. */
+    static void clearClipboard(ClipboardManager cm) {
+        if (Build.VERSION.SDK_INT >= 28) {
+            cm.clearPrimaryClip();
+        } else {
+            cm.setPrimaryClip(ClipData.newPlainText("", ""));
         }
     }
 
@@ -296,6 +304,9 @@ final class SecuredSheets {
     static boolean showConnect(BaseFragment fragment, SecuredEngine engine, String prefill) {
         final Context context = fragment.getParentActivity();
         if (context == null || engine == null) return false;
+        if (SecuredPlanGate.isLocked(engine)) {   // paid gate: a code first; the link goes with the sheet and connects after it
+            return SecuredPlanGate.showCodeSheet(fragment, () -> showConnect(fragment, engine, prefill));
+        }
         if (!SecuredTermsSheet.isAccepted(context)) {   // P12 (Play UGC): the terms come first, once.
             return SecuredTermsSheet.ensureAccepted(fragment, () -> showConnect(fragment, engine, prefill));
         }
@@ -335,12 +346,40 @@ final class SecuredSheets {
         error.setVisibility(View.GONE);
         box.addView(error, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 8, 0, 0));
 
+        // A group link locked with a password: its field appears here instead of the Connect button.
+        final LinkPassword password = new LinkPassword(context);
+        box.addView(password.box, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 12, 0, 4));
+
         final TextView connect = Kit.button(context, context.getString(R.string.sec_connect), true);
         box.addView(connect, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 12, 0, 4));
 
         final BottomSheet.Builder builder = new BottomSheet.Builder(context, true, SecuredResourcesProvider.get());
         builder.setCustomView(box);
         final BottomSheet sheet = builder.create();
+        // Nothing typed stays once the sheet goes. Not its dismiss listener: BaseFragment.showDialog (Kit.show) replaces it.
+        box.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(View v) {}
+
+            @Override
+            public void onViewDetachedFromWindow(View v) {
+                password.hide();
+            }
+        });
+
+        // Another link typed or pasted: the password asked was for the old one.
+        input.addTextChangedListener(new android.text.TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(android.text.Editable s) {
+                if (password.showing()) password.hide();
+            }
+        });
 
         connect.setOnClickListener(v -> {
             final String typed = input.getText().toString().trim();
@@ -350,10 +389,10 @@ final class SecuredSheets {
                     showError(error, context.getString(R.string.secname_invalid));
                     return;
                 case NAME:
-                    lookUpAndConnect(fragment, engine, sheet, connect, error, typed, SecuredNames.label(typed, suffix));
+                    lookUpAndConnect(fragment, engine, sheet, connect, error, password, typed, SecuredNames.label(typed, suffix));
                     return;
                 default:
-                    connectWithLink(fragment, engine, sheet, connect, error, typed, null);
+                    connectWithLink(fragment, engine, sheet, connect, error, password, typed, null);
             }
         });
         if (Kit.show(fragment, sheet) == null) return false;
@@ -374,7 +413,7 @@ final class SecuredSheets {
 
     /** The name path: look the label up on our names host, then hand a found link to the one connect path below. */
     private static void lookUpAndConnect(BaseFragment fragment, SecuredEngine engine, BottomSheet sheet, TextView connect,
-                                         TextView error, String typed, String label) {
+                                         TextView error, LinkPassword password, String typed, String label) {
         final Context context = fragment.getParentActivity();
         final String shown = SecuredNames.display(label);
         error.setVisibility(View.GONE);
@@ -386,7 +425,7 @@ final class SecuredSheets {
                 if (result instanceof SecuredResult.Ok) {
                     final NameLookup found = ((SecuredResult.Ok<NameLookup>) result).getValue();
                     if (found instanceof NameLookup.Found) {
-                        connectWithLink(fragment, engine, sheet, connect, error, ((NameLookup.Found) found).getLink(), shown);
+                        connectWithLink(fragment, engine, sheet, connect, error, password, ((NameLookup.Found) found).getLink(), shown);
                         return;
                     }
                     resetConnect(connect);
@@ -407,9 +446,12 @@ final class SecuredSheets {
         connect.setText(R.string.sec_connect);
     }
 
-    /** The one connect path, for a pasted link and for a link a name resolved to. [nameShown] ("@alice") only changes the success toast. */
+    /**
+     * The one connect path, for a pasted link and for a link a name resolved to. [nameShown] ("@alice") only changes the
+     * success toast. A group link locked with a password (NeedsPassword) asks for the password first ([password]).
+     */
     private static void connectWithLink(BaseFragment fragment, SecuredEngine engine, BottomSheet sheet, TextView connect,
-                                        TextView error, String link, String nameShown) {
+                                        TextView error, LinkPassword password, String link, String nameShown) {
         final Context context = fragment.getParentActivity();
         if (context == null) return;
         LinkCheck check;
@@ -428,6 +470,12 @@ final class SecuredSheets {
             showError(error, context.getString(R.string.sec_connect_unapproved, ((LinkCheck.UnapprovedRelay) check).getHost()));
             return;
         }
+        if (check instanceof LinkCheck.NeedsPassword) {
+            resetConnect(connect);
+            error.setVisibility(View.GONE);
+            password.show(engine, sheet, connect, error, link);
+            return;
+        }
         error.setVisibility(View.GONE);
         connect.setEnabled(false);
         connect.setText(R.string.sec_connecting);
@@ -438,18 +486,19 @@ final class SecuredSheets {
                 // Sheet closed before the result arrived: never drop a failure silently.
                 if (result instanceof SecuredResult.Err && appContext != null) {
                     final SecuredError late = ((SecuredResult.Err) result).getError();
+                    // Kit.toast: not over the passcode's cover (the sheet closed because the lock came down).
                     if (late.getKind() == SecuredError.Kind.OWN_LINK) {
-                        Toast.makeText(appContext, late.getMessage(), Toast.LENGTH_LONG).show();
+                        Kit.toast(appContext, late.getMessage(), Toast.LENGTH_LONG);
                         return;
                     }
-                    Toast.makeText(appContext, appContext.getString(R.string.sec_connect_failed, late.getMessage()), Toast.LENGTH_LONG).show();
+                    Kit.toast(appContext, appContext.getString(R.string.sec_connect_failed, late.getMessage()), Toast.LENGTH_LONG);
                 }
                 return;
             }
             if (result instanceof SecuredResult.Ok) {
                 sheet.dismiss();
-                Toast.makeText(context, nameShown != null ? context.getString(R.string.secname_request_sent, nameShown)
-                        : context.getString(R.string.sec_connect_sent), Toast.LENGTH_LONG).show();
+                Kit.toast(context, nameShown != null ? context.getString(R.string.secname_request_sent, nameShown)
+                        : context.getString(R.string.sec_connect_sent), Toast.LENGTH_LONG);
             } else {
                 connect.setEnabled(true);
                 connect.setText(R.string.sec_connect);
@@ -457,7 +506,7 @@ final class SecuredSheets {
                 if (e.getKind() == SecuredError.Kind.OWN_LINK) {
                     // Our own invite: say so, then go to Saved Messages (notes to yourself).
                     sheet.dismiss();
-                    Toast.makeText(context, e.getMessage(), Toast.LENGTH_LONG).show();
+                    Kit.toast(context, e.getMessage(), Toast.LENGTH_LONG);
                     if (fragment instanceof SecuredDialogsActivity) {
                         ((SecuredDialogsActivity) fragment).openSavedMessages();
                     } else {
@@ -478,6 +527,120 @@ final class SecuredSheets {
     private static void showError(TextView view, String message) {
         view.setText(message);
         view.setVisibility(View.VISIBLE);
+    }
+
+    /**
+     * The connect sheet's part for a group link locked with a password (owner, 7 December 2026):
+     * <pre>
+     * HIDDEN --checkLink says NeedsPassword--> ASKING: "This group link has a password.", the masked field, "Join"
+     *        (the Connect button goes)
+     * ASKING --"Join"--> engine.connect(link, password): the answer through the same table as the passcode
+     *        ({@link SecuredLockState#entryOf}): OPENED: the sheet closes, "Request sent"; WRONG / WAIT: on the field;
+     *        WIPED: the sheet closes and nothing is said (this phone's duress code: the screens follow the wipe);
+     *        Err: its sentence under the link
+     * ASKING --another link typed or pasted, or the sheet closes--> HIDDEN (the field emptied, a late answer dropped)
+     * </pre>
+     * The field takes any length: the duress code must be typeable here too. Reuse: {@link SecuredCodeEntry} (ours).
+     */
+    private static final class LinkPassword {
+        final LinearLayout box;
+        private SecuredCodeEntry entry;
+        private TextView connect;
+        private int run;   // bumped on every show and hide: a late answer for another link is dropped
+
+        LinkPassword(Context context) {
+            box = new LinearLayout(context);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setVisibility(View.GONE);
+        }
+
+        boolean showing() {
+            return entry != null;
+        }
+
+        void show(SecuredEngine engine, BottomSheet sheet, TextView connectButton, TextView error, String link) {
+            hide();
+            final Context c = box.getContext();
+            connect = connectButton;
+            connect.setVisibility(View.GONE);
+            box.addView(Kit.text(c, c.getString(R.string.secgrouplock_connect_needs), 15, Kit.color(Theme.key_windowBackgroundWhiteBlackText), false));
+            final SecuredCodeEntry e = new SecuredCodeEntry(c, c.getString(R.string.secgrouplock_password),
+                    c.getString(R.string.secgrouplock_join_button), null, typed -> join(engine, sheet, error, link, typed));
+            entry = e;
+            box.addView(e.view(), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 12, 0, 0));
+            box.setVisibility(View.VISIBLE);
+            e.showKeyboard();
+        }
+
+        void hide() {
+            run++;
+            if (entry != null) {
+                entry.hideKeyboard();
+                entry.detach();
+                entry = null;
+            }
+            box.removeAllViews();
+            box.setVisibility(View.GONE);
+            if (connect != null) {
+                resetConnect(connect);
+                connect.setVisibility(View.VISIBLE);
+                connect = null;
+            }
+        }
+
+        /** [typed] goes to the engine (which hands it to the lock and overwrites it); overwritten here too once answered. */
+        private void join(SecuredEngine engine, BottomSheet sheet, TextView error, String link, char[] typed) {
+            final SecuredCodeEntry e = entry;
+            final Context context = box.getContext();
+            if (e == null) {
+                java.util.Arrays.fill(typed, '\0');
+                return;
+            }
+            error.setVisibility(View.GONE);
+            e.setBusy(true);
+            final int mine = run;
+            final Context appContext = context.getApplicationContext();
+            try {
+                engine.connect(link, typed, result -> {
+                    java.util.Arrays.fill(typed, '\0');   // an engine without this call never touched it
+                    if (!sheet.isShowing()) {
+                        // Closed before the answer: never drop a failure silently (as the plain connect).
+                        if (result instanceof SecuredResult.Err && appContext != null) {
+                            Kit.toast(appContext, appContext.getString(R.string.sec_connect_failed,
+                                    ((SecuredResult.Err) result).getError().getMessage()), Toast.LENGTH_LONG);
+                        }
+                        return;
+                    }
+                    if (mine != run || entry != e) return;   // another link since: this answer is not for the field shown
+                    e.setBusy(false);
+                    if (result instanceof SecuredResult.Err) {
+                        showError(error, context.getString(R.string.sec_connect_failed, ((SecuredResult.Err) result).getError().getMessage()));
+                        return;
+                    }
+                    final LockAnswer answer = ((SecuredResult.Ok<LockAnswer>) result).getValue();
+                    final SecuredLockState.Entry next = SecuredLockState.entryOf(answer, System.currentTimeMillis());
+                    switch (next.kind) {
+                        case OPEN:
+                            e.hideKeyboard();
+                            sheet.dismiss();
+                            Kit.toast(context, context.getString(R.string.sec_connect_sent), Toast.LENGTH_LONG);
+                            break;
+                        case WIPED:
+                            e.hideKeyboard();
+                            sheet.dismiss();   // the wipe's listener takes every screen to the start; nothing is said
+                            break;
+                        default:
+                            if (next.wrong()) e.showWrong(context.getString(R.string.secgrouplock_wrong));
+                            if (next.waits()) e.showWait(next.untilMs);
+                            break;
+                    }
+                });
+            } catch (Throwable t) {
+                java.util.Arrays.fill(typed, '\0');   // the call threw before the engine took it
+                e.setBusy(false);
+                showError(error, context.getString(R.string.sec_connect_failed, t.getClass().getSimpleName()));
+            }
+        }
     }
 
     // ---- shared bits -----------------------------------------------------------------------------------------

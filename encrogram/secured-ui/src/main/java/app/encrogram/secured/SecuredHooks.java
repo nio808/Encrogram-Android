@@ -455,12 +455,49 @@ final class SecuredHooks implements EncrogramHooks.Hooks {
                 }
             }
 
+            @Override
+            public void onActivityStarted(@NonNull Activity activity) {
+                appStarted();
+            }
+
+            @Override
+            public void onActivityStopped(@NonNull Activity activity) {
+                appStopped(activity);
+            }
+
             @Override public void onActivityCreated(@NonNull Activity activity, android.os.Bundle state) {}
-            @Override public void onActivityStarted(@NonNull Activity activity) {}
             @Override public void onActivityPaused(@NonNull Activity activity) {}
-            @Override public void onActivityStopped(@NonNull Activity activity) {}
             @Override public void onActivitySaveInstanceState(@NonNull Activity activity, @NonNull android.os.Bundle out) {}
         });
+    }
+
+    // ---- the whole app leaves the screen and comes back: the passcode's "Lock after" ------------------------------
+    //
+    // Counted here, from Application.onCreate, rather than with Telegram's ForegroundDetector: that one is created
+    // later, inside ApplicationLoader.onCreate (after SecuredUi.install), and it reports a throwing listener through
+    // FileLog. Started activities, not resumed ones: a dialog-styled activity or the system's picker on top leaves ours
+    // started-but-paused for a moment, which is not "leaving". A stop for a recreate (rotation, split screen) is not
+    // leaving either: the new instance starts right after it. Fragment onPause is never used (in-app navigation).
+
+    private int startedActivities;            // UI thread
+    private boolean stoppedForRecreate;       // the last stop to zero was a recreate: its start is not a return
+
+    private void appStarted() {
+        if (startedActivities++ != 0) return;
+        if (stoppedForRecreate) {
+            stoppedForRecreate = false;
+            return;
+        }
+        SecuredUi.appForeground();
+    }
+
+    private void appStopped(Activity activity) {
+        if (startedActivities == 0 || --startedActivities != 0) return;
+        if (activity.isChangingConfigurations()) {
+            stoppedForRecreate = true;
+            return;
+        }
+        SecuredUi.appBackground();
     }
 
     /**

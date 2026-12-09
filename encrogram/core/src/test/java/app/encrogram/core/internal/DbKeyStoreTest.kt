@@ -1,6 +1,7 @@
 package app.encrogram.core.internal
 
 import android.security.keystore.KeyPermanentlyInvalidatedException
+import app.encrogram.core.wipe.WipeLatch
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -159,5 +160,26 @@ class DbKeyStoreTest {
         assertFalse(streak.record("c9"))
         assertFalse(streak.record("c10"))
         assertTrue(streak.record("c10"))
+    }
+
+    @Test
+    fun noPassphraseIsMadeReadOrReplacedWhileAWipeRuns() {
+        val context = TestContext(tmp.newFolder())
+        val keys = DbKeyStore(context)
+        WipeLatch.close()
+        try {
+            for (call in listOf<() -> Unit>({ keys.obtain(false) }, { keys.obtain(true) }, { keys.replace("p") })) {
+                try {
+                    call()
+                    fail("went ahead while wiping")
+                } catch (f: DbKeyStore.KeyFailure) {
+                    // Not "keystore_unavailable": the JVM has no Keystore, so only the latch answers "wiping".
+                    assertEquals(DbKeyStore.WIPING, f.reason)
+                }
+            }
+            assertTrue("nothing stored", context.getSharedPreferences(DbKeyStore.PREFS_NAME, 0).all.isEmpty())
+        } finally {
+            WipeLatch.open()
+        }
     }
 }

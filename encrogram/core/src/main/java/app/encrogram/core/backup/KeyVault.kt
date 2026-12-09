@@ -9,6 +9,7 @@ import android.security.keystore.KeyProperties
 import android.security.keystore.UserNotAuthenticatedException
 import app.encrogram.core.internal.DbKeyStore
 import app.encrogram.core.internal.SecuredLog
+import app.encrogram.core.wipe.WipeLatch
 import java.io.File
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
@@ -81,6 +82,7 @@ internal class KeyVault internal constructor(
     @Synchronized
     @Throws(Unavailable::class)
     fun storeSecrets(secrets: BackupSecrets) {
+        refuseWhileWiping()
         val plain = hexToBytes(secrets.id) + secrets.key
         try {
             val cipher = Cipher.getInstance(AES_GCM)
@@ -135,6 +137,7 @@ internal class KeyVault internal constructor(
     @Synchronized
     @Throws(Unavailable::class)
     fun storeEntropy(entropy: ByteArray) {
+        refuseWhileWiping()
         if (!deviceSecure()) throw Unavailable("no_screen_lock")
         try {
             val ks = keyStore()
@@ -221,6 +224,8 @@ internal class KeyVault internal constructor(
     /** AES-256-GCM under [META_ALIAS] (no user authentication), for BackupStore's sealed files. */
     fun metaBox(): BackupStore.Box = object : BackupStore.Box {
         override fun seal(plain: ByteArray): ByteArray = synchronized(this@KeyVault) {
+            // While a wipe runs nothing is sealed: sealing would make the key the wipe just destroyed ([WipeLatch]).
+            if (WipeLatch.closed) throw IllegalStateException(WIPING)
             val cipher = Cipher.getInstance(AES_GCM)
             cipher.init(Cipher.ENCRYPT_MODE, aesKey(META_ALIAS))
             byteArrayOf(FORMAT) + cipher.iv + cipher.doFinal(plain)
@@ -256,9 +261,10 @@ internal class KeyVault internal constructor(
         return null
     }
 
-    /** The AES key under [alias], created (no user authentication) when missing. */
+    /** The AES key under [alias], created (no user authentication) when missing, but never while a wipe runs. */
     private fun aesKey(alias: String): SecretKey {
         (keyStore().getKey(alias, null) as? SecretKey)?.let { return it }
+        check(!WipeLatch.closed) { WIPING }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         generator.init(
             KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
@@ -327,7 +333,17 @@ internal class KeyVault internal constructor(
         }
     }
 
+    /**
+     * "Erase Secured on this phone" runs ([WipeLatch]): nothing is stored and no key is made, so a "store 12 words" or
+     * an upload that finishes mid-wipe can't put back what the wipe destroyed. Deleting ([deleteAll]) is never refused.
+     */
+    private fun refuseWhileWiping() {
+        if (WipeLatch.closed) throw Unavailable(WIPING)
+    }
+
     companion object {
+        /** [Unavailable.reason] while a wipe runs. */
+        const val WIPING = "wiping"
         const val IDS_FILE = "keys.bin"
         const val PHRASE_FILE = "phrase.bin"
         const val IDS_ALIAS = "encrogram_secured_backup_ids"

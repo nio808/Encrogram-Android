@@ -1,8 +1,10 @@
 package app.encrogram.core.internal
 
+import app.encrogram.core.api.GroupProtection
 import app.encrogram.core.api.MemberRole
 import app.encrogram.core.api.MemberStatus
 import app.encrogram.core.api.MessageStatus
+import app.encrogram.core.lock.CodeCheck
 
 /** Per earlier memberId of ours: the messages that membership sent, shared id -> text ([GroupRules.ownProofs]). */
 internal typealias OwnProofs = Map<String, Map<String, String>>
@@ -93,9 +95,92 @@ internal object GroupRules {
      * Group links (APICreateGroupLink :3241-3243 `assertUserGroupRole gInfo GRAdmin`; we apply the same rule to
      * reading the link): an admin or the owner who is a current, connected member. Deleting needs neither (the core
      * doesn't check, :3265-3268), so a demoted admin can remove their own link.
+     *
+     * While the group's "password to join" is on ([joinPassword]: the join bit in its profile, [GroupLock.joinOn], or a
+     * locked link this phone keeps), any plain link would get round the password, so (research/locks-and-duress.md §3.3):
+     *
+     * | membership | join password | my role       | locked link on this phone ([lockedLinkHere]) | refusal                        |
+     * |------------|---------------|---------------|----------------------------------------------|--------------------------------|
+     * | not connected | any        | any           | any                                          | the status's                   |
+     * | connected  | on            | below owner   | any                                          | [ErrorMapper.ONLY_OWNER_LINK_PASSWORD] |
+     * | connected  | on            | owner         | no                                           | [ErrorMapper.JOIN_LINK_NOT_KEPT] |
+     * | connected  | on            | owner         | yes                                          | none: the engine answers that locked link and makes nothing |
+     * | connected  | off           | below admin   | -                                            | [ErrorMapper.ONLY_ADMINS_LINK] |
+     * | connected  | off           | admin, owner  | -                                            | none                           |
+     *
+     * No defaults on purpose: with the join password on, whether this phone keeps the locked link decides the answer. So
+     * it is asked only once the lock has said ([KeptLink]); while it can't, the engine refuses every link with
+     * [ErrorMapper.JOIN_LINK_UNKNOWN] before this (review rk4, finding 1).
      */
-    fun linkRefusal(g: CoreGroup): String? = statusRefusal(CoreJson.memberStatus(g.myStatus))
-        ?: if (g.myRole < MemberRole.ADMIN) ErrorMapper.ONLY_ADMINS_LINK else null
+    fun linkRefusal(g: CoreGroup): String? = linkRefusal(g, joinPassword = false, lockedLinkHere = false)
+
+    /** [linkRefusal] with the group's "password to join" (see the table above). */
+    fun linkRefusal(g: CoreGroup, joinPassword: Boolean, lockedLinkHere: Boolean): String? =
+        statusRefusal(CoreJson.memberStatus(g.myStatus)) ?: when {
+            joinPassword && g.myRole < MemberRole.OWNER -> ErrorMapper.ONLY_OWNER_LINK_PASSWORD
+            joinPassword && !lockedLinkHere -> ErrorMapper.JOIN_LINK_NOT_KEPT
+            g.myRole < MemberRole.ADMIN -> ErrorMapper.ONLY_ADMINS_LINK
+            else -> null
+        }
+
+    /**
+     * While the group's "password to join" is on, a plain link of this phone's for it would get round the password, so it
+     * is deleted (best effort; after a failure the engine tries again at a later list load once [linkDropRetryDue], or at
+     * the next start). Any role: SimpleX allows several owners, and an owner that didn't set the password keeps no locked
+     * link (review rk3, finding 1).
+     *
+     * Asked only once the lock has said whether it keeps the locked link ([KeptLink.None] or [KeptLink.Kept]): "not
+     * known" is never "no locked link here" (review rk4, finding 1), so on [KeptLink.Unknown] the caller leaves the group
+     * as it is and asks again at the next load.
+     *
+     * | join bit as read ([joinPassword]) | invited or gone | locked link kept here ([lockedLinkHere]) | link being replaced here ([changing]) | own link must go |
+     * |-----------------------------------|-----------------|------------------------------------------|---------------------------------------|------------------|
+     * | off (or damaged)                  | any             | any                                      | any                                   | no               |
+     * | on                                | yes             | any                                      | any                                   | no               |
+     * | on                                | no              | yes: its link is the locked one          | any                                   | no               |
+     * | on                                | no              | no                                       | yes: [SimplexSecuredEngine.setJoinPassword] runs | no      |
+     * | on                                | no              | no                                       | no                                    | yes              |
+     *
+     * Feed it the bit as read, `settings?.join == true`, NOT [GroupLock.joinOn]: a damaged or newer value (null) must not
+     * make every member's phone delete its link on the relay; it only refuses handing links out ([linkRefusal] with
+     * [GroupLock.joinOn]).
+     */
+    fun linkMustGo(g: CoreGroup, joinPassword: Boolean, lockedLinkHere: Boolean, changing: Boolean): Boolean =
+        joinPassword && !g.invited && !g.gone && !lockedLinkHere && !changing
+
+    /**
+     * A [linkMustGo] delete that failed at [failedAtMs] is tried again: once [LINK_DROP_RETRY_MS] has passed by
+     * [nowMs] (both elapsedRealtime, so a phone clock set back can't hold it off), never at each list load. A time
+     * before the failure (a new process's clock) counts as due.
+     */
+    fun linkDropRetryDue(failedAtMs: Long, nowMs: Long): Boolean =
+        nowMs < failedAtMs || nowMs - failedAtMs >= LINK_DROP_RETRY_MS
+
+    /** How long a failed [linkMustGo] delete waits before a list load tries it again (review rk4, finding 4). */
+    const val LINK_DROP_RETRY_MS = 10L * 60 * 1000
+
+    /**
+     * The group's passwords ("to join", "to open"): the owner, a current connected member, like its photo
+     * ([photoRefusal]): the open password travels in the group's profile, and the join password renews the group's link.
+     */
+    fun passwordRefusal(g: CoreGroup): String? = statusRefusal(CoreJson.memberStatus(g.myStatus))
+        ?: if (g.myRole < MemberRole.OWNER) ErrorMapper.ONLY_OWNERS_PASSWORD else null
+
+    /**
+     * A new group password: [GroupProtection.MIN_PASSWORD_LENGTH] to [GroupProtection.MAX_PASSWORD_LENGTH] characters,
+     * counted as the passcode's are (code points, so an emoji is one), and valid text ([CodeCheck.usable]). Null
+     * [password] (turning a password off) has nothing to check. [password] is only read.
+     */
+    fun newPasswordRefusal(password: CharArray?): String? {
+        if (password == null) return null
+        val length = Character.codePointCount(password, 0, password.size)
+        return when {
+            length < GroupProtection.MIN_PASSWORD_LENGTH -> ErrorMapper.GROUP_PASSWORD_SHORT
+            length > GroupProtection.MAX_PASSWORD_LENGTH -> ErrorMapper.GROUP_PASSWORD_LONG
+            !CodeCheck.usable(password) -> ErrorMapper.GROUP_PASSWORD_UNUSABLE
+            else -> null
+        }
+    }
 
     /**
      * The group's photo (APIUpdateGroupProfile, runUpdateGroupProfile :4020 `assertUserGroupRole gInfo GROwner`): the

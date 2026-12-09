@@ -47,7 +47,7 @@ final class SecuredLicencesActivity extends SecuredBackupScreen {
         source.setOnClickListener(v -> {
             SecuredSheets.copyToClipboard(c, url, false);
             if (!destroyed && getParentActivity() != null) {
-                BulletinFactory.of(this).createCopyBulletin(c.getString(R.string.secsafe_lic_copied), rp).show();
+                Kit.showBulletin(this, BulletinFactory.of(this).createCopyBulletin(c.getString(R.string.secsafe_lic_copied), rp));
             }
         });
         content.addView(source);

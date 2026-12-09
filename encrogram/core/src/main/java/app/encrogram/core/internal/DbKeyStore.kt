@@ -7,6 +7,7 @@ import android.os.SystemClock
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
+import app.encrogram.core.wipe.WipeLatch
 import java.security.KeyStore
 import java.io.File
 import java.security.SecureRandom
@@ -35,8 +36,10 @@ internal class DbKeyStore(private val context: Context) {
      * @param databaseExists whether database files are already on disk. If they are, a missing or unreadable
      *   passphrase is fatal (a new one could not open them), and a Keystore error that may pass is retried first
      *   ([readWithRetry]); otherwise a fresh passphrase is made.
+     * @throws KeyFailure "wiping" while "Erase Secured on this phone" runs ([WipeLatch]): no key is made or read then.
      */
     fun obtain(databaseExists: Boolean): String {
+        if (WipeLatch.closed) throw KeyFailure(WIPING)
         val ct = prefs.getString(KEY_CIPHERTEXT, null)
         val iv = prefs.getString(KEY_IV, null)
         if (ct != null && iv != null) {
@@ -66,9 +69,10 @@ internal class DbKeyStore(private val context: Context) {
     /**
      * Replaces the stored passphrase (restore: first the backup's key, then the fresh one after `/_db encryption`).
      * Written with `commit()` before the caller opens the databases with it. Throws [KeyFailure] when it can't be
-     * stored; the old value then stays.
+     * stored; the old value then stays, and "wiping" while a wipe runs ([WipeLatch]).
      */
     fun replace(passphrase: String) {
+        if (WipeLatch.closed) throw KeyFailure(WIPING)
         val (ct, iv) = try {
             encrypt(passphrase)
         } catch (e: Exception) {
@@ -290,10 +294,14 @@ internal class DbKeyStore(private val context: Context) {
             return "t" + (System.currentTimeMillis() - SystemClock.elapsedRealtime()) / 60_000L
         }
 
+        /** [KeyFailure] reason while "Erase Secured on this phone" runs ([WipeLatch]). */
+        const val WIPING = "wiping"
+
         const val PREFS_NAME = "encrogram_secured_keys"
         private const val KEY_CIPHERTEXT = "db_passphrase_ct"
         private const val KEY_IV = "db_passphrase_iv"
-        private const val KEY_ALIAS = "encrogram_secured_db_wrap"
+        /** Internal for the wipe's one table ([app.encrogram.core.wipe.WipeTargets]). */
+        internal const val KEY_ALIAS = "encrogram_secured_db_wrap"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_BITS = 128

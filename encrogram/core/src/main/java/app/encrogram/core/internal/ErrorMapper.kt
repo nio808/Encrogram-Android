@@ -1,8 +1,10 @@
 package app.encrogram.core.internal
 
+import app.encrogram.core.api.GroupProtection
 import app.encrogram.core.api.MediaFailure
 import app.encrogram.core.api.SecuredError
 import app.encrogram.core.api.SecuredError.Kind
+import app.encrogram.core.lock.LockMessages
 import app.encrogram.core.names.NamesClient
 
 /**
@@ -62,6 +64,60 @@ internal object ErrorMapper {
     const val UNSUPPORTED_GROUP_LINK = "This link is for a kind of channel Encrogram doesn't support."
     const val ONLY_OWNERS_PHOTO = "Only the group's owner can change its photo."
     const val ONLY_OWNERS_TIMER = "Only the group's owner can change disappearing messages."
+
+    // ---- locks on the screen and group passwords (research/locks-and-duress.md) ----
+    /**
+     * Content behind the passcode, or behind a group's "password to open" not typed in this session (Kind LOCKED,
+     * [ReadGate]). A lock on the screen: never worded as encryption.
+     */
+    const val LOCKED = "Locked. Enter the password to open it."
+    /** An admin asks for the group's link while its "password to join" is on ([GroupRules.linkRefusal]). */
+    const val ONLY_OWNER_LINK_PASSWORD = "Only the owner can share this group's link while it has a password."
+    /**
+     * An owner whose phone doesn't keep the group's locked link asks for the link: a plain one would get round the
+     * password ([GroupRules.linkRefusal]). One sentence true for every way there: another owner set the password, this
+     * phone was restored, or its own change stopped after the bit went on (review rk3, finding 7). Setting the password
+     * to join again works from each of them and makes a new link.
+     */
+    const val JOIN_LINK_NOT_KEPT =
+        "This group's link has a password that isn't kept on this phone. Set the password to join again to get a new link."
+    /**
+     * The lock can't say right now whether this phone keeps the group's locked link (its file loading, unreadable, or
+     * being erased: [app.encrogram.core.api.LockAccess.joinLink] throws). "Not known" is never "none", so no link is
+     * handed out, made, deleted or replaced until it can (review rk4, finding 1).
+     */
+    const val JOIN_LINK_UNKNOWN = "Secured can't read this group's link right now. Try again in a moment."
+    const val ONLY_OWNERS_PASSWORD = "Only the group's owner can change its password."
+    const val GROUP_PASSWORD_SHORT = "Use at least ${GroupProtection.MIN_PASSWORD_LENGTH} characters."
+    const val GROUP_PASSWORD_LONG = "Use at most ${GroupProtection.MAX_PASSWORD_LENGTH} characters."
+    /** A password that isn't valid text (a broken character from a keyboard): it can't be turned into bytes the same way twice. */
+    const val GROUP_PASSWORD_UNUSABLE = "This password has a character that can't be used. Try another."
+    /** "Password to open" while its carrier is switched off ([GroupLock.CARRIER_ENABLED]). */
+    const val OPEN_PASSWORD_UNAVAILABLE = "A password to open groups isn't available in this version."
+    /** `connect(link)` given a locked group link ([app.encrogram.core.api.LinkCheck.NeedsPassword]): it fails closed. */
+    const val LINK_NEEDS_PASSWORD = "This link needs a password."
+    /**
+     * The owner changes the "password to join" while the group's password settings can't be read: writing them again
+     * would turn the "password to open" off for everyone, so that one is set again first.
+     */
+    const val GROUP_LOCK_DAMAGED = "This group's password to open can't be read. Set it again first."
+    /** The group's link is asked for while the owner's "password to join" change replaces it. */
+    const val GROUP_LINK_CHANGING = "The group's link is being changed. Try again in a moment."
+    /**
+     * A group password typed while the lock can't take it (its file still loading, being erased, or not writable): it
+     * wasn't checked. Kind LOCKED: the content stays behind the lock, never opened by a failure.
+     */
+    const val LOCK_NOT_READY = "Secured's lock isn't ready on this phone, so the password wasn't checked. Try again."
+
+    fun locked(): SecuredError = SecuredError(Kind.LOCKED, LOCKED)
+
+    fun needsPassword(): SecuredError = SecuredError(Kind.INVALID_LINK, LINK_NEEDS_PASSWORD)
+
+    /** The lock couldn't take a typed group password ([LOCK_NOT_READY]): nothing was checked, nothing opened. */
+    fun lockUnavailable(): SecuredError = SecuredError(Kind.LOCKED, LOCK_NOT_READY)
+
+    /** A group's locked link couldn't be kept or forgotten in the lock's file. */
+    fun lockNotSaved(): SecuredError = SecuredError(Kind.STORAGE, LockMessages.NOT_SAVED)
 
     // ---- member block and reports (product v1, P11) ----
     const val BLOCK_SELF = "You can't block yourself."
@@ -199,9 +255,72 @@ internal object ErrorMapper {
 
     fun messageGone(): SecuredError = SecuredError(Kind.ENGINE, MESSAGE_GONE)
 
-    fun notRunning(state: app.encrogram.core.api.EngineState): SecuredError =
-        if (state == app.encrogram.core.api.EngineState.NEEDS_PROFILE) SecuredError(Kind.NO_PROFILE, NO_PROFILE)
-        else SecuredError(Kind.ENGINE_NOT_RUNNING, NOT_RUNNING)
+    fun notRunning(state: app.encrogram.core.api.EngineState): SecuredError = when (state) {
+        app.encrogram.core.api.EngineState.NEEDS_PROFILE -> SecuredError(Kind.NO_PROFILE, NO_PROFILE)
+        app.encrogram.core.api.EngineState.NEEDS_PLAN -> needsPlan()
+        app.encrogram.core.api.EngineState.NOT_STARTED, app.encrogram.core.api.EngineState.STARTING,
+        app.encrogram.core.api.EngineState.RUNNING, app.encrogram.core.api.EngineState.FAILED ->
+            SecuredError(Kind.ENGINE_NOT_RUNNING, NOT_RUNNING)
+    }
+
+    // ---- plan lock and plan limits (G3, [EngineGate], [PlanLimitRules]) ----
+    // Locked (Kind NEEDS_PLAN): needsPlan, lockedRead, deleteLocked. Not in the plan (Kind PLAN_LIMIT): planNoFiles,
+    // planNoGroups, planNoName, planGroupSize, planFileSize. The plan's passwords being renewed (Kind NETWORK): accessRenewing.
+    /** Any relay call while Secured is locked ([app.encrogram.core.api.EngineState.NEEDS_PLAN]). */
+    const val NEEDS_PLAN = "Secured needs a plan. Enter your code to send and receive."
+    /**
+     * A read the core only answers once it is started (a chat's messages, a message's details, a group's members): while
+     * locked the core stays stopped, so these can't be read. The chat list, profile and phrase still work.
+     */
+    const val LOCKED_READ = "Secured is locked. Enter your code to open your chats."
+    /**
+     * "Delete Secured profile" while locked, with a personal link that can only be removed from our relay when Secured is
+     * unlocked. Kind NEEDS_PLAN; "Delete anyway" (linkMayStay) goes on and ends with [MY_LINK_STAYED].
+     */
+    const val DELETE_LOCKED = "Secured is locked, so your personal link can't be removed from Encrogram's server now. " +
+        "Enter your code and try again, or delete anyway: the link may stay on the server."
+    const val PLAN_NO_FILES = "Your guest pass doesn't include sending files."
+    const val PLAN_NO_GROUPS = "Your guest pass doesn't include creating groups."
+    const val PLAN_NO_NAME = "Your plan doesn't include an @name."
+    /** The plan's relay passwords couldn't be written into our server addresses (characters the core can't read). */
+    const val PLAN_ACCESS_INVALID = "Secured couldn't use your plan's server access. Enter your code again."
+
+    /**
+     * F10: our relay refused a create that only our relay serves ([AuthCause.OUR_PASSWORD]) while the passwords come from the plan: they
+     * were changed on our servers, and the engine has asked the plan for the new ones ([AccessRenewal]). Kind NETWORK, so
+     * screens offer to try again; nothing is retried by itself.
+     */
+    const val ACCESS_RENEWING = "Secured is renewing its access to Encrogram's servers. Try again in a moment."
+
+    fun accessRenewing(): SecuredError = SecuredError(Kind.NETWORK, ACCESS_RENEWING)
+
+    /**
+     * F10: an SMP AUTH. Our relay answers it to a create made with an old password, and any relay answers it when a queue
+     * on the other side is gone (a used link, a deleted contact or group), so [e] alone can't tell which: the engine call
+     * says what it can mean there ([AuthCause]). [fromCore] is unchanged. An upload's XFTP AUTH arrives as a file status
+     * instead ([app.encrogram.core.internal.media.FileStatusMapper.uploadAccessRefused]).
+     */
+    fun isRelayAuth(e: CoreError): Boolean = e.type == "errorAgent" && e.detail == "SMP" && e.subDetail == "AUTH"
+
+    fun needsPlan(): SecuredError = SecuredError(Kind.NEEDS_PLAN, NEEDS_PLAN)
+    fun lockedRead(): SecuredError = SecuredError(Kind.NEEDS_PLAN, LOCKED_READ)
+    fun deleteLocked(): SecuredError = SecuredError(Kind.NEEDS_PLAN, DELETE_LOCKED)
+    fun planNoFiles(): SecuredError = SecuredError(Kind.PLAN_LIMIT, PLAN_NO_FILES)
+    fun planNoGroups(): SecuredError = SecuredError(Kind.PLAN_LIMIT, PLAN_NO_GROUPS)
+    fun planNoName(): SecuredError = SecuredError(Kind.PLAN_LIMIT, PLAN_NO_NAME)
+    fun planAccessInvalid(): SecuredError = SecuredError(Kind.ENGINE, PLAN_ACCESS_INVALID)
+
+    /** A group above the plan's size: [max] people, the plan's number (never a name). */
+    fun planGroupSize(max: Int): SecuredError =
+        SecuredError(Kind.PLAN_LIMIT, "Your plan includes groups of up to $max ${if (max == 1) "person" else "people"}.")
+
+    /** A file above the plan's size cap. A cap of 0 or less means no files at all ([PLAN_NO_FILES]). */
+    fun planFileSize(maxBytes: Long): SecuredError {
+        if (maxBytes <= 0) return planNoFiles()
+        val mib = 1024L * 1024L
+        val size = if (maxBytes >= mib) "${maxBytes / mib} MB" else "${maxOf(1L, maxBytes / 1024L)} KB"
+        return SecuredError(Kind.PLAN_LIMIT, "This file is too large for your plan. Your plan includes files up to $size.")
+    }
 
     fun unapprovedRelay(host: String): SecuredError =
         SecuredError(Kind.UNAPPROVED_RELAY, "This link points to a server outside Encrogram ($host). Ask your contact for a new Encrogram invite.")

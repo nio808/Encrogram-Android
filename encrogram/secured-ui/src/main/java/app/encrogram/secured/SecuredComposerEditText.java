@@ -365,8 +365,22 @@ public class SecuredComposerEditText extends EditTextCaption {
             field.setSelection(field.length());
             AndroidUtilities.showKeyboard(field);
         });
-        dialog.setOnDismissListener(d -> requestFocus());
+        dialog.setOnDismissListener(d -> {
+            if (inputDialog == d) inputDialog = null;
+            requestFocus();
+        });
+        inputDialog = dialog;
         dialog.show();
+    }
+
+    /** The "Create link" dialog shown from this box, if any (a View has no screen to remember it under). */
+    private android.app.Dialog inputDialog;
+
+    /** The passcode's cover appeared over the chat: the link dialog closes with it. */
+    public void dismissInputDialog() {
+        final android.app.Dialog d = inputDialog;
+        inputDialog = null;
+        if (d != null && d.isShowing()) d.dismiss();
     }
 
     /** Puts back text this box produced itself (a failed send or edit): its own http links are kept, like its styles. */

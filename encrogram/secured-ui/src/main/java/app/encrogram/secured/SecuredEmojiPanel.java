@@ -85,7 +85,6 @@ final class SecuredEmojiPanel extends FrameLayout implements NotificationCenter.
 
     private final Theme.ResourcesProvider resources;
     private final Listener listener;
-    private final SharedPreferences prefs;
 
     private final ArrayList<String> recent = new ArrayList<>();
     private final HashMap<String, String> tones = new HashMap<>();
@@ -123,7 +122,6 @@ final class SecuredEmojiPanel extends FrameLayout implements NotificationCenter.
         super(context);
         this.resources = resources;
         this.listener = listener;
-        this.prefs = context.getApplicationContext().getSharedPreferences(SecuredUi.UI_PREFS, Context.MODE_PRIVATE);
         loadPrefs();
         setBackgroundColor(color(Theme.key_chat_emojiPanelBackground));
 
@@ -235,6 +233,7 @@ final class SecuredEmojiPanel extends FrameLayout implements NotificationCenter.
     // ---- data ------------------------------------------------------------------------------------------------
 
     private void loadPrefs() {
+        final SharedPreferences prefs = prefsNow();
         recent.clear();
         final String r = prefs.getString(KEY_RECENT, "");
         if (!TextUtils.isEmpty(r)) {
@@ -261,8 +260,14 @@ final class SecuredEmojiPanel extends FrameLayout implements NotificationCenter.
         }
     }
 
+    // Fetched at each use, never kept: a wipe deletes the file and drops Android's cached copy, and a write through an
+    // instance kept from before would put the old profile's whole file back.
+    private SharedPreferences prefsNow() {
+        return getContext().getApplicationContext().getSharedPreferences(SecuredUi.UI_PREFS, Context.MODE_PRIVATE);
+    }
+
     private void saveRecent() {
-        prefs.edit().putString(KEY_RECENT, TextUtils.join("\n", recent)).apply();
+        prefsNow().edit().putString(KEY_RECENT, TextUtils.join("\n", recent)).apply();
     }
 
     private void saveTones() {
@@ -271,7 +276,7 @@ final class SecuredEmojiPanel extends FrameLayout implements NotificationCenter.
             if (b.length() > 0) b.append('\n');
             b.append(e.getKey()).append('=').append(e.getValue());
         }
-        prefs.edit().putString(KEY_TONES, b.toString()).apply();
+        prefsNow().edit().putString(KEY_TONES, b.toString()).apply();
     }
 
     private void rebuild() {

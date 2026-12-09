@@ -25,6 +25,8 @@ codes, honest delivery ticks.
 | `internal/DbKeyStore.kt` | Database passphrase, wrapped by an Android Keystore key; `replace()` for restores. |
 | `backup/` | The 12-word backup (see "Backup with 12 words"). |
 | `names/` | `@names`, route A (see "@names (route A)"). |
+| `api/SecuredPlan.kt`, `api/SecuredPlans.kt`, `plan/` | The paid gate: the plan on this phone and what it unlocks (see "Paid gate"). |
+| `api/SecuredWipe.kt`, `api/SecuredWipes.kt`, `wipe/` | "Erase Secured on this phone", the duress wipe (see "Wipe"). |
 | `internal/NativeCore.kt` | Loads the native libraries once per process. |
 | `internal/SecuredLog.kt` | The only logger. |
 
@@ -312,6 +314,333 @@ serves: infra runbook 14.4. Contract: `api/SecuredNames.kt` (`SecuredNames`, `Na
 - **Tests:** `NamesClientTest`, `NameRulesTest`, `RequestedNameStoreTest`, `SameShortLinkTest`, `NamesEngineTest` (fake
   host through the harness).
 - **Not verified:** the real HTTPS path against our host (14.4 isn't deployed), and on a device.
+
+## Paid gate (6 December 2026)
+
+Secured needs a plan in a build that sets `SECURED_PLAN_BASE_URL`. With no address at all the plan is "not required"
+and nothing below runs. An address that is set but unusable (not `https://host/.../`, user info, spaces, a host the
+URI parser rejects), or keys of which none parses as a P-256 public key, give `MisconfiguredPlan`: required, always
+`NO_PLAN`, no grant, every server call answers "This version of Encrogram can't check plan codes. Update the app."
+A typo in the build must lock, never open, because naming an address already took the passwords out of the relay
+addresses. Wire format: `docs/plan-protocol.md`. Decisions: `research/monetization.md` §11-13.
+
+Two contracts in `api/SecuredPlan.kt`, one object behind both (`plan/PlanService`):
+
+- `SecuredPlan`, for the screens: `status()`, `activate(code)`, `refresh()`, guest passes, `removeFromThisPhone()`.
+- `RelayAccess`, for the engine: `grant()` is the two relay passwords and the limits, or null while locked. The relay
+  addresses stay in the build; only the passwords come from the plan, so a plan can never point the app at another relay.
+
+The engine's plan refusals are two states with two error kinds (sentences in `ErrorMapper`):
+
+| State | Kind | Examples | UI |
+|---|---|---|---|
+| Secured is locked (`EngineState.NEEDS_PLAN`) | `NEEDS_PLAN` | any relay call (`needsPlan`), a chat's messages (`lockedRead`), Delete with a link (`deleteLocked`) | "Enter code" |
+| The plan works but doesn't include this (`PlanLimitRules`) | `PLAN_LIMIT` | a guest pass sending a file or creating a group, a file or group above the plan's size, an `@name` | the message as it is |
+
+Every engine call gated as `EngineGate`'s `Needs.RELAY` (sends, connects, every change the core takes to a relay, and
+mark-read) first asks `grant()`: the plan's timer doesn't count deep sleep, so after a sleep past the end the first send
+locks the engine and is refused as locked instead of reaching a relay with the old password. Reads don't ask.
+
+The plan's state is never stored. It is one pure function of the stored record and trusted time (`PlanMachine.decide`):
+
+| Condition | State | Engine may use our relays |
+|---|---|---|
+| no activation address in the build | `NOT_REQUIRED` | yes, as before |
+| an address or keys the build can't use (`MisconfiguredPlan`) | `NO_PLAN` | no, for good |
+| no record, a record for another device token, or a stored grant that no longer verifies | `NO_PLAN` | no |
+| the server answered `ended` | `EXPIRED` | no |
+| now < end | `ACTIVE` | yes |
+| end <= now <= end + grace | `GRACE` | yes |
+| now > end + grace | `EXPIRED` | no |
+
+| File | What |
+|---|---|
+| `PlanMachine.kt` | The table above, and the phone's own two limit rules (no file password means no sending files; the product's file cap). |
+| `PlanClock.kt` | Trusted time as a mark: (trusted time, `elapsedRealtime` when taken). See "Clock rule" below. |
+| `GrantVerifier.kt`, `Grant.kt` | The checks of protocol §4, in order: known key and ECDSA P-256 signature (the platform's `Signature`), version, kind, device, times, password characters. |
+| `PlanClient.kt`, `HttpsPlanHost.kt`, `PlanHost.kt`, `PlanDeadline.kt` | The three POST calls. HTTPS only, no redirects, no cache, body and answer caps, 30 s for a whole request (a cut one is no answer), a fixed `User-Agent: Encrogram`. |
+| `PlanAnswers.kt` | Protocol §5 as one table: for each call and each refusal, what happens to the stored plan and what the user is told. |
+| `PlanStore.kt`, `PlanKeystoreBox.kt`, `PlanRecord.kt` | The record, sealed with its own Android Keystore key in `noBackupFilesDir/encrogram_plan/` (synced to disk before it replaces the old file; a key is made only after the read retries found none). That folder is outside the one Reset and Delete wipe: a plan outlives a Secured profile. |
+| `PlanService.kt` | One writer thread, what is held as one named state (`Held`), immutable snapshots for readers, one timer for the next change and the next ask, listeners on the main thread. |
+| `MisconfiguredPlan.kt` | The locked plan of a build whose address or keys can't be used. |
+| `PlanMessages.kt` | Every sentence the module shows. |
+| `PlanLog.kt` | Fixed words only: never a code, a token, a password or a server answer. |
+
+Rules that must not drift:
+
+- **A failed call never locks.** Only our server's own refusal, or the end time inside a signed grant, locks Secured.
+- **Nothing changes on a bad answer.** A grant that fails a check, a grant signed before the one already held (an old
+  answer played again), and a live grant that this phone's clock reads as already over (the phone's date is ahead) all
+  count as no answer. The last one tells the user to fix the date.
+- **One place per phone.** The device token is 32 random bytes made on the phone for one code. A retry after a lost
+  answer sends the same token. Entering another code frees the old code's place, best effort.
+- **What the server learns** is the code, that token and the caller's IP address. Never the profile, a contact, a link
+  or anything from Telegram.
+- **Clock rule.** Trusted time keeps running on `elapsedRealtime`, so setting the date back stops nothing. A step from
+  the last mark adds the elapsed time since it (after a phone restart, at least the time since boot), and is never
+  below the wall clock or the mark itself. A stored mark only moves time forward when read. Only a newly verified
+  grant moves it back, to `max(iat, wall clock)`. The mark is written into the record (`clock`, `clockElapsed`) with
+  every grant, at once when the plan's state changes by time (`ACTIVE` to `GRACE` to `EXPIRED`), and again once trusted
+  time is 5 minutes past the last write: by the plan's timer (at least hourly), or, because that timer doesn't count deep
+  sleep, at the first read of the plan after those 5 minutes (a screen, or the engine at each event, reconnect and relay
+  call). A write that fails is tried again by the next evaluate, at most once a step from reads. So a restart of the
+  phone loses the time since the last write: at most about 5 minutes while the app runs and something reads the plan,
+  longer when nothing does (deep sleep with no reads) or the app isn't running at all; plus the time the phone was off.
+  An end a read or the timer has seen is written at once, so a restart with the date set back can't undo it.
+- **Refresh rule.** One timer waits for the first of: the next change by time, or the next ask that is both wanted and
+  allowed, and never more than an hour. An ask is wanted when the grant is `refreshMs` old or the plan is `EXPIRED`
+  (`PlanMachine.refreshWanted`), or when the stored grant is stale. It is allowed 15 minutes after the last ask (the
+  user's or automatic), measured on `elapsedRealtime`. The app's start (`refreshIfDue`) uses the same rule. So a
+  process the background service keeps alive still picks up a renewal, a revocation or a password change, and an ask
+  that keeps failing can't spin.
+- **Renewal rule (F10).** When the relay passwords are changed on our servers (runbook §16.5), a phone keeps the old
+  ones until its next refresh, and every create (invite, group link, personal link, upload) is refused. So when our
+  relay answers SMP `AUTH`, and the passwords come from the plan, what follows depends on what `AUTH` can mean for that
+  call (`AuthCause`, given at the call site; the table is `SimplexSecuredEngine.accessRefused`):
+  - `OUR_PASSWORD`: the call only creates on our relay (an invite, a group link, My link). The engine asks the plan
+    again and the user reads "Secured is renewing its access to Encrogram's servers. Try again in a moment." (kind `NETWORK`).
+  - `EITHER`: the call creates our queue and also reaches the other side's (connect, accept a request, join a group),
+    so `AUTH` may also mean a used link or a deleted invitation. The engine asks the plan again quietly; the user reads
+    the call's own error, as before.
+  - `OTHER_SIDE` (the default): the call creates nothing on our relay (send, delete, leave, verify, reading a link),
+    so `AUTH` means the other side is gone. Nothing is asked; the call's own error, as before.
+
+  An upload that ends with the file error `auth` (XFTP `AUTH`, `FileStatusMapper.uploadAccessRefused`) asks quietly too;
+  the failed upload keeps its failed state and can be sent again. Every ask is `RelayAccess.renew`, at most once per
+  10 minutes (`internal/AccessRenewal`), the same call as "Check again"; new passwords reach the engine through its
+  listener and are set again (`PlanLock` REAPPLY). Nothing is retried by itself. A build with no plan gate is unchanged.
+- **Stale rule.** A stored record that reads exactly but whose grant no longer verifies (for example signed by a key
+  a later build dropped) is kept, not deleted. The phone is `NO_PLAN` but keeps the code and token. It asks again with
+  that pair through the refresh column of `PlanAnswers`: a new grant unlocks, `unknown_code`, `revoked` or
+  `unknown_device` delete the file, and no answer keeps it. Typing the same code sends the same token.
+  `removeFromThisPhone` deletes it and frees the place. A file that isn't our record at all is still removed.
+- **A file the Keystore can't open just now** is read again after 5, 30 and 120 s. A code typed meanwhile is refused
+  ("Encrogram couldn't read the plan saved on this phone just now. Try again in a moment."), because the saved token
+  is out of reach. Once those reads are used up, a typed code goes ahead.
+
+Known limits: a token made for a code that no answer has settled yet lives only in memory (a process death before the
+first answer can use a second place; the server's swap rule covers it). The first `status()` after process start waits
+for the load (not for the write after it), at most 2.5 s, which is why the app builds the plan first in
+`Application.onCreate`; when that wait runs out, every later read answers "no plan" at once until the load ends and
+announces itself. Time while the phone
+is off is not counted, nor the time between the mark's last write and the restart: after a restart only the time since
+boot is added to the stored mark, unless the wall clock is later. A removed or revoked plan locks at once. Its file is
+deleted, or, when it can't be, emptied in place; a later start reads an empty file as no plan (without the Keystore)
+and deletes it. Only a file that can be neither deleted nor emptied (in practice a read-only file system) is left as it
+was: every evaluate tries again (the timer's at least hourly), and a restart of the app before one succeeds reads the
+removed plan back. In that same state, a new code whose record can't be written either works from memory only, so such
+a restart also reads the old plan; once writing works again, the next evaluate writes the new record over it. (When a
+new code's record can't be written but the old file can be removed, a removed plan's file or the previous code's
+record is removed instead, so a restart finds no plan rather than the old one. A file the Keystore couldn't open is
+left alone: it may be this phone's own plan.) An `EXPIRED` phone whose process stays alive asks the server every 15 minutes (at most 96 small requests a day)
+until it is renewed or removed; an `ended` answer after the first writes and announces nothing.
+
+## Wipe (7 December 2026)
+
+"Erase Secured on this phone": what the duress code runs and what "Forgot passcode" offers. Secured only. Design:
+`research/locks-and-duress.md` §3.4. Contract: `api/SecuredWipe.kt`. It is not "Reset Secured" (which keeps the plan) and
+not "Delete Secured profile" (which tells our relays). Two reaches (`WipeReach`): THIS_PHONE ("Forgot passcode", the
+unreadable-lock page and every retry: the 12 words still restore) and EVERYTHING (the duress code, from every door: also
+the 12-word backup on our server; see "Erase everything" below). The phone's part is the same for both, local and
+offline.
+
+**The one table** of what Secured keeps on this phone is `wipe/WipeTargets.kt` (`WipeTargetsTest` pins each entry to
+the constant its store uses): the folders `encrogram-secured`, `encrogram_plan` and `encrogram_lock` under
+`noBackupFilesDir`; the Keystore aliases `encrogram_secured_db_wrap`, `…_backup_ids`, `…_backup_phrase`, `…_backup_meta`,
+`encrogram_secured_plan` and `encrogram_secured_lock`; the preferences `encrogram_secured_keys` and the names the app
+passes to `SecuredWipes.install` (`encrogram_secured_ui`; a name not starting `encrogram_` is refused). A store that
+adds anything on disk adds it there.
+
+**Order** (`wipe/WipeMachine.kt`, one state per step: IDLE, MARKED, KEYS_GONE, QUIET, FILES_GONE, REOPENED, then IDLE
+or UNFINISHED). Steps 1 and 2 run on the caller's thread before `wipe` returns, so the duress code's WIPED never comes
+before the marker; the rest runs on the wipe's own thread `encrogram-wipe`:
+
+1. `WipeLatch` closes and its generation moves on: from now on no store writes a Secured file or makes a Keystore key
+   (`DbKeyStore`, `KeyVault`, `BackupStore`, `PlanStore`, `PlanKeystoreBox`, `LockStore`, `LockKeystoreBox`, the plan's
+   timers and clock mark, the background flag and tap token); `SecuredService` doesn't start, and stops at the engine's
+   next state call (the engine's stop counts the wipe first).
+2. The marker `noBackupFilesDir/encrogram-wipe.pending` (a version byte and the reach: THIS_PHONE or EVERYTHING) is
+   written through a synced temp file, renamed, and its folder synced. With EVERYTHING, then the note of what is owed on
+   our server (below), on the same thread, before any key goes.
+3. The screens hear `onWipeStarted`.
+4. Every key is destroyed, and `encrogram_secured_keys` cleared and deleted: what a later step can't delete can't be read.
+5. Each registered part (plan, lock, engine, in that order of registration) is quiesced, each waited for at most 20 s:
+   the plan reads NO_PLAN and keeps aside what one release needs; the lock drops what it holds and stays locked; the
+   engine runs "Reset Secured" up to its memory step (`SecuredReset.Scope.QUIESCE`: stop, then behind the phrase and
+   backup threads) and clears the notification. The parts are asked for again at each step, so a part registered
+   meanwhile (the engine is built lazily) is quiesced too, or at the latest before its reopen.
+6. Diagnostics stop; the engine's and the plan's folders are deleted without following links; the preferences go; the
+   lock's folder last, and only if the other two went (its key is gone, so a lock file left behind reads BROKEN and
+   keeps what stayed covered); the keys once more.
+7. The marker is removed only if keys and files all went and every part answered its quiesce in time; the latch opens.
+8. Each part reopens: the engine as after a first install (NEEDS_PROFILE, or NEEDS_PLAN with the gate), the lock OFF.
+9. A pass that didn't get everything (a key or file left, a part that didn't stop in time, a marker that wouldn't go) is
+   followed by another, at most 3 in all, each from step 1 again (the marker is written again only if missing). The
+   screens hear `onWipeStarted` once and `onWipeEnded` once, after the last pass; the callback answers (Err `STORAGE`
+   `INCOMPLETE` when the last pass still left something), and the plan frees this phone's place on its code once, best
+   effort, from memory.
+
+`SecuredWipe.state()` is RUNNING during all passes, then IDLE or UNFINISHED. UNFINISHED keeps the marker and the
+screens' cover (and the lock's `contentLocked`); the screens offer "Try again", and a new `wipe()` runs the passes
+again. The engine makes and restores no profile while the state is not IDLE (the next start would erase it). If the
+process dies midway, `SecuredWipes.install`, called first by the app, finds the marker and finishes the keys and files
+before any store opens (a marker that says EVERYTHING notes what is owed on our server first, below). When it can't, it
+logs `wipe_pending_left`, keeps the marker, starts UNFINISHED, and posts one whole wipe to the main thread, which runs
+after the bootstrap has registered the plan, lock and engine.
+
+**Late results:** a part that outlasts its 20 s (in practice an upload of the 12-word backup in flight) finishes after
+the latch opens. `BackupStore` notes `WipeLatch.generation` when it is built and at each `forget` (the engine's reopen,
+after the backup thread's work), and writes and seals nothing under a newer one, so that upload's answer puts neither
+`state`, `server_tag.bin` nor a fresh meta key back. The marker stays in that case, so the next start erases anything
+else made meanwhile.
+
+**Erase everything (F7, 8 December 2026).** Owner: "erase shall erase everything fully a to z, no way to get it at all".
+With `WipeReach.EVERYTHING` the wipe also owes our server the deletion of the 12-word backup:
+
+- **The note** `noBackupFilesDir/encrogram-erase.owed` (`wipe/OwedErase.kt`): one version byte, then each backup id (64
+  lower-case hex characters) and a line break; no key, no word, no tag. It sits beside the marker, in no row of the table:
+  no wipe, no pass and no start that finishes one ever deletes it. Ids are only added (merged, newest last, at most 32),
+  so a join, a retry or a THIS_PHONE wipe never narrows it. Written through a synced temp file, renamed, folder synced. A
+  damaged note keeps the ids that parse; one that can't be parsed (another version byte) is left in place and logged, and
+  a later erase writes its own ids over it.
+- **Writing it** (`Steps.noteOwed`, on the caller's thread after the marker, before `wipe` returns and before any key
+  goes): the ids are read from the disk without the engine (`WipeTargets.noteOwed` over `backupIds`: every id in the
+  sealed delete queue, then the current backup's, through a `KeyVault` built for that read). A part that can't be read is
+  logged (`wipe_owed_unreadable`) and the rest is still noted; the wipe never fails or waits for this. Then, on the same
+  thread, the system job is scheduled (below), inside a catch-all (`wipe_owed_job` if it throws).
+- **Join rule:** EVERYTHING that joins a running wipe of either reach (the duress code during an "Erase" from Settings)
+  first makes the marker say EVERYTHING, then writes the note, on its own thread, if that wipe's first keys step hasn't
+  begun; the keys step waits for both. Once the keys step has begun the ids can't be read any more:
+  `wipe_owed_too_late`, nothing written. The marker's reach only widens (EVERYTHING is never written back to
+  THIS_PHONE); a marker of the old one-byte form reads THIS_PHONE.
+- **A start that finds the marker** (`SecuredWipes.finishPending`): when it says EVERYTHING the ids are noted again
+  before the keys go (the process may have died between the marker and the note), without waiting for a key the
+  Keystore doesn't hand over at once (this runs on the main thread).
+- **Sending it** (`backup/OwedEraseSender.kt`, F9): one sender per process, on its own thread `encrogram-erase-owed`
+  (ends while idle), with its own `BackupClient` on the engine's backup address. `backup/OwedEraseBackground.kt` builds it
+  in `SecuredWipes.install` (the app passes the address), so nothing of the engine, the SimpleX core or Telegram starts
+  for it; the engine uses the same sender. One DELETE per id, newest first (the current backup is noted last; the
+  server's rate limit refuses the later requests of a long note first), without the HEAD and tag check of "turn off
+  backup" (a phone that still holds the profile uploads again by itself). Triggers: every process start, the system job,
+  the note being written, the engine being built, the end of every wipe (`WipePart.AfterWipe`) and every RUNNING,
+  whatever the state. 2xx, 404 and 410 take the id out. 429/503 (BUSY) keeps it and the next round comes 15 s later, not
+  counted as a failure; a network error or another failure keeps it and the next round waits 15 s, 30 s, 1, 2, 4, 8 min,
+  then 15 min. Nothing is sent while the latch is closed, and no id is taken out after a wipe came since the send began.
+  A successful restore or upload under a noted id takes it out (the user brought that profile back).
+- **The system job** (`OwedEraseJobService`, id `0x456EFFF5`, in this module's manifest, `BIND_JOB_SERVICE`, not
+  exported): any network, persisted across a reboot only when `RECEIVE_BOOT_COMPLETED` is granted (asked at run time).
+  `backup/OwedEraseJob.kt` is its table: after every round, a note that still owes and no job: schedule; no longer owes
+  and a job waiting: cancel. A run is one round, ending with "run again" exactly while the note owes; a stopped run
+  asks the same. Telegram's `KeepAliveJob` uses 1000 and Google's transport library an Adler-32 checksum (low 16 bits
+  below `0xFFF1`), so the id can't meet theirs; a job of another service on it is never replaced
+  (`erase_owed_job_id_taken`). No `cancelAll` was found in Telegram's code or that library (checked 8 December 2026);
+  if one ever runs, the next start puts the job back.
+- Logs: `erase_owed_sent` (count), `erase_owed_gone`, `erase_owed_failed` (HTTP code, 0 for no connection),
+  `erase_owed_wait`, `erase_owed_job_scheduled` (1 persisted, 0 not), `erase_owed_job_start`, `erase_owed_job_end` (1:
+  run again), `erase_owed_job_stopped`, `erase_owed_job_cancelled`; never an id.
+
+**Known limits:** a wipe can't promise that flash storage keeps no remains; destroying the keys first is what makes
+them unreadable. Only `BackupStore` checks the generation: other writers rely on the latch and on the engine being
+quiesced before the deletes. EVERYTHING: offline, the server copy stays until the phone has a connection; a phone that
+never connects again never sends it. A force-stopped app loses its job until its next start. Without
+`RECEIVE_BOOT_COMPLETED` the job doesn't outlive a reboot (the next start schedules it again). The system may hold the
+job back (Doze, standby buckets). A restore under a noted id releases it on the engine thread right after the restore
+commits: a crash between the two, or a round that read the note just before the release, can still delete the restored
+copy on our server, until the restored profile's next upload (one is owed at once). A server that answers 503 for good
+is asked every 15 s while the process lives. With a Telegram account, a process the job starts runs Telegram's usual
+start, as any start does. A build with no backup
+address sends nothing and keeps no job; a backup key the Keystore can't open at the erase leaves that id out of the note
+(logged); a duress code joined after the keys step adds nothing (an earlier note stays); what other phones already hold
+(messages, the name in their lists) is out of reach.
+
+## Lock (7 December 2026)
+
+**Lock** (`app.encrogram.core.lock`, behind `SecuredLock` for screens and `LockAccess` for the engine). Built by `SecuredLocks.create(context)` after `SecuredWipes.install` and `SecuredPlans.create`, before the engine. The passcode and duress code are locks on the screen, not extra encryption. Only PBKDF2-HMAC-SHA512 check values are kept (16-byte salt, rounds stored with each value), in `noBackupFilesDir/encrogram_lock/lock.bin`, sealed under the Keystore alias `encrogram_secured_lock`. Every typed secret goes through `LockMachine.attempt`: the duress code first (erase), then the count is written to disk, then the check (waits: `AttemptPolicy`). On a phone with a passcode and no duress code a decoy check of the same cost runs in its place, so every attempt (a wait's answer included) costs the same key stretches whether or not a duress code is set; the table in `LockMachine` lists the runs per row. A build with no wipe installed never answers WIPED: the duress code counts as a wrong code, and one line is logged. A file that can't be read is BROKEN, never OFF. The count is written to a synced temp file, renamed, and the folder synced (`wipe/DurableFiles`), so a counted attempt survives a power cut.
+
+Waits run on the lock's own clock (`lock/LockClock.kt`, not `PlanClock`): the wall clock only while there is no mark yet, then `elapsedRealtime` alone, and after a reboot the stored mark plus the time since boot. A phone clock set forward or back never shortens a wait, and a restart makes it longer, never shorter. Reading the file takes the stored mark, stepped; it is never merged with a mark taken before the read. "Try again in" (`waitUntilMs`) is wall-clock time made when asked: the wall clock now plus what is left of the wait on the lock clock.
+
+The duress answer moves the session to ERASING at once (locked, and no event moves it), and the wipe's marker is written before WIPED is answered. The lock takes part in the wipe as part "lock": its quiesce keeps it locked and drops what it holds, its reopen reads the absent file (OFF). Both repeat safely when the wipe makes several passes (quiesce, reopen, quiesce, reopen): a reopen that a later quiesce overtook reads nothing (it answers "being erased"), and a quiesce that only gets the lock after a later reopen changes nothing, so the lock ends as the last pass left it. `contentLocked()` is also true whenever the installed wipe is `wiping()`, from an "Erase" in Settings' first step until its end and while a wipe stays unfinished. It writes nothing while the wipe latch is closed. Thread `encrogram-lock`; `LockAccess` calls block their caller; callbacks arrive on the main thread.
+
+**No profile while a wipe is owed.** The engine asks the installed wipe's `state()` the way the lock asks `wiping()` (a constructor probe; IDLE when none is installed). While it isn't IDLE, `createProfile` and `restore` (the 12 words; asked before the fetch and again before the import) refuse and send nothing to the core: the wipe's marker is still on disk, and the next start would erase whatever was made over it. RUNNING (or a probe that throws) answers the engine's neutral "not running yet" (`ErrorMapper.notRunning(STARTING)`): a wipe after a duress code can still be running when the first-run page shows, and nothing on screen may mention erasing. UNFINISHED answers STORAGE with `WipeMachine.INCOMPLETE` (the screens show their own page then; this is the backstop).
+
+**"Not known" is never "none"** (review rk4, finding 1). `LockAccess.joinLink(group)` answers only from a record it has read: the kept locked link, or null when none is kept. While the file is still loading (the first read not done, or its first wait already over), can't be read (BROKEN, which a passing Keystore error also gives) or is being erased, it throws `IOException`. The engine then deletes, replaces, forgets and hands out no link of that group (see the next section).
+
+## Group passwords and the read gate (7 December 2026)
+
+Design: `research/locks-and-duress.md` §3.2-3.3. Contract: `SecuredEngine.connect(link, password, …)`, `groupProtection`,
+`setJoinPassword`, `setOpenPassword`, `openGroup`, `closeGroup`, `ChatSummary.joinPassword / openPassword / contentLocked`.
+The pure parts are `internal/ReadGate.kt`, `internal/GroupLinkLock.kt` and `internal/GroupLock.kt`; the engine only wires
+them to the lock (`LockAccess`). Honest wording: the passcode and a group's "password to open" are locks on the screen,
+not extra encryption; a "password to join" locks the invite link only.
+
+**Read gate** (`ReadGate.locked`): a chat's content is covered while the passcode session is locked, or, for a group
+with a "password to open" (a damaged value counts as on), until it is typed in this session. Then `messages` (both, text
+search included), `messageInfo`, `readMediaBytes` and `openMediaForPlayback` answer `LOCKED`; `markRead` does nothing;
+`chats()` keeps name, photo, time, unread count, kind, mute and pin and drops the preview (`ReadGate.cover`,
+`contentLocked = true`). Only rows leaving the engine are covered (`publishChats`); the engine's own rows stay whole.
+The lock's session listener republishes the list on the engine thread whenever the passcode or a group's open mark
+changes, and `chats()` itself checks each row against the lock as it is at that moment (`ReadGate.coverNow`), so a
+row is covered from the instant the lock locks, not from the next publish. Write calls that would hand a covered
+message back are refused with `LOCKED` too: every `itemAction` on a covered chat (forward, edit, react, delete: their
+answers and `onMessageChanged` carry the message, and their refusals tell whose it is), a forward into a covered chat,
+a reply (`sendMessage` / `sendMedia` with `replyToId`: the answer quotes it) and `reportMessage`. Sending without a reply
+stays allowed (the answer is the user's own message). `acceptMedia` and `cancelMedia` answer `Unit` and stay allowed:
+their file events are the same listener events auto-download makes. A close that arrives any time after `openGroup` was
+called wins, before its attempt begins or during the key stretch: `openGroup` reads the lock's close count on the
+caller's thread before it queues anything and carries it to the attempt (`lock/GroupCloses.kt`, internal; `LockAccess`
+unchanged), and the lock marks the group open only when no close came since (review rk5, finding 2). Listener events are not
+withheld: the background notifier and the unread counter keep working (they show counts only); screens drop message
+events for a covered chat themselves. Receiving, backup, retention and auto-download go on: it is a lock on the screen.
+
+**Password to join** (`GroupLinkLock`): `https://<our host>/g#p1.<base64url>`, the plain link's token sealed with
+AES-256-GCM under HKDF(PBKDF2-HMAC-SHA512, 210 000 rounds). `checkLink` reads it as `NeedsPassword`; plain `connect`
+refuses it ("This link needs a password."). `connect(link, password, …)` asks the lock (`LockPurpose.GROUP_LINK`: the
+duress code first, not counted) and, only when it opens, joins with the plain link inside; WRONG and WIPED send nothing.
+`setJoinPassword` (owner only) replaces the link in this order: old link deleted and the kept locked link forgotten, the
+join bit in the profile (with the carrier), a new link, then (with a password) locked and kept in the lock store. A
+failure after the new link deletes it again; while the change runs `groupLink` and `deleteGroupLink` refuse, and every
+step after the key stretch checks again that the engine still runs before it answers or sends. While the join
+password is on, `groupLink` answers the kept locked link and makes nothing, and refuses everyone else
+(`GroupRules.linkRefusal`); an owner without the kept link is told the link's password isn't kept on this phone and
+can set the password to join again, which makes a new link. Deleting the link, leaving or deleting the group forgets
+the kept link. Any phone that sees the join bit on (as read, not a damaged value) and doesn't keep the locked link,
+owners included, deletes its own link for that group (`GroupRules.linkMustGo`): on `groupUpdated`, at the start, and at
+later list loads until the link is known gone ("not found" counts as gone), at most one delete at a time per group.
+A delete that failed is not sent again at each list load: the group waits until `GroupRules.LINK_DROP_RETRY_MS`
+(10 minutes of `elapsedRealtime`) has passed, or until the engine next reaches RUNNING (the `linkDrops` table in
+`SimplexSecuredEngine.dropOwnLinkIfJoinLocked`).
+
+While the lock can't say whether it keeps a group's locked link (`KeptLink.Unknown`): the drop above skips the group and
+records nothing, so a later load asks again once the lock reads; `groupLink`, `deleteGroupLink`, `setJoinPassword`
+(before its first delete) and `setOpenPassword` (which writes the join bit this phone knows over a damaged value) refuse
+with "Secured can't read this group's link right now. Try again in a moment."; `groupProtection` and the list's
+`joinPassword` show the join bit as the group's profile has it. Leaving or deleting the group goes on, and its forget is
+tried anyway: a kept link that stays is never handed out again.
+
+Known limit: the locked link lives only in the lock's file on the owner's phone, outside the 12-word backup. An owner
+who restores, or erases Secured on the phone and restores, no longer keeps it, so at the first list load the phone
+deletes the group's link like any phone without it, and the owner must set the password to join again to get a new
+one. Locked links already shared stop working; the app says so only on the group's link sheet.
+
+**Password to open** (`GroupLock`): `fullName = "enc1:" + base64url(version, flags, [salt, rounds, check value])`, the
+check value only while "open" is on. Written by the owner through the same "profile as stored now" update as the photo
+and the timer, the other switch kept; read from every group's profile at each list load. A value with our prefix that
+can't be read is damaged: covered, and nothing opens it; the owner sets the password to open again (a join change is
+refused until then, as rewriting the value would turn "open" off for everyone). A check value asking for fewer rounds
+than ours or more than twice ours (`GroupLock.ROUNDS`) is damaged too, so a hostile owner can't make each try hold the
+phrase thread for long. `openGroup` asks the lock
+(`LockPurpose.GROUP_OPEN`: duress code first, counted); a group with no such password opens without asking.
+`GroupLock.CARRIER_ENABLED` switches the whole carrier off: then "password to open" is NOT_ALLOWED and nothing is read
+from or written to `fullName`. Our screens never show `fullName`; members see the generic "group updated" row.
+Known limit (inferred from the core's sources, not tested): someone who joins through an admin may get their first
+group profile from that admin, so an admin running a modified app can leave the password to open off on that one
+joiner's phone until the owner's next profile change; that admin can read the group anyway.
+
+**Threads and secrets:** key stretching (opening or locking a link, making a check value, the lock's attempt) runs on
+the phrase thread, never on the engine or network thread. Typed passwords are copied in and the caller's array
+overwritten at once; the copy is overwritten after its use and in any case when the call answers. During a wipe these
+calls answer like every other call (the engine is STARTING). Logs carry fixed tags only: never a link, a password, a
+`fullName`, a check value or a chat id.
 
 ## Fetching the native libraries
 

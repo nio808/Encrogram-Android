@@ -66,6 +66,21 @@ final class SecuredBackupActivity extends SecuredBackupScreen {
         super.onFragmentDestroy();
     }
 
+    /**
+     * A pane re-layout: onFragmentDestroy dropped the words, so a step that shows or checks them cannot go on. The screen
+     * starts over (the intro asks the engine for them again); the view-only screen, which has no start, closes (posted:
+     * this runs inside the layout's own add).
+     */
+    @Override
+    void onRevived() {
+        if (words != null || (step != Step.WORDS && step != Step.CONFIRM)) return;
+        if (viewOnly) {
+            AndroidUtilities.runOnUIThread(() -> removeSelfFromStack(true));
+        } else {
+            goTo(Step.INTRO);
+        }
+    }
+
     @Override
     public boolean onBackPressed(boolean invoked) {
         if (step == Step.CONFIRM) {
@@ -80,8 +95,26 @@ final class SecuredBackupActivity extends SecuredBackupScreen {
         if (fragmentView != null) render(fragmentView.getContext());
     }
 
+    /**
+     * The passcode's cover appeared: the words leave the views (the grid, the three typed words); the step and the
+     * words held for it stay, so the same step is drawn again after unlock (also the view-only screen).
+     */
+    @Override
+    void onCovered() {
+        if (step == Step.WORDS || step == Step.CONFIRM) showStep();
+    }
+
+    @Override
+    void onUnlocked() {
+        if (!destroyed && fragmentView != null && (step == Step.WORDS || step == Step.CONFIRM)) render(fragmentView.getContext());
+    }
+
     private void render(Context c) {
         AndroidUtilities.hideKeyboard(fragmentView);
+        if (covered() && (step == Step.WORDS || step == Step.CONFIRM)) {
+            showStep();   // a late answer (the new phrase) under the cover: drawn after unlock (onUnlocked)
+            return;
+        }
         switch (step) {
             case INTRO:
                 renderIntro(c);

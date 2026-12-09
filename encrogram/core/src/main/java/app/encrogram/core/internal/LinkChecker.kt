@@ -1,6 +1,7 @@
 package app.encrogram.core.internal
 
 import app.encrogram.core.api.LinkCheck
+import app.encrogram.core.plan.PlanJson
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 
@@ -29,6 +30,13 @@ import java.util.Locale
  * Compact links: our own invites and group links drop the `?p=<port>&c=<keyHash>` that names our relay
  * ([compact]); [expand] puts it back for a bare short link on one of our relays before [analyze] and before the
  * link reaches the core, in the same way SimpleX's shortenShortLink/restoreShortLink do for its preset servers.
+ *
+ * Locked group links (`https://<host>/g#p1.<payload>`, a group's "password to join", [GroupLinkLock]) are ours, never
+ * the core's: [analyze] answers [LinkCheck.NeedsPassword] for a whole one on an allowed host, and the link the password
+ * opens is checked here again like any other. How each helper treats one:
+ * [compact] and [expand] pass it through untouched; [sameShortLink] refuses it (false); [hasDamagedKey] says false (it
+ * has no link key of its own); [isShortGroupLink] says true (its shape is a group link's; no caller sends it to the core,
+ * since only [LinkCheck.Approved] links go there).
  */
 internal object LinkChecker {
 
@@ -61,12 +69,16 @@ internal object LinkChecker {
     fun check(link: String?, allowedHosts: Set<String>, smpServers: List<String>): LinkCheck =
         analyze(link, allowedHosts, smpServers).result
 
-    /** [Analysis.normalized] is set only for approved links: scheme and host lower-cased, the rest untouched. */
+    /**
+     * [Analysis.normalized] is set only for approved links (scheme and host lower-cased, the rest untouched) and for
+     * locked group links ([LinkCheck.NeedsPassword]: `https://<host>/g#p1.<payload>`, host lower-cased).
+     */
     fun analyze(link: String?, allowedHosts: Set<String>, smpServers: List<String>? = null): Analysis {
         val s = link?.trim() ?: return MALFORMED
         if (s.isEmpty() || s.length > MAX_LENGTH) return MALFORMED
         // Printable ASCII only: no spaces (they would split the engine command), no IDN tricks.
         if (s.any { it.code < 0x21 || it.code > 0x7E }) return MALFORMED
+        if (isLockedGroupLink(s)) return analyzeLocked(s, allowedHosts, smpServers)
         val lower = s.lowercase(Locale.ROOT)
         val parsed = when {
             lower.startsWith("https://") -> parseHttps(s.substring("https://".length))
@@ -160,6 +172,8 @@ internal object LinkChecker {
      * would no longer work either (H4). False for full links and anything else.
      */
     fun hasDamagedKey(link: String?): Boolean {
+        // A locked group link carries no link key of its own: the one inside is checked once the password opens it.
+        if (isLockedGroupLink(link)) return false
         val (kind, fragment) = shortFragment(link) ?: return false
         if (kind == null || kind !in SHORT_KINDS) return false
         val key = fragment.substringBefore('?').substringAfterLast('/')
@@ -232,6 +246,8 @@ internal object LinkChecker {
         if (hash < 0) return null
         val kind = kindOf(tail.substring(1, hash).removeSuffix("/"))
         if (kind !in SHORT_KINDS) return null
+        // A locked group link is not a short link of the core's: never compacted, never given a relay's query.
+        if (kind == Kind.SHORT_GROUP && tail.startsWith(LOCKED_PREFIX, hash + 1)) return null
         val q = tail.indexOf('?', hash)
         val cut = "https://".length + authorityEnd + (if (q >= 0) q else tail.length)
         return ShortParts(host, link.substring(0, cut), if (q >= 0) tail.substring(q + 1) else null)
@@ -266,6 +282,95 @@ internal object LinkChecker {
         if (parts.query != null) return link
         val relay = relayFor(parts.host, smpServers) ?: return link
         return s + relay.query
+    }
+
+    // ---- locked group links ("password to join", research/locks-and-duress.md §3.3) ----------------------------------
+
+    /** What starts a locked group link's fragment: `https://<host>/g#p1.<payload>`. Any other `p<n>.` is not a link. */
+    const val LOCKED_PREFIX = "p1."
+
+    /** The smallest whole payload: salt (16), nonce (12), a token of at least 16 bytes ([isLinkToken]), the GCM tag (16). */
+    const val LOCKED_MIN_BYTES = 16 + 12 + 16 + 16
+
+    /** The largest payload: room for a token with our relay's `?p=..&c=..`, never for a full link. */
+    const val LOCKED_MAX_BYTES = 400
+
+    /** A whole locked group link: its [host] (lower-cased) and its decoded [payload] ([GroupLinkLock] opens it). */
+    class LockedGroupLink(val host: String, val payload: ByteArray) {
+        override fun toString() = "LockedGroupLink"
+    }
+
+    /**
+     * A plain https group link, `https://<host>/g#<token>`: [token] is everything after `#` (our relay's `?p=..&c=..`
+     * included when the link carries one), exactly what [GroupLinkLock] locks. toString leaves the token out.
+     */
+    class PlainGroupLink(val host: String, val token: String) {
+        override fun toString() = "PlainGroupLink"
+    }
+
+    /** True for `https://<host>/g#p1.…`, by its shape only (the payload may still be damaged: [lockedGroupLink]). */
+    fun isLockedGroupLink(link: String?): Boolean = httpsGroupParts(link)?.second?.startsWith(LOCKED_PREFIX) == true
+
+    /**
+     * The parts of a whole locked group link, or null: not that shape, or a payload that isn't canonical base64url without
+     * padding (one payload has one spelling) of [LOCKED_MIN_BYTES] to [LOCKED_MAX_BYTES] bytes. Nothing after the payload.
+     * The host is not checked against any list here ([analyze] does that).
+     */
+    fun lockedGroupLink(link: String?): LockedGroupLink? {
+        val (host, fragment) = httpsGroupParts(link) ?: return null
+        if (!fragment.startsWith(LOCKED_PREFIX)) return null
+        val text = fragment.substring(LOCKED_PREFIX.length)
+        val payload = PlanJson.fromUrl(text) ?: return null
+        if (payload.size !in LOCKED_MIN_BYTES..LOCKED_MAX_BYTES || PlanJson.url(payload) != text) return null
+        return LockedGroupLink(host, payload)
+    }
+
+    /** The link text of a locked group link on [host] with [payload]: the one form [lockedGroupLink] reads back. */
+    fun lockedGroupLinkText(host: String, payload: ByteArray): String = "https://$host/g#$LOCKED_PREFIX${PlanJson.url(payload)}"
+
+    /**
+     * A plain https group link whose fragment [analyze] would read as a group link's (one token, only `h`, `p`, `c`), or
+     * null: a locked link, a `simplex:` link, a full link, anything else. The host is not checked against any list here.
+     */
+    fun plainGroupLink(link: String?): PlainGroupLink? {
+        val (host, fragment) = httpsGroupParts(link) ?: return null
+        if (fragment.startsWith(LOCKED_PREFIX)) return null
+        parseShortFragment(Kind.SHORT_GROUP, fragment) ?: return null
+        return PlainGroupLink(host, fragment)
+    }
+
+    /**
+     * [analyze] for a link shaped like a locked group link. Its payload must be whole (else [LinkCheck.Malformed]), then
+     * its host passes the host checks any short link does: in [allowedHosts] and, given [smpServers], a host of one of
+     * our SMP relays. Port and key hash are inside the payload, so they are checked when the opened link is analyzed.
+     */
+    private fun analyzeLocked(link: String, allowedHosts: Set<String>, smpServers: List<String>?): Analysis {
+        val locked = lockedGroupLink(link) ?: return MALFORMED
+        if (locked.host !in allowedHosts) return Analysis(LinkCheck.UnapprovedRelay(locked.host), null)
+        if (smpServers != null) {
+            val ours = smpServers.any { a -> ServerAddress.parse(a)?.takeIf { it.scheme == "smp" }?.hosts?.contains(locked.host) == true }
+            if (!ours) return Analysis(LinkCheck.UnapprovedRelay(locked.host), null)
+        }
+        return Analysis(LinkCheck.NeedsPassword, lockedGroupLinkText(locked.host, locked.payload))
+    }
+
+    /** `https://<bare host>/g#<fragment>` (path `g` or `g/`) -> (lower-cased host, fragment), by shape only; else null. */
+    private fun httpsGroupParts(link: String?): Pair<String, String>? {
+        val s = link?.trim() ?: return null
+        if (s.isEmpty() || s.length > MAX_LENGTH || s.any { it.code < 0x21 || it.code > 0x7E }) return null
+        if (!s.startsWith("https://", ignoreCase = true)) return null
+        val rest = s.substring("https://".length)
+        val authorityEnd = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
+        if (authorityEnd <= 0) return null
+        val authority = rest.substring(0, authorityEnd)
+        if (authority.contains('@') || authority.contains(':')) return null
+        val host = ServerAddress.normalizeHost(authority)
+        if (!ServerAddress.isValidHost(host)) return null
+        val tail = rest.substring(authorityEnd)
+        val hash = tail.indexOf('#')
+        if (!tail.startsWith("/") || hash < 0) return null
+        if (kindOf(tail.substring(1, hash).removeSuffix("/")) != Kind.SHORT_GROUP) return null
+        return host to tail.substring(hash + 1)
     }
 
     /** Returns (endpoints, normalized link) or null if malformed. [rest] follows "https://". */

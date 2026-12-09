@@ -222,6 +222,8 @@ internal class FakeBackupServer : BackupServer {
     @Volatile var head: BackupClient.Probe = BackupClient.Probe.Missing
     @Volatile var deleteFailure: BackupClient.HttpFailure? = null
     val calls = CopyOnWriteArrayList<String>()
+    /** The id of each DELETE, in order (asserted against, never printed). */
+    val deletedIds = CopyOnWriteArrayList<String>()
 
     override fun put(id: String, body: ByteArray, dateSeconds: Long): String {
         calls.add("PUT")
@@ -240,6 +242,7 @@ internal class FakeBackupServer : BackupServer {
 
     override fun delete(id: String) {
         calls.add("DELETE")
+        deletedIds.add(id)
         deleteFailure?.let { throw it }
     }
 }

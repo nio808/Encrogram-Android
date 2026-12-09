@@ -2,6 +2,7 @@ package app.encrogram.core.backup
 
 import app.encrogram.core.internal.DbKeyStore
 import app.encrogram.core.internal.SecuredLog
+import app.encrogram.core.wipe.WipeLatch
 import java.io.File
 import java.security.MessageDigest
 
@@ -22,7 +23,14 @@ import java.security.MessageDigest
  *   phrase change), retried later (finding 7), each with the tag of this phone's last upload under it: only that copy
  *   is ever deleted (R6.3). The ids are server permissions, hence sealed.
  *
- * Thread-safe (every method is synchronized). Writes go to a temp file and are renamed into place.
+ * Thread-safe (every method is synchronized). Writes go to a temp file and are renamed into place, and are refused
+ * while a wipe runs ([WipeLatch]); deletes never are.
+ *
+ * A wipe that ends while an upload is still in flight must not get the old profile's bookkeeping back once the latch is
+ * open again (review rk1, finding 3: the PUT's answer would write `state` and `server_tag.bin` and make a fresh meta key).
+ * So the store notes [WipeLatch.generation] when its work begins, at construction and at each [forget] (the engine forgets
+ * the store when a wipe reopens it, after the backup thread's work has ended), and writes and seals nothing under a newer
+ * one. Its memory may still say what the old work saw until then; only the disk matters.
  */
 internal class BackupStore(private val dir: File, private val box: Box? = null) {
 
@@ -79,6 +87,9 @@ internal class BackupStore(private val dir: File, private val box: Box? = null) 
     private var meta: Meta? = null
     private val seen = HashMap<String, Long>()
 
+    /** [WipeLatch.generation] when this store's work began (see the class). */
+    private var generation = WipeLatch.generation
+
     @Synchronized
     fun meta(): Meta = loaded()
 
@@ -118,13 +129,15 @@ internal class BackupStore(private val dir: File, private val box: Box? = null) 
     }
 
     /**
-     * "Reset Secured" (b3), after the whole folder was deleted: drops what is held in memory too (the record, the
-     * rollback counters), so the next read starts from nothing.
+     * "Reset Secured" (b3) and a wipe's reopen, after the whole folder was deleted: drops what is held in memory too (the
+     * record, the rollback counters), so the next read starts from nothing, and begins the store's work again under the
+     * current [WipeLatch.generation].
      */
     @Synchronized
     fun forget() {
         meta = null
         seen.clear()
+        generation = WipeLatch.generation
     }
 
     /** Backup turned off: forget the schedule, time, error and server tag; keep the rollback counters and the delete queue. */
@@ -385,6 +398,8 @@ internal class BackupStore(private val dir: File, private val box: Box? = null) 
 
     private fun writeSealed(name: String, text: String): Boolean {
         val b = box ?: return false
+        // Before sealing: the seal may make the meta key a wipe destroyed.
+        if (refusedByWipe()) return false
         val sealed = try {
             b.seal(text.toByteArray(Charsets.UTF_8))
         } catch (e: Exception) {
@@ -396,7 +411,22 @@ internal class BackupStore(private val dir: File, private val box: Box? = null) 
 
     private fun deleteFile(f: File): Boolean = !f.exists() || f.delete() || !f.exists()
 
+    /**
+     * "Erase Secured on this phone" runs ([WipeLatch]), or ran since this store's work began ([generation]): an upload or
+     * a repair that ends mid-wipe, or after it, writes nothing back.
+     */
+    private fun refusedByWipe(): Boolean {
+        val why = when {
+            WipeLatch.closed -> "wiping"
+            WipeLatch.generation != generation -> "wiped"
+            else -> return false
+        }
+        SecuredLog.w(SecuredLog.Ev.BACKUP_IO_FAILED, why)
+        return true
+    }
+
     private fun write(file: File, data: ByteArray): Boolean {
+        if (refusedByWipe()) return false
         val tmp = File(dir, file.name + ".tmp")
         return try {
             if (!dir.isDirectory && !dir.mkdirs()) return false

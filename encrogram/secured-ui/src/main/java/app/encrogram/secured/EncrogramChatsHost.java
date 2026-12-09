@@ -255,6 +255,12 @@ public class EncrogramChatsHost extends ViewPagerActivity implements MainTabsAct
         if (viewPager == null) {
             return;
         }
+        if (SecuredUi.hasPendingOpenChat() && !SecuredScreenState.pendingChatReady(SecuredLockCurtain.coverNow())) {
+            // Under the passcode the tap shows the Secured page (its lock view) and waits; the page offers it again
+            // once the cover is gone, and it opens then exactly as below.
+            selectNetwork(POSITION_SECURED);
+            return;
+        }
         final Long chatId = SecuredUi.takePendingOpenChat();
         if (chatId == null) {
             return;

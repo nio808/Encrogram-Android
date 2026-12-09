@@ -19,6 +19,7 @@ import org.telegram.ui.Components.LayoutHelper;
 import org.telegram.ui.Components.RadialProgressView;
 
 import app.encrogram.core.api.SecuredEngine;
+import app.encrogram.core.api.SecuredError;
 import app.encrogram.core.api.SecuredInvite;
 import app.encrogram.core.api.SecuredResult;
 
@@ -27,21 +28,22 @@ import app.encrogram.core.api.SecuredResult;
  * in a soft box), never LinkActionView or ShareAlert, which reach Telegram. The link is not selectable; Copy uses the
  * sensitive clipboard and Share goes through {@link SecuredSheets#share}, which excludes our Telegram share target.
  * Admins and the owner only; the caller checks the role.
+ * <p>
+ * With the group's "password to join" on (owner, 7 December 2026) the engine hands out the locked link, and only to the
+ * owner: the sheet says the link needs the password (sent separately), and offers no "Delete link", because changing
+ * the password (or turning it off and on) is what makes a new link. Anyone else gets the engine's refusal sentence as
+ * it is.
  */
 final class SecuredGroupLinkSheet {
 
     private SecuredGroupLinkSheet() {}
 
-    static void show(BaseFragment fragment, SecuredEngine engine, long chatId, boolean channel) {
+    /** Gets the group's link from the engine. [joinPassword]: the group's password to join is on (the link is locked). */
+    static void show(BaseFragment fragment, SecuredEngine engine, long chatId, boolean channel, boolean joinPassword) {
         final Context context = fragment.getParentActivity();
         if (context == null || engine == null) return;
 
-        final LinearLayout box = new LinearLayout(context);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(20), dp(20), dp(20), dp(16));
-        box.setLayoutParams(new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        box.addView(Kit.text(context, context.getString(R.string.secgroup_invite_link), 20, Kit.color(Theme.key_windowBackgroundWhiteBlackText), true));
-
+        final LinearLayout box = box(context);
         final LinearLayout progressRow = new LinearLayout(context);
         progressRow.setOrientation(LinearLayout.HORIZONTAL);
         progressRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -63,9 +65,12 @@ final class SecuredGroupLinkSheet {
                 box.removeView(progressRow);
                 try {
                     if (result instanceof SecuredResult.Ok) {
-                        showLink(fragment, engine, sheet, context, box, chatId, channel, ((SecuredResult.Ok<SecuredInvite>) result).getValue().getLink());
+                        showLink(fragment, engine, sheet, context, box, chatId, channel, joinPassword,
+                                ((SecuredResult.Ok<SecuredInvite>) result).getValue().getLink());
                     } else {
-                        failure(context, box, ((SecuredResult.Err) result).getError().getMessage());
+                        final SecuredError e = ((SecuredResult.Err) result).getError();
+                        if (e.getKind() == SecuredError.Kind.NOT_ALLOWED) refusal(context, box, e.getMessage());   // e.g. only the owner, while locked
+                        else failure(context, box, e.getMessage());
                     }
                 } catch (Throwable t) {
                     failure(context, box, t.getClass().getSimpleName());
@@ -77,13 +82,43 @@ final class SecuredGroupLinkSheet {
         }
     }
 
+    /** The link the engine just made when the password to join was set or changed ({@code setJoinPassword}'s Ok). */
+    static void showInvite(BaseFragment fragment, SecuredEngine engine, long chatId, boolean channel, boolean joinPassword, SecuredInvite invite) {
+        final Context context = fragment.getParentActivity();
+        if (context == null || engine == null || invite == null) return;
+        final LinearLayout box = box(context);
+        final BottomSheet.Builder builder = new BottomSheet.Builder(context, false, SecuredResourcesProvider.get());
+        builder.setCustomView(box);
+        final BottomSheet sheet = builder.create();
+        showLink(fragment, engine, sheet, context, box, chatId, channel, joinPassword, invite.getLink());
+        Kit.show(fragment, sheet);
+    }
+
+    private static LinearLayout box(Context context) {
+        final LinearLayout box = new LinearLayout(context);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(20), dp(20), dp(16));
+        box.setLayoutParams(new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        box.addView(Kit.text(context, context.getString(R.string.secgroup_invite_link), 20, Kit.color(Theme.key_windowBackgroundWhiteBlackText), true));
+        return box;
+    }
+
     private static void failure(Context context, LinearLayout box, String detail) {
-        box.addView(Kit.text(context, context.getString(R.string.secgroup_link_failed, detail), 15, Kit.color(Theme.key_text_RedBold), false),
+        refusal(context, box, context.getString(R.string.secgroup_link_failed, detail));
+    }
+
+    /** A sentence in red, as it is (the engine's refusal is already worded for people). */
+    private static void refusal(Context context, LinearLayout box, String sentence) {
+        box.addView(Kit.text(context, sentence == null ? "" : sentence, 15, Kit.color(Theme.key_text_RedBold), false),
                 LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 16, 0, 8));
     }
 
     private static void showLink(BaseFragment fragment, SecuredEngine engine, BottomSheet sheet, Context context, LinearLayout box,
-                                 long chatId, boolean channel, String link) {
+                                 long chatId, boolean channel, boolean joinPassword, String link) {
+        if (joinPassword) {
+            box.addView(Kit.text(context, context.getString(R.string.secgrouplock_join_on), 14, Kit.color(Theme.key_windowBackgroundWhiteGrayText), false),
+                    LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 4, 0, 0));
+        }
         final TextView linkView = Kit.text(context, link, 14, Kit.color(Theme.key_windowBackgroundWhiteBlackText), false);
         linkView.setMaxLines(6);
         linkView.setEllipsize(TextUtils.TruncateAt.MIDDLE);
@@ -92,8 +127,10 @@ final class SecuredGroupLinkSheet {
         linkView.setBackground(Kit.roundRect(Theme.multAlpha(Kit.color(Theme.key_windowBackgroundWhiteBlackText), 0.06f), 10));
         box.addView(linkView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 16, 0, 0));
 
-        box.addView(Kit.text(context, context.getString(channel ? R.string.secgroup_link_explain_channel : R.string.secgroup_link_explain_group), 14,
-                Kit.color(Theme.key_windowBackgroundWhiteGrayText), false),
+        // A locked link: "anyone who has this link can join" would not be true; the password goes by another way.
+        final int explain = joinPassword ? R.string.secgrouplock_link_needs
+                : channel ? R.string.secgroup_link_explain_channel : R.string.secgroup_link_explain_group;
+        box.addView(Kit.text(context, context.getString(explain), 14, Kit.color(Theme.key_windowBackgroundWhiteGrayText), false),
                 LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 12, 0, 0));
 
         final LinearLayout buttons = new LinearLayout(context);
@@ -114,6 +151,12 @@ final class SecuredGroupLinkSheet {
                 context.getString(channel ? R.string.secqr_title_channel : R.string.secqr_title_group)));
         box.addView(qr, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 8, 0, 0));
 
+        if (joinPassword) {
+            // No "Delete link" (a reset) while locked: changing the password makes the new link, and this says so.
+            box.addView(Kit.text(context, context.getString(R.string.secgrouplock_link_new_how), 14, Kit.color(Theme.key_windowBackgroundWhiteGrayText), false),
+                    LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 12, 0, 4));
+            return;
+        }
         final TextView delete = Kit.button(context, context.getString(R.string.secgroup_link_delete), false);
         delete.setTextColor(Kit.color(Theme.key_text_RedBold));
         delete.setOnClickListener(v -> confirmDelete(fragment, engine, sheet, context, chatId));
@@ -129,16 +172,17 @@ final class SecuredGroupLinkSheet {
         b.setPositiveButton(context.getString(R.string.secgroup_link_delete), (d, w) -> {
             try {
                 engine.deleteGroupLink(chatId, result -> {
+                    // Kit.toast: the answer may come after the lock came down; nothing is shown over the cover.
                     if (result instanceof SecuredResult.Ok) {
                         if (sheet.isShowing()) sheet.dismiss();
-                        Toast.makeText(appContext, R.string.secgroup_link_deleted, Toast.LENGTH_SHORT).show();
+                        Kit.toast(appContext, R.string.secgroup_link_deleted, Toast.LENGTH_SHORT);
                     } else {
-                        Toast.makeText(appContext, appContext.getString(R.string.secgroup_action_failed,
-                                ((SecuredResult.Err) result).getError().getMessage()), Toast.LENGTH_LONG).show();
+                        Kit.toast(appContext, appContext.getString(R.string.secgroup_action_failed,
+                                ((SecuredResult.Err) result).getError().getMessage()), Toast.LENGTH_LONG);
                     }
                 });
             } catch (Throwable t) {
-                Toast.makeText(appContext, appContext.getString(R.string.secgroup_action_failed, t.getClass().getSimpleName()), Toast.LENGTH_LONG).show();
+                Kit.toast(appContext, appContext.getString(R.string.secgroup_action_failed, t.getClass().getSimpleName()), Toast.LENGTH_LONG);
             }
         });
         final AlertDialog dialog = b.create();

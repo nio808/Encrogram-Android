@@ -95,7 +95,7 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
 
         final TextSettingsCell name = new TextSettingsCell(c, rp);
         name.setTextAndValue(c.getString(R.string.sec_set_name), currentName(), false);
-        name.setOnClickListener(v -> editName(c));
+        name.setOnClickListener(v -> SecuredPlanGate.ensureUnlocked(this, () -> editName(c)));   // locked: the code sheet, then the edit
         content.addView(name);
 
         final TextInfoPrivacyCell info = new TextInfoPrivacyCell(c, rp);
@@ -104,15 +104,24 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
 
         final TextSettingsCell myLink = new TextSettingsCell(c, rp);   // P14b: one reusable link; requests wait for you
         myLink.setText(c.getString(R.string.secmy_title), false);
-        myLink.setOnClickListener(v -> presentFragment(new SecuredMyLinkActivity()));
+        myLink.setOnClickListener(v -> SecuredPlanGate.ensureUnlocked(this, () -> presentFragment(new SecuredMyLinkActivity())));
         content.addView(myLink);
+
+        if (SecuredUi.planRequired()) {   // hidden until this build has a paid gate, like the Privacy policy row
+            final TextSettingsCell planRow = new TextSettingsCell(c, rp);
+            planRow.setTextAndValue(c.getString(R.string.secplan_row_title), planValue(c), false);
+            planRow.setOnClickListener(v -> presentFragment(new SecuredPlanActivity()));
+            content.addView(planRow);
+        }
 
         final TextSettingsCell backup = new TextSettingsCell(c, rp);
         backup.setText(c.getString(R.string.sec_bk_menu), false);
         backup.setOnClickListener(v -> presentFragment(new SecuredBackupSettingsActivity()));
         content.addView(backup);
 
-        addStorage(c, rp);
+        addLock(c, rp);
+
+        if (!SecuredPlanGate.isLocked(engine)) addStorage(c, rp);   // locked: the engine cannot read or change storage
 
         final TextSettingsCell diag = new TextSettingsCell(c, rp);
         diag.setText(c.getString(R.string.sec_r2d_row), false);
@@ -120,6 +129,116 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
         content.addView(diag);
 
         addAbout(c, rp);
+    }
+
+    /** The short status next to "Plan". */
+    private static String planValue(Context c) {
+        final app.encrogram.core.api.PlanStatus status = SecuredUi.planStatus();
+        switch (SecuredPlanState.rowOf(status)) {
+            case ACTIVE:
+                return c.getString(R.string.secplan_row_active);
+            case WORKS_UNTIL:   // the date and format of the Plan screen's grace line
+                return c.getString(R.string.secplan_row_grace, SecuredBackupScreen.when(c, status.getGraceEndsAtMs()));
+            case ENDED:
+                return c.getString(R.string.secplan_row_ended);
+            default:
+                return c.getString(R.string.secplan_row_none);
+        }
+    }
+
+    private final app.encrogram.core.api.PlanListener planListener = status -> {
+        if (!destroyed) refresh();
+    };
+
+    /** The passcode changed (set, removed, duress, lock after): the "Lock" rows follow. Not while covered: nothing to see. */
+    private final app.encrogram.core.api.LockListener lockListener = status -> {
+        if (!destroyed && !covered()) refresh();
+    };
+
+    @Override
+    public boolean onFragmentCreate() {
+        SecuredUi.addPlanListener(planListener);
+        SecuredUi.addLockListener(lockListener);
+        return super.onFragmentCreate();
+    }
+
+    @Override
+    void onUnlocked() {
+        refresh();   // the storage figures and the profile were refused while covered
+    }
+
+    // ---- lock (owner, 7 December 2026) --------------------------------------------------------------------------
+
+    /** "Lock": Passcode (On / Off), Lock after and Duress code (On / Off); the rows SecuredLockState gives. Hidden with no lock in this build. */
+    private void addLock(Context c, Theme.ResourcesProvider rp) {
+        final app.encrogram.core.api.LockStatus s = SecuredUi.lockStatus();
+        if (!SecuredLockState.shows(SecuredLockState.Row.PASSCODE, s)) return;
+        final HeaderCell h = new HeaderCell(c, rp);
+        h.setText(c.getString(R.string.seclock_section));
+        content.addView(h);
+
+        final boolean showsLockAfter = SecuredLockState.shows(SecuredLockState.Row.LOCK_AFTER, s);
+        final boolean showsDuress = SecuredLockState.shows(SecuredLockState.Row.DURESS, s);
+        final TextSettingsCell passcode = new TextSettingsCell(c, rp);
+        passcode.setTextAndValue(c.getString(R.string.seclock_passcode),
+                c.getString(SecuredLockState.passcodeOn(s) ? R.string.seclock_on : R.string.seclock_off), showsLockAfter || showsDuress);
+        lockRow(passcode, SecuredLockState.enabled(SecuredLockState.Row.PASSCODE, s),
+                () -> presentFragment(new SecuredPasscodeActivity(SecuredPasscodeActivity.Mode.PASSCODE)));
+        content.addView(passcode);
+
+        if (showsLockAfter) {
+            final TextSettingsCell after = new TextSettingsCell(c, rp);
+            after.setTextAndValue(c.getString(R.string.seclock_lock_after), lockAfterLabel(c, s.getLockAfterSeconds()), showsDuress);
+            lockRow(after, SecuredLockState.enabled(SecuredLockState.Row.LOCK_AFTER, s), () -> chooseLockAfter(c));
+            content.addView(after);
+        }
+        if (showsDuress) {
+            final TextSettingsCell duress = new TextSettingsCell(c, rp);
+            duress.setTextAndValue(c.getString(R.string.seclock_duress),
+                    c.getString(SecuredLockState.duressOn(s) ? R.string.seclock_on : R.string.seclock_off), false);
+            lockRow(duress, SecuredLockState.enabled(SecuredLockState.Row.DURESS, s),
+                    () -> presentFragment(new SecuredPasscodeActivity(SecuredPasscodeActivity.Mode.DURESS)));
+            content.addView(duress);
+        }
+        final TextInfoPrivacyCell info = new TextInfoPrivacyCell(c, rp);
+        info.setText(c.getString(R.string.seclock_passcode_about));
+        content.addView(info);
+    }
+
+    private static void lockRow(TextSettingsCell cell, boolean live, Runnable onTap) {
+        cell.setEnabled(live);
+        cell.setAlpha(live ? 1f : 0.6f);
+        cell.setOnClickListener(live ? v -> onTap.run() : null);
+    }
+
+    /** "At once" or "N minutes", from the value itself ({@link SecuredLockState#lockAfterMinutes}): any choice the lock offers gets its label. */
+    private static String lockAfterLabel(Context c, int seconds) {
+        final int minutes = SecuredLockState.lockAfterMinutes(seconds);
+        return minutes == 0 ? c.getString(R.string.seclock_at_once)
+                : c.getResources().getQuantityString(R.plurals.seclock_minutes, minutes, minutes);
+    }
+
+    private void chooseLockAfter(Context c) {
+        final app.encrogram.core.api.SecuredLock lock = SecuredUi.lock();
+        if (lock == null) return;
+        final java.util.List<Integer> choices = app.encrogram.core.api.SecuredLock.LOCK_AFTER_CHOICES;
+        final CharSequence[] labels = new CharSequence[choices.size()];
+        for (int i = 0; i < labels.length; i++) labels[i] = lockAfterLabel(c, choices.get(i));
+        final AlertDialog.Builder b = new AlertDialog.Builder(c, SecuredResourcesProvider.get());
+        b.setTitle(c.getString(R.string.seclock_lock_after));
+        b.setItems(labels, (d, which) -> {
+            try {
+                lock.setLockAfter(choices.get(which), result -> {
+                    if (destroyed) return;
+                    if (result instanceof SecuredResult.Err) toast(errorText(c, ((SecuredResult.Err) result).getError()));
+                    refresh();
+                });
+            } catch (Throwable t) {
+                toast(c.getString(R.string.sec_bk_err_unknown));
+            }
+        });
+        b.setNegativeButton(c.getString(R.string.sec_bs_cancel), null);
+        Kit.show(this, b.create());
     }
 
     // ---- terms, licences, version, delete profile -------------------------------------------------------------
@@ -174,8 +293,8 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
         final android.app.Activity activity = getParentActivity();
         if (activity == null) return;
         if (!SecuredSheets.openOutside(activity, android.net.Uri.parse(url))) {
-            BulletinFactory.of(this).createErrorBulletin(activity.getString(R.string.secsafe_privacy_no_browser, url),
-                    SecuredResourcesProvider.get()).show();
+            Kit.showBulletin(this, BulletinFactory.of(this).createErrorBulletin(activity.getString(R.string.secsafe_privacy_no_browser, url),
+                    SecuredResourcesProvider.get()));
         }
     }
 
@@ -220,14 +339,17 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
             engine.deleteSecured(linkMayStay, result -> ui(() -> {
                 endDelete();
                 // P11: an error can still mean the profile is gone (only a copy on the server stayed, and the message
-                // says so). The engine's state decides, not the error: NEEDS_PROFILE means this phone is wiped.
-                final boolean wiped = engine.state() == app.encrogram.core.api.EngineState.NEEDS_PROFILE;
+                // says so). The engine decides, not the error: no profile left (SecuredScreenState.wiped) means this phone is wiped.
+                final boolean wiped = SecuredScreenState.wiped(engine.state(), engine.profile() != null);
                 if (result instanceof SecuredResult.Err) {
                     final String why = errorText(c, ((SecuredResult.Err) result).getError());
                     if (!wiped) {
                         if (destroyed) return;
-                        if (((SecuredResult.Err) result).getError().getKind() == SecuredError.Kind.LINK_NOT_CONFIRMED) {
-                            confirmLinkMayStay(c);   // the profile wasn't deleted: the user picks again or deletes anyway
+                        final SecuredError.Kind kind = ((SecuredResult.Err) result).getError().getKind();
+                        if (kind == SecuredError.Kind.LINK_NOT_CONFIRMED) {
+                            confirmLinkMayStay(c, null);   // the profile wasn't deleted: the user picks again or deletes anyway
+                        } else if (kind == SecuredError.Kind.NEEDS_PLAN) {
+                            confirmLinkMayStay(c, why);    // locked: the link can't be removed from our server now; the engine's sentence says so
                         } else {
                             toast(c.getString(R.string.secsafe_delete_failed, why));
                         }
@@ -248,12 +370,13 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
     }
 
     /** Delete stopped because the personal link couldn't be proven gone. Both buttons run {@link #deleteProfile} again. */
-    private void confirmLinkMayStay(Context c) {
+    /** @param lockedWhy null: the link couldn't be proven gone (Try again is offered). Else the engine's sentence for a locked Secured, where trying again can't help. */
+    private void confirmLinkMayStay(Context c, String lockedWhy) {
         final AlertDialog.Builder b = new AlertDialog.Builder(c, SecuredResourcesProvider.get());
         b.setTitle(c.getString(R.string.secsafe_link_title));
-        b.setMessage(c.getString(R.string.secsafe_link_text));
+        b.setMessage(lockedWhy != null ? lockedWhy : c.getString(R.string.secsafe_link_text));
         b.setNeutralButton(c.getString(R.string.sec_bs_cancel), null);
-        b.setNegativeButton(c.getString(R.string.secsafe_link_retry), (d, w) -> deleteProfile(c, false));
+        if (lockedWhy == null) b.setNegativeButton(c.getString(R.string.secsafe_link_retry), (d, w) -> deleteProfile(c, false));
         b.setPositiveButton(c.getString(R.string.secsafe_link_anyway), (d, w) -> deleteProfile(c, true));
         final AlertDialog dialog = b.create();
         Kit.show(this, dialog);
@@ -300,6 +423,8 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
 
     @Override
     public void onFragmentDestroy() {
+        SecuredUi.removePlanListener(planListener);
+        SecuredUi.removeLockListener(lockListener);
         // Normally the engine's answer ends the run; if the screen goes first, the dialog must not outlive it.
         final AlertDialog d = deleteProgress;
         deleteProgress = null;
@@ -360,6 +485,11 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
 
     private void pickPhoto(Context c) {
         if (engine == null || photoBusy) return;
+        SecuredPlanGate.ensureUnlocked(this, () -> openPhotoPicker(c));   // a new photo goes to contacts: needs a plan
+    }
+
+    private void openPhotoPicker(Context c) {
+        if (destroyed || photoBusy) return;
         try {
             startActivityForResult(AvatarImage.pickIntent(), REQUEST_PHOTO);
         } catch (RuntimeException e) {
@@ -395,7 +525,7 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
             engine.setProfilePhoto(jpeg, result -> ui(() -> {
                 photoBusy = false;
                 if (destroyed) return;
-                if (result instanceof SecuredResult.Err) toast(errorText(c, ((SecuredResult.Err) result).getError()));
+                if (result instanceof SecuredResult.Err) toastError(c, ((SecuredResult.Err) result).getError());
                 refresh();
             }));
         } catch (Throwable t) {
@@ -404,9 +534,16 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
         }
     }
 
+    /** An engine failure as a bulletin; NEEDS_PLAN (locked) offers the code sheet instead. */
+    private void toastError(Context c, SecuredError e) {
+        if (destroyed || getParentActivity() == null) return;
+        if (SecuredPlanGate.offerCodeFor(this, e)) return;
+        toast(errorText(c, e));
+    }
+
     private void toast(String m) {
         if (destroyed || getParentActivity() == null) return;
-        BulletinFactory.of(this).createErrorBulletin(m, SecuredResourcesProvider.get()).show();
+        Kit.showBulletin(this, BulletinFactory.of(this).createErrorBulletin(m, SecuredResourcesProvider.get()));
     }
 
     // ---- data and storage ------------------------------------------------------------------------------------
@@ -551,7 +688,7 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
                 msgKeepBusy = false;
                 if (destroyed) return;
                 if (result instanceof SecuredResult.Err) {
-                    toast(errorText(c, ((SecuredResult.Err) result).getError()));
+                    toastError(c, ((SecuredResult.Err) result).getError());
                 } else {
                     msgKeepDays = days;
                 }
@@ -575,7 +712,7 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
             try {
                 engine.setMediaRetention(days, result -> ui(() -> {
                     if (destroyed) return;
-                    if (result instanceof SecuredResult.Err) toast(errorText(c, ((SecuredResult.Err) result).getError()));
+                    if (result instanceof SecuredResult.Err) toastError(c, ((SecuredResult.Err) result).getError());
                     refresh();
                 }));
             } catch (Throwable t) {
@@ -597,7 +734,7 @@ final class SecuredSettingsActivity extends SecuredBackupScreen {
                 engine.clearMedia(result -> ui(() -> {
                     if (destroyed) return;
                     if (result instanceof SecuredResult.Err) {
-                        toast(errorText(c, ((SecuredResult.Err) result).getError()));
+                        toastError(c, ((SecuredResult.Err) result).getError());
                     } else {
                         storageText = null;
                     }

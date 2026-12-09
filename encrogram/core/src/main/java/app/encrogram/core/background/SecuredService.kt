@@ -10,17 +10,20 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.ServiceCompat
+import app.encrogram.core.api.EngineState
 import app.encrogram.core.api.GroupEvent
 import app.encrogram.core.api.SecuredEngine
 import app.encrogram.core.api.SecuredListener
 import app.encrogram.core.api.SecuredMessage
 import app.encrogram.core.api.isGroupChatId
 import app.encrogram.core.internal.SecuredLog
+import app.encrogram.core.wipe.WipeLatch
 
 /**
  * Keeps the process at foreground priority so the engine's relay connections stay open (the same idea as
  * SimpleX's service), and turns incoming messages and new contact requests (D12) into notifications. It starts the engine (idempotent) but never
- * stops it: the UI may be using it.
+ * stops it: the UI may be using it. While Secured is locked (NEEDS_PLAN) it stops itself and [PlanPause] brings it back.
+ * While "Erase Secured on this phone" runs ([WipeLatch]) it stops itself and doesn't start.
  */
 class SecuredService : Service() {
 
@@ -33,6 +36,12 @@ class SecuredService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        val wipesAtStart = SecuredBackground.wipeCount()
+        // "Erase Secured on this phone" runs ([WipeLatch]): the service doesn't come up (safeStop keeps Android's rule).
+        if (WipeLatch.closed) {
+            safeStop()
+            return
+        }
         if (!startForegroundNow()) return
         val e = SecuredBackground.engineProvider()
         if (e == null) {
@@ -40,6 +49,26 @@ class SecuredService : Service() {
             return
         }
         val l = object : SecuredListener {
+            // G3: locked, nothing is received: the service stops until the engine is up again ([PlanPause]). The current
+            // state comes first (addListener), so a service started for an engine already locked stops at once.
+            override fun onStateChanged(state: EngineState) {
+                // A wipe stops the engine (STARTING): the service goes too, and nothing brings it back but the user
+                // turning background receiving on again (its flag goes with the wipe).
+                if (stopsForWipe(wipesAtStart, SecuredBackground.wipeCount(), WipeLatch.closed)) {
+                    SecuredLog.i(SecuredLog.Ev.BG_SERVICE_STARTED, "stopped_for_wipe")
+                    safeStop()
+                    return
+                }
+                if (PlanPause.serviceWanted(state)) return
+                try {
+                    PlanPause.resumeWhenUnlocked(applicationContext, e)
+                    SecuredLog.i(SecuredLog.Ev.BG_SERVICE_STARTED, "paused_locked")
+                } catch (t: Throwable) {
+                    SecuredLog.crash(SecuredLog.Ev.BG_START_REFUSED, t)
+                }
+                safeStop()
+            }
+
             override fun onMessageReceived(message: SecuredMessage) {
                 // A throw here would reach the engine's event loop (A10): log the class only and carry on.
                 try {
@@ -80,6 +109,10 @@ class SecuredService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (WipeLatch.closed) {
+            safeStop()
+            return START_NOT_STICKY
+        }
         // A started service must call startForeground again on every start, or Android may kill the app.
         if (stopped || !startForegroundNow()) return START_NOT_STICKY
         return START_STICKY
@@ -158,5 +191,12 @@ class SecuredService : Service() {
 
         /** In a muted group, a message that mentions you (or replies to you) still notifies, as in SimpleX and Telegram. */
         fun notifiesWhenMuted(message: SecuredMessage): Boolean = message.mentionsMe && isGroupChatId(message.chatId)
+
+        /**
+         * Whether a state call means "a wipe took Secured away": a wipe began since this service started ([wipesAtStart]
+         * against [wipesNow], [SecuredBackground.wipeCount]), or one runs now. The count, not only the latch: the main
+         * thread can deliver the engine's STARTING after a short wipe has opened the latch again.
+         */
+        fun stopsForWipe(wipesAtStart: Int, wipesNow: Int, latchClosed: Boolean): Boolean = latchClosed || wipesNow != wipesAtStart
     }
 }

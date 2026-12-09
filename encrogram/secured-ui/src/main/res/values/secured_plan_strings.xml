@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The paid plan (G6). Owner may reword. No price, no link, no shop address here: the plan is bought on our website, outside the app. -->
+
+    <!-- Lock screen, code sheet, code field -->
+    <string name="secplan_lock_title">Secured needs a plan</string>
+    <string name="secplan_lock_text">You can buy a plan on our website. Then enter your code here.</string>
+    <string name="secplan_code_hint">Code</string>
+    <string name="secplan_activate">Activate</string>
+    <string name="secplan_activating">Checking…</string>
+    <string name="secplan_unlocking">Unlocking…</string>
+    <string name="secplan_err_unknown">This code could not be checked. Try again.</string>
+    <string name="secplan_err_generic">Something went wrong. Try again.</string>
+    <string name="secplan_err_unavailable">Plans are not available in this version of the app.</string>
+    <string name="secplan_not_now">Not now</string>
+
+    <!-- Notices on the list and in a chat -->
+    <string name="secplan_enter_code">Enter code</string>
+    <string name="secplan_notice_dismiss">Dismiss</string>
+    <string name="secplan_banner_ended">Your plan has ended. Enter a code to send and receive.</string>
+    <string name="secplan_restore_accepted">Code accepted. Tap Restore to continue.</string>
+    <string name="secplan_banner_needs">Secured needs a plan. Enter a code to send and receive.</string>
+    <string name="secplan_banner_grace">Your plan ended on %1$s. Secured stops on %2$s.</string>
+    <string name="secplan_chat_subtitle">Needs a plan</string>
+
+    <!-- Settings row and Plan screen -->
+    <string name="secplan_row_title">Plan</string>
+    <string name="secplan_row_active">Active</string>
+    <string name="secplan_row_ended">Ended</string>
+    <string name="secplan_row_none">No plan</string>
+    <string name="secplan_row_grace">Works until %1$s</string>
+    <string name="secplan_title">Plan</string>
+    <string name="secplan_header_plan">Your plan</string>
+    <string name="secplan_header_includes">Includes</string>
+    <string name="secplan_header_passes">Guest passes</string>
+    <string name="secplan_name_basic">Secured Basic</string>
+    <string name="secplan_name_plus">Secured Plus</string>
+    <string name="secplan_name_guest">Guest pass</string>
+    <string name="secplan_status_active">Active until %1$s</string>
+    <string name="secplan_status_grace">Ended on %1$s, works until %2$s</string>
+    <string name="secplan_status_ended">Ended</string>
+    <string name="secplan_status_none">No plan on this phone</string>
+    <string name="secplan_grace_text">Your plan has ended, but Secured keeps working until %1$s. Enter a code to continue.</string>
+    <string name="secplan_ended_text">Your plan has ended and Secured is locked. Your chats stay on this phone and open again when you enter a code. You can still see your recovery phrase.</string>
+    <string name="secplan_none_text">You can buy a plan on our website. Then enter your code here.</string>
+    <string name="secplan_inc_files">Photos, videos, voice messages and files up to %1$s</string>
+    <string name="secplan_inc_no_files">No sending of photos, videos, voice messages or files. You can still receive them.</string>
+    <string name="secplan_inc_groups">Create groups and channels</string>
+    <plurals name="secplan_inc_groups_up_to">
+        <item quantity="one">Create groups and channels of up to %1$d person</item>
+        <item quantity="other">Create groups and channels of up to %1$d people</item>
+    </plurals>
+    <string name="secplan_inc_no_groups">No new groups or channels. You can still join ones you are invited to.</string>
+    <string name="secplan_inc_name">Claim your @name</string>
+    <string name="secplan_inc_no_name">No @name</string>
+    <plurals name="secplan_inc_passes">
+        <item quantity="one">%1$d guest pass every 30 days</item>
+        <item quantity="other">%1$d guest passes every 30 days</item>
+    </plurals>
+    <string name="secplan_enter_another">Enter another code</string>
+    <string name="secplan_check_again">Check again</string>
+    <string name="secplan_checking">Checking…</string>
+    <string name="secplan_check_failed">Could not check: %1$s</string>
+    <string name="secplan_check_info">Checking asks our server again, for example after a renewal. Your plan keeps working without it.</string>
+    <string name="secplan_check_info_ended">Checking asks our server again, for example after a renewal.</string>
+    <string name="secplan_remove">Remove plan from this phone</string>
+    <string name="secplan_remove_title">Remove this plan from this phone?</string>
+    <string name="secplan_remove_text">Secured locks on this phone. Your code stays valid: you can enter it here again, or on another phone.</string>
+    <string name="secplan_remove_text_ended">This removes the plan from this phone. Secured stays locked until you enter a code.</string>
+    <string name="secplan_remove_confirm">Remove</string>
+    <string name="secplan_removing">Removing…</string>
+    <string name="secplan_remove_failed">Could not remove the plan: %1$s</string>
+
+    <!-- Guest passes -->
+    <string name="secplan_passes_loading">Loading guest passes…</string>
+    <string name="secplan_passes_failed">Could not load guest passes: %1$s</string>
+    <string name="secplan_passes_retry">Try again</string>
+    <plurals name="secplan_passes_left">
+        <item quantity="one">%1$d of %2$d guest pass left (renewed every 30 days)</item>
+        <item quantity="other">%1$d of %2$d guest passes left (renewed every 30 days)</item>
+    </plurals>
+    <string name="secplan_passes_empty">You have not made a guest pass yet.</string>
+    <string name="secplan_passes_make">Make a guest pass</string>
+    <string name="secplan_passes_making">Making a guest pass…</string>
+    <string name="secplan_pass_copy">Copy</string>
+    <string name="secplan_pass_copied">Code copied</string>
+    <string name="secplan_pass_use_by">Must be used by %1$s</string>
+    <string name="secplan_pass_used">Guest pass in use until %1$s</string>
+    <string name="secplan_pass_ended">Guest pass ended</string>
+    <string name="secplan_make_title">Make a guest pass?</string>
+    <string name="secplan_make_text">A guest pass is a code you give to one person. It works for %1$d days from the first time it is used. A guest can chat and receive photos and files, but cannot send them, create groups or claim an @name. It uses one of your guest passes.</string>
+    <string name="secplan_make_text_no_names">A guest pass is a code you give to one person. It works for %1$d days from the first time it is used. A guest can chat and receive photos and files, but cannot send them or create groups. It uses one of your guest passes.</string>
+    <string name="secplan_make_confirm">Make guest pass</string>
+    <string name="secplan_passes_none_left">No guest passes left for now. They are renewed every 30 days.</string>
+    <string name="secplan_passes_not_active">You can make a guest pass while your plan is active.</string>
+    <string name="secplan_make_failed">Could not make a guest pass: %1$s</string>
+
+    <!-- Limits: reasons where a control is shown but not usable -->
+    <string name="secplan_name_not_included">Your plan does not include an @name.</string>
+</resources>

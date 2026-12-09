@@ -78,8 +78,6 @@ import app.encrogram.core.api.SecuredResult;
  */
 public class SecuredDialogsActivity extends BaseFragment implements MainTabsActivity.TabFragmentDelegate {
 
-    private enum Mode { STARTING, FAILED, PROFILE, LIST }
-
     private final EncrogramChatsHost host;   // null in standalone mode (root screen when Telegram is logged out)
     private final ChatsSwitcherView.Owner owner;
     private final SecuredBackgroundPrompt background = new SecuredBackgroundPrompt(this);
@@ -92,15 +90,25 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
     private boolean resumed;
     private String lastError;
     private String pendingLink;
-    private Mode mode = Mode.STARTING;
+    private SecuredScreenState.Screen mode = SecuredScreenState.Screen.STARTING;   // the one table decides: SecuredScreenState.of
     /** This screen showed a running profile's list since set-up last showed: set-up must not keep that profile's name. */
     private boolean profileRanHere;
 
     private FrameLayout root;
     private FrameLayout body;
-    private View startingView, failedView, profileView, listFrame;
+    private View startingView, failedView, profileView, lockedView, listFrame;
     private TextView failedText, profileError, resetButton;
     private EditText nameInput;
+    private SecuredPlanCodeEntry lockEntry;     // the lock view's code field
+    private SecuredLockView passcodeView;       // the PASSCODE screen: the passcode's (or a wipe's) cover
+    /** The curtain's own helper: under the PASSCODE screen the rest of body and the bar (but the switcher) are out of the tree. */
+    private SecuredCoverMask coverMask;
+    /** The cover as last seen by this page: going from covered to NONE re-offers a waiting tap or link. */
+    private SecuredLockState.Cover cover = SecuredLockState.Cover.NONE;
+    private SecuredPlanNotice planNotice;       // the list banner: plan ended / needs a plan / grace
+    private View planBanner;
+    private static boolean graceDismissed;      // the grace notice was closed: for this session (process) only
+    private TextView emptyCreate, emptyConnect; // the empty list's two actions: only while unlocked
     private TextView profileButton;
     private RecyclerListView listView;
     private LinearLayout emptyView;
@@ -114,6 +122,7 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
     private static final int ID_PIN = 1, ID_MUTE = 2, ID_ARCHIVE = 3, ID_DELETE = 4, ID_READ = 5;
     private static final String ACTION_MODE_TAG = "secured_list";
     private static final int ID_BACKUP = 20;   // the ⋮ menu: Settings
+    private static final int ID_LOCK_NOW = 21; // the ⋮ menu: Lock now (only while a passcode is set and open)
 
     /** One row of the list. */
     private static final class Item {
@@ -196,12 +205,109 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
 
     @Override
     public boolean onFragmentCreate() {
+        destroyed = false;   // also after onFragmentDestroy on this same instance: see reviveView
+        SecuredUi.addPlanListener(planListener);
+        SecuredUi.addLockListener(lockListener);
+        SecuredUi.addWipeListener(wipeListener);
+        cover = SecuredLockCurtain.coverNow();
         if (host == null) {
             SecuredUi.setLinkListener(pendingLinkListener);
             SecuredUi.setOpenChatListener(pendingChatListener);
         }
-        return super.onFragmentCreate();
+        if (!super.onFragmentCreate()) return false;
+        if (fragmentView != null) reviveView();
+        return true;
     }
+
+    // ---- passcode and wipe (owner, 7 December 2026) ------------------------------------------------------------
+
+    /** The passcode locked or opened: the page re-decides its screen (the table's PASSCODE row). Main thread. */
+    private final app.encrogram.core.api.LockListener lockListener = status -> onCoverChanged();
+
+    /**
+     * A wipe started: this page forgets what it holds of the old profile and shows the cover; when it ends, the page
+     * follows the engine (set-up, or the plan's lock page). No word about erasing. A wipe with no end after
+     * {@link SecuredLockState#WIPE_SLOW_MS} shows the first-run page anyway (cover ERASING_LONG; SecuredUi tells this
+     * page through the lock listener), and a lock that can't be read after the wipe is not shown in this session. A wipe
+     * that ends UNFINISHED keeps this page on that cover's "Try again" page, whatever the engine says.
+     */
+    private final app.encrogram.core.api.WipeListener wipeListener = new app.encrogram.core.api.WipeListener() {
+        @Override
+        public void onWipeStarted() {
+            forgetProfile();
+            onCoverChanged();
+        }
+
+        @Override
+        public void onWipeEnded(SecuredError error) {
+            onCoverChanged();
+        }
+    };
+
+    private void onCoverChanged() {
+        if (destroyed) return;
+        final SecuredLockState.Cover was = cover;
+        cover = SecuredLockCurtain.coverNow();
+        try {
+            updateMode();
+        } catch (Throwable t) {
+            engineFailed(t);
+        }
+        if (was.covers() && !cover.covers()) {
+            // Exactly what the list would have done with them: a waiting tap opens its chat, a waiting link its sheet.
+            SecuredUi.nudgeOpenChat();
+            SecuredUi.nudgeLink();
+        }
+    }
+
+    /** What this page holds of the old profile goes with a wipe: rows, search, selection, a link that waited, the name typed. */
+    private void forgetProfile() {
+        pendingLink = null;
+        linkRetries = 0;
+        graceDismissed = false;
+        profileRanHere = false;
+        chats.clear();
+        hidden.clear();
+        selected.clear();
+        showingArchived = false;
+        setOpenedChat(SecuredUi.NO_CHAT);
+        if (searchField != null) searchField.editText.getText().clear();
+        query = "";
+        if (nameInput != null) nameInput.setText("");
+        if (lockEntry != null) lockEntry.reset();
+        rebuildAndNotify();
+        setUnread(0);
+    }
+
+    /** The switcher's badge. No number while the passcode covers Secured (the count is content too). */
+    private void setUnread(int unread) {
+        if (host != null) {
+            host.setSecuredUnread(unread);
+        } else {
+            localUnread = unread;
+            if (localSwitcher != null) localSwitcher.setSecuredUnread(unread);
+        }
+    }
+
+    private void lockNow() {
+        final app.encrogram.core.api.SecuredLock lock = SecuredUi.lock();
+        if (lock == null) return;
+        try {
+            lock.lockNow();   // its listener covers every Secured screen, this page included
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** The plan changed (activated, grace, ended, removed): the page re-decides its screen and notice. Main thread. */
+    private final app.encrogram.core.api.PlanListener planListener = status -> {
+        if (destroyed) return;
+        try {
+            updateMode();
+            refreshPlanBanner();
+        } catch (Throwable t) {
+            engineFailed(t);
+        }
+    };
 
     private final SecuredUi.LinkListener pendingLinkListener = this::consumePending;
     private final SecuredUi.OpenChatListener pendingChatListener = this::consumePending;
@@ -256,8 +362,9 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         if (host != null || destroyed) {
             return;
         }
-        // A notification tap opens the chat even while another screen is on top; a link waits for this page.
-        final Long chatId = SecuredUi.takePendingOpenChat();
+        // A notification tap opens the chat even while another screen is on top; a link waits for this page. Under the
+        // passcode both wait: the tap is taken only once the cover is gone (onCoverChanged offers it again).
+        final Long chatId = SecuredScreenState.pendingChatReady(SecuredLockCurtain.coverNow()) ? SecuredUi.takePendingOpenChat() : null;
         if (chatId != null && chatId != SecuredUi.NO_CHAT) {
             openChat(chatId);
         }
@@ -338,7 +445,7 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         engineThrew = true;
         Log.w("SecuredUi", "engine call failed: " + t.getClass().getName());
         try {
-            if (!destroyed) showMode(Mode.FAILED);
+            if (!destroyed) showMode(SecuredScreenState.Screen.FAILED);
         } catch (Throwable ignored) {
             // the screen itself is not ready; the next updateMode shows FAILED
         }
@@ -388,6 +495,7 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         if (flagSecure != null) flagSecure.attach();
         Kit.reassertSecure(getParentActivity());
         ensureEngine();
+        refreshPlanIfDue();
         refreshRequestsBanner();
         if (host == null) {
             background.arm();
@@ -397,7 +505,7 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         updateMode();
         refreshBackupBanner();
         showPendingLinkIfReady();
-        if (mode == Mode.PROFILE) {
+        if (mode.hasField()) {
             AndroidUtilities.requestAdjustResize(getParentActivity(), classGuid);
         }
     }
@@ -427,6 +535,13 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
     public void onFragmentDestroy() {
         destroyed = true;
         SecuredUi.clearDraftListener(draftRefresh);
+        SecuredUi.removePlanListener(planListener);
+        SecuredUi.removeLockListener(lockListener);
+        SecuredUi.removeWipeListener(wipeListener);
+        Kit.setCovered(this, false);
+        if (coverMask != null) coverMask.release();   // its pre-draw check off; reviveView applies it again
+        if (lockEntry != null) lockEntry.detach();
+        if (passcodeView != null) passcodeView.reset();
         if (activeList != null && activeList.get() == this) activeList = null;
         AndroidUtilities.cancelRunOnUIThread(refreshRunnable);
         if (flagSecure != null) flagSecure.detach();
@@ -467,6 +582,7 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
             public void onItemClick(int id) {
                 if (id >= ID_PIN && id <= ID_READ) onSelectionAction(id);
                 else if (id == ID_BACKUP) presentFragment(new SecuredSettingsActivity());
+                else if (id == ID_LOCK_NOW) lockNow();
             }
         });
         // The ⋮ menu (only on the list): Backup. Same construction as the chat screen's menu.
@@ -475,12 +591,15 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         Kit.securePopup(moreItem.getPopupLayout());
         moreItem.setContentDescription(context.getString(R.string.sec_bk_menu_more));
         moreItem.addSubItem(ID_BACKUP, org.telegram.messenger.R.drawable.msg_settings, context.getString(R.string.sec_set_menu), SecuredResourcesProvider.get());
-        moreItem.setVisibility(mode == Mode.LIST ? View.VISIBLE : View.GONE);
+        moreItem.addSubItem(ID_LOCK_NOW, org.telegram.messenger.R.drawable.msg_secret, context.getString(R.string.seclock_lock_now), SecuredResourcesProvider.get());
+        refreshLockNow();
+        moreItem.setVisibility(mode.hasMenu() ? View.VISIBLE : View.GONE);
         labels = new ChatRowMapper.Labels(context.getString(R.string.sec_connecting), context.getString(R.string.sec_no_messages_yet),
                 org.telegram.messenger.LocaleController.getString(org.telegram.messenger.R.string.SavedMessages))
                 .withGroup(context.getString(R.string.secgroup_row_invited), context.getString(R.string.secgroup_row_sender_message));
         labels.pausedDirect = context.getString(R.string.secpause_row_direct);
         labels.pausedGroup = context.getString(R.string.secpause_row_group);
+        labels.locked = context.getString(R.string.secgrouplock_row_locked);
         labels.events = (e, k) -> SecuredMessageMapper.eventText(context, k, e);
         labels.media = (k, t) -> MediaText.listPreview(context, k, t);
         final ChatsSwitcherView switcher = new ChatsSwitcherView(context, owner);
@@ -497,8 +616,13 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         startingView = buildStarting(context);
         failedView = buildFailed(context);
         profileView = buildProfile(context);
+        lockedView = buildLocked(context);
+        passcodeView = new SecuredLockView(context, this);
+        passcodeView.setVisibility(View.GONE);
         final LinearLayout listColumn = new LinearLayout(context);
         listColumn.setOrientation(LinearLayout.VERTICAL);
+        planBanner = buildPlanBanner(context);
+        listColumn.addView(planBanner, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         backupBanner = buildBackupBanner(context);
         listColumn.addView(backupBanner, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         requestsBanner = buildRequestsBanner(context);
@@ -508,10 +632,15 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         body.addView(startingView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
         body.addView(failedView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
         body.addView(profileView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
+        body.addView(lockedView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
         body.addView(listFrame, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
 
         fab = buildFab(context);
         body.addView(fab, FragmentFloatingButton.createDefaultLayoutParams());
+        body.addView(passcodeView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));   // over all of it
+        // The switcher stays: it carries nothing of Secured (no count while covered) and is the way to the Telegram tab.
+        if (coverMask != null) coverMask.release();   // createView again (a theme change): the old views get their values back
+        coverMask = new SecuredCoverMask(body, actionBar, switcher);
 
         root = new FrameLayout(context);
         root.addView(column, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
@@ -535,6 +664,10 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         if (profileView instanceof ScrollView) {
             profileView.setPadding(0, 0, 0, bottom);
         }
+        if (lockedView instanceof ScrollView) {
+            lockedView.setPadding(0, 0, 0, bottom);
+        }
+        if (passcodeView != null) passcodeView.setPadding(0, 0, 0, bottom);
         if (emptyView != null) emptyView.setPadding(dp(32), 0, dp(32), bottom);
     }
 
@@ -581,7 +714,7 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
     private void retry() {
         lastError = null;
         engineThrew = false;
-        showMode(Mode.STARTING);
+        showMode(SecuredScreenState.Screen.STARTING);
         if (engine == null) {
             ensureEngine();   // maybe the engine can be created now
         } else {
@@ -649,6 +782,106 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         return scroll;
     }
 
+    /**
+     * The lock view (LOCKED: no plan and no profile, or an ended plan before any profile): built like the profile view.
+     * Plain text only, no link and no price (Google Play). The code field is {@link SecuredPlanCodeEntry}; on success the
+     * page simply follows the engine's next state (the entry shows "Unlocking" until then).
+     */
+    private View buildLocked(Context context) {
+        final ScrollView scroll = new ScrollView(context);
+        scroll.setFillViewport(true);
+        final LinearLayout l = new LinearLayout(context);
+        l.setOrientation(LinearLayout.VERTICAL);
+        l.setGravity(Gravity.CENTER_HORIZONTAL);
+        l.setPadding(dp(28), dp(32), dp(28), dp(24));
+        scroll.addView(l, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        l.addView(new Kit.LockBadge(context), LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL));
+        final TextView title = Kit.text(context, context.getString(R.string.secplan_lock_title), 22, Kit.color(Theme.key_windowBackgroundWhiteBlackText), true);
+        l.addView(title, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL, 0, 16, 0, 0));
+        final TextView explain = Kit.text(context, context.getString(R.string.secplan_lock_text), 15, Kit.color(Theme.key_windowBackgroundWhiteGrayText), false);
+        explain.setGravity(Gravity.CENTER);
+        l.addView(explain, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 10, 0, 0));
+        lockEntry = newLockEntry(context);
+        l.addView(lockEntry.view(), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 20, 0, 0));
+        return scroll;
+    }
+
+    private static SecuredPlanCodeEntry newLockEntry(Context context) {
+        return new SecuredPlanCodeEntry(context, status -> {
+            // Nothing to do: the plan and then the engine change state, and updateMode shows what comes next.
+        });
+    }
+
+    /**
+     * The view was kept through onFragmentDestroy and onFragmentCreate on this same instance (a tablet's pane re-layout,
+     * see {@link SecuredChatActivity#onFragmentCreate}; this page sits where that never happens today, at the bottom of
+     * the host's stack or in the layers stack, but it must not come back dead). The listeners are onFragmentCreate's,
+     * the engine's, FLAG_SECURE and the draft listener onResume's; the plan's code field was detached, so it is
+     * replaced in place.
+     */
+    private void reviveView() {
+        Kit.reviveFragment(this);
+        final SecuredPlanCodeEntry old = lockEntry;
+        final View oldView = old != null ? old.view() : null;
+        if (oldView != null && oldView.getParent() instanceof ViewGroup) {
+            final ViewGroup parent = (ViewGroup) oldView.getParent();
+            final int at = parent.indexOfChild(oldView);
+            final ViewGroup.LayoutParams lp = oldView.getLayoutParams();
+            parent.removeView(oldView);
+            lockEntry = newLockEntry(parent.getContext());
+            parent.addView(lockEntry.view(), at, lp);
+        }
+        applyCoverMask();   // onFragmentDestroy released it; still under the PASSCODE screen, nothing of the page shows meanwhile
+    }
+
+    /** The notice row on top of the list: ended and needs-a-plan (not dismissible), grace (dismissible for the session). */
+    private View buildPlanBanner(Context context) {
+        planNotice = new SecuredPlanNotice(context, Kit.color(Theme.key_windowBackgroundWhiteBlackText),
+                () -> SecuredPlanGate.showCodeSheet(this, null));
+        planNotice.view.setPadding(dp(16), dp(10), dp(4), dp(10));
+        planNotice.view.setBackground(Kit.roundRect(androidx.core.graphics.ColorUtils.setAlphaComponent(SecuredResourcesProvider.accentFill(), 0x22), 12));
+        final FrameLayout holder = new FrameLayout(context);
+        holder.addView(planNotice.view, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP, 12, 6, 12, 6));
+        holder.setVisibility(View.GONE);
+        return holder;
+    }
+
+    private void refreshPlanBanner() {
+        if (destroyed || planBanner == null || planNotice == null || fragmentView == null) return;
+        final app.encrogram.core.api.PlanStatus plan = SecuredUi.planStatus();
+        SecuredScreenState.Banner b = SecuredScreenState.bannerOf(mode, plan, graceDismissed);
+        final Context c = fragmentView.getContext();
+        final Long ends = plan.getEndsAtMs();
+        final Long graceEnds = plan.getGraceEndsAtMs();
+        if (b == SecuredScreenState.Banner.GRACE && (ends == null || graceEnds == null)) b = SecuredScreenState.Banner.NONE;
+        planNotice.setActionVisible(b != SecuredScreenState.Banner.UNLOCKING);
+        switch (b) {
+            case GRACE:
+                planNotice.setText(c.getString(R.string.secplan_banner_grace, SecuredBackupScreen.when(c, ends), SecuredBackupScreen.when(c, graceEnds)));
+                planNotice.setDismiss(() -> {
+                    graceDismissed = true;
+                    refreshPlanBanner();
+                });
+                break;
+            case ENDED:
+                planNotice.setText(c.getString(R.string.secplan_banner_ended));
+                planNotice.setDismiss(null);
+                break;
+            case NEEDS_PLAN:
+                planNotice.setText(c.getString(R.string.secplan_banner_needs));
+                planNotice.setDismiss(null);
+                break;
+            case UNLOCKING:
+                planNotice.setText(c.getString(R.string.secplan_unlocking));
+                planNotice.setDismiss(null);
+                break;
+            default:
+                break;
+        }
+        planBanner.setVisibility(b != SecuredScreenState.Banner.NONE ? View.VISIBLE : View.GONE);
+    }
+
     private void createProfile() {
         if (engine == null) return;
         final String name = nameInput.getText().toString().trim();
@@ -708,9 +941,11 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         sub.setGravity(Gravity.CENTER);
         emptyView.addView(sub, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 8, 0, 0));
         final TextView create = Kit.button(context, context.getString(R.string.sec_create_invite), true);
+        emptyCreate = create;
         create.setOnClickListener(v -> SecuredSheets.showInvite(this, engine));
         emptyView.addView(create, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 20, 0, 0));
         final TextView connect = Kit.button(context, context.getString(R.string.sec_connect_link), false);
+        emptyConnect = connect;
         connect.setOnClickListener(v -> SecuredSheets.showConnect(this, engine, null));
         emptyView.addView(connect, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 10, 0, 0));
         frame.addView(emptyView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER));
@@ -770,15 +1005,19 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         final Context context = getParentActivity();
         if (context == null || engine == null) return;
         final BottomSheet.Builder b = new BottomSheet.Builder(context, false, SecuredResourcesProvider.get());
+        // A plan without new groups (a guest pass) is not offered the two group items; the engine refuses them anyway.
+        final boolean groups = SecuredPlanGate.allows(SecuredPlanLimits.Feature.CREATE_GROUPS);
         b.setItems(
-                new CharSequence[]{context.getString(R.string.sec_create_invite), context.getString(R.string.sec_connect_link),
-                        context.getString(R.string.secgroup_new_group), context.getString(R.string.secgroup_new_channel)},
-                new int[]{org.telegram.messenger.R.drawable.msg_link2, org.telegram.messenger.R.drawable.msg_add,
-                        org.telegram.messenger.R.drawable.msg_groups, org.telegram.messenger.R.drawable.msg_channel},
+                groups ? new CharSequence[]{context.getString(R.string.sec_create_invite), context.getString(R.string.sec_connect_link),
+                        context.getString(R.string.secgroup_new_group), context.getString(R.string.secgroup_new_channel)}
+                        : new CharSequence[]{context.getString(R.string.sec_create_invite), context.getString(R.string.sec_connect_link)},
+                groups ? new int[]{org.telegram.messenger.R.drawable.msg_link2, org.telegram.messenger.R.drawable.msg_add,
+                        org.telegram.messenger.R.drawable.msg_groups, org.telegram.messenger.R.drawable.msg_channel}
+                        : new int[]{org.telegram.messenger.R.drawable.msg_link2, org.telegram.messenger.R.drawable.msg_add},
                 (d, which) -> {
                     if (which == 0) SecuredSheets.showInvite(this, engine);
                     else if (which == 1) SecuredSheets.showConnect(this, engine, null);
-                    else presentFragment(new SecuredNewGroupActivity(which == 3, host != null));   // new group / new channel
+                    else SecuredPlanGate.ensureUnlocked(this, () -> presentFragment(new SecuredNewGroupActivity(which == 3, host != null)));   // new group / new channel
                 });
         Kit.show(this, b.create());
     }
@@ -828,7 +1067,7 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         if (destroyed || backupBanner == null || fragmentView == null) return;
         boolean show = false;
         try {
-            show = mode == Mode.LIST && engine != null && !engine.backupState().getEnabled()
+            show = mode == SecuredScreenState.Screen.LIST && engine != null && !engine.backupState().getEnabled()
                     && !SecuredBackupUi.bannerDismissed(fragmentView.getContext());
         } catch (Throwable ignored) {
         }
@@ -855,12 +1094,25 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         return holder;
     }
 
+    /**
+     * A plan file the Keystore could not open at start is read again here, not only at the next app start. Cheap and
+     * safe to call often; without a paid gate it does nothing.
+     */
+    private void refreshPlanIfDue() {
+        try {
+            final app.encrogram.core.api.SecuredPlan plan = SecuredUi.plan();
+            if (plan != null) app.encrogram.core.api.SecuredPlans.refreshIfDue(plan);
+        } catch (Throwable ignored) {
+            // best effort: the plan stays as it is, and the screen shows that
+        }
+    }
+
     /** The banner shows while the engine holds at least one waiting request (and only on the list itself). */
     private void refreshRequestsBanner() {
         if (destroyed || requestsBanner == null || fragmentView == null) return;
         int count = 0;
         try {
-            if (mode == Mode.LIST && engine != null) count = engine.contactRequests().size();
+            if (mode == SecuredScreenState.Screen.LIST && engine != null) count = engine.contactRequests().size();
         } catch (Throwable ignored) {
         }
         if (count > 0 && requestsBannerTitle != null) {
@@ -871,69 +1123,145 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
 
     // ---- state -> UI -----------------------------------------------------------------------------------------
 
+    /** The raw inputs of the screen table (not {@link #safeState}, which already folds a missing engine into FAILED). */
+    private SecuredScreenState.Screen currentScreen() {
+        final SecuredEngine e = engine;
+        boolean usable = e != null && !engineThrew;
+        EngineState state = null;
+        SecuredError.Kind failureKind = null;
+        boolean hasProfile = false;
+        if (usable) {
+            try {
+                state = e.state();
+                if (state == EngineState.FAILED) {
+                    try {
+                        final SecuredError f = e.failure();
+                        failureKind = f != null ? f.getKind() : null;
+                    } catch (Throwable ignored) {
+                    }
+                } else if (state == EngineState.NEEDS_PLAN || state == EngineState.RUNNING) {
+                    hasProfile = e.profile() != null;   // answered while locked too: the list is still shown
+                }
+            } catch (Throwable t) {
+                engineFailed(t);
+                usable = false;
+            }
+        }
+        return SecuredScreenState.of(usable, state, failureKind, SecuredUi.planStatus(), hasProfile, SecuredLockCurtain.coverNow());
+    }
+
+    /** "Lock now" in the ⋮ menu: only while a passcode is set and open (SecuredLockState's LOCK_NOW row). */
+    private void refreshLockNow() {
+        if (moreItem == null) return;
+        if (SecuredLockState.shows(SecuredLockState.Row.LOCK_NOW, SecuredUi.lockStatus())) {
+            moreItem.showSubItem(ID_LOCK_NOW);
+        } else {
+            moreItem.hideSubItem(ID_LOCK_NOW);
+        }
+    }
+
+    /**
+     * Entering the PASSCODE screen: nothing typed or open stays above or behind it. The search is closed and cleared,
+     * the keyboard goes down, the page's dialogs, sheets and popups close (and Kit opens none while covered), and the
+     * switcher's badge loses its number.
+     */
+    private void onPasscodeShown() {
+        if (searchField != null) {
+            searchField.editText.getText().clear();
+            AndroidUtilities.hideKeyboard(searchField.editText);
+            searchField.editText.clearFocus();
+        }
+        if (nameInput != null) AndroidUtilities.hideKeyboard(nameInput);
+        Kit.dismissAll(this);
+        if (actionBar != null && actionBar.menu != null) actionBar.menu.hideAllPopupMenus();
+        if (moreItem != null) moreItem.closeSubMenu();
+        setUnread(0);
+    }
+
     private void updateMode() {
         if (destroyed || fragmentView == null) return;
-        final Mode next;
-        switch (safeState()) {
-            case NEEDS_PROFILE:
-                next = Mode.PROFILE;
-                break;
-            case RUNNING:
-                next = Mode.LIST;
-                break;
-            case FAILED:
-                next = Mode.FAILED;
-                break;
-            default:
-                next = Mode.STARTING;
-        }
+        final SecuredScreenState.Screen next = currentScreen();
         showMode(next);
-        if (next == Mode.LIST) {
-            refreshChats();
-            showPendingLinkIfReady();
+        if (next.showsList()) {
+            refreshChats();   // a locked list is read from the same cache
         }
-        if (next == Mode.PROFILE && resumed) {
+        if (SecuredScreenState.pendingLinkReady(next)) {
+            showPendingLinkIfReady();   // locked list: the link asks for a code (once); no profile yet: it keeps waiting
+        }
+        if (next.hasField() && resumed) {
             AndroidUtilities.requestAdjustResize(getParentActivity(), classGuid);
         }
     }
 
-    private void showMode(Mode m) {
+    private void showMode(SecuredScreenState.Screen m) {
         // A profile ran here, then set-up came back (deleted or reset, through STARTING): its old name is a trace of it.
-        if (m == Mode.LIST) {
+        if (m.showsList()) {
             profileRanHere = true;
-        } else if (m == Mode.PROFILE && profileRanHere) {
+        } else if (m == SecuredScreenState.Screen.PROFILE && profileRanHere) {
             profileRanHere = false;
             if (nameInput != null) nameInput.setText("");
         }
+        final boolean wasPasscode = mode == SecuredScreenState.Screen.PASSCODE;
+        final boolean passcode = m == SecuredScreenState.Screen.PASSCODE;
         mode = m;
-        if (m != Mode.LIST) clearSelection();
-        if (fragmentView == null || startingView == null || failedView == null || profileView == null
+        if (!m.showsList()) clearSelection();
+        Kit.setCovered(this, passcode);
+        // Off before the table below writes what this page shows, so its values land as they are; on again at the end.
+        if (!passcode && coverMask != null) coverMask.release();
+        if (fragmentView == null || startingView == null || failedView == null || profileView == null || lockedView == null
                 || listFrame == null || fab == null || failedText == null) return;
         final Context c = fragmentView.getContext();
-        startingView.setVisibility(m == Mode.STARTING ? View.VISIBLE : View.GONE);
-        failedView.setVisibility(m == Mode.FAILED ? View.VISIBLE : View.GONE);
-        profileView.setVisibility(m == Mode.PROFILE ? View.VISIBLE : View.GONE);
-        listFrame.setVisibility(m == Mode.LIST ? View.VISIBLE : View.GONE);
-        fab.setVisibility(m == Mode.LIST ? View.VISIBLE : View.GONE);
-        if (moreItem != null) moreItem.setVisibility(m == Mode.LIST ? View.VISIBLE : View.GONE);
+        if (passcodeView != null) {
+            passcodeView.setVisibility(passcode ? View.VISIBLE : View.GONE);
+            if (passcode) {
+                passcodeView.show(SecuredLockCurtain.coverNow());   // PASSCODE, BROKEN, ERASING or UNFINISHED
+            } else {
+                passcodeView.reset();
+            }
+        }
+        if (passcode && !wasPasscode) onPasscodeShown();
+        refreshLockNow();
+        startingView.setVisibility(m == SecuredScreenState.Screen.STARTING ? View.VISIBLE : View.GONE);
+        failedView.setVisibility(m.isFailure() ? View.VISIBLE : View.GONE);
+        profileView.setVisibility(m == SecuredScreenState.Screen.PROFILE ? View.VISIBLE : View.GONE);
+        lockedView.setVisibility(m == SecuredScreenState.Screen.LOCKED ? View.VISIBLE : View.GONE);
+        listFrame.setVisibility(m.showsList() ? View.VISIBLE : View.GONE);
+        // Gone, not hidden: it floats above the PASSCODE screen's view (translationZ). The table says when (showsNewChat).
+        fab.setVisibility(m.showsNewChat() ? View.VISIBLE : View.GONE);
+        if (emptyCreate != null) emptyCreate.setVisibility(m == SecuredScreenState.Screen.LIST ? View.VISIBLE : View.GONE);
+        if (emptyConnect != null) emptyConnect.setVisibility(m == SecuredScreenState.Screen.LIST ? View.VISIBLE : View.GONE);
+        if (emptyView != null && !m.showsEmptyHint()) emptyView.setVisibility(View.GONE);
+        if (moreItem != null) moreItem.setVisibility(m.hasMenu() ? View.VISIBLE : View.GONE);
+        if (m != SecuredScreenState.Screen.LOCKED && lockEntry != null) lockEntry.reset();   // the next lock starts with a fresh field
         refreshBackupBanner();
         refreshRequestsBanner();
-        if (m == Mode.FAILED) {
+        refreshPlanBanner();
+        if (m.isFailure()) {
             String message = lastError;
             if (message == null && engine == null) {
                 message = SecuredUi.engineError() != null
                         ? c.getString(R.string.sec_engine_missing) + " (" + SecuredUi.engineError() + ")"
                         : c.getString(R.string.sec_engine_missing);
             }
-            boolean keyLost = false;
-            try {
-                final SecuredError f = engine != null && !engineThrew ? engine.failure() : null;
-                keyLost = f != null && f.getKind() == SecuredError.Kind.KEY_LOST;
-            } catch (Throwable ignored) {
-            }
+            final boolean keyLost = m == SecuredScreenState.Screen.KEY_LOST;
             if (keyLost) message = c.getString(R.string.secpause_keylost_text);
             failedText.setText(message != null ? message : c.getString(R.string.sec_engine_failed_unknown));
             if (resetButton != null) resetButton.setVisibility(keyLost ? View.VISIBLE : View.GONE);
+        }
+        applyCoverMask();
+    }
+
+    /**
+     * The PASSCODE screen takes the rest of this page out of the view tree with the curtain's own helper, by the same
+     * table ({@link SecuredLockState#hides}); the table above already leaves the list GONE there, so this also catches
+     * a view shown under it later (a banner, a menu item). Any other screen shows what the table set.
+     */
+    private void applyCoverMask() {
+        if (coverMask == null) return;
+        if (mode == SecuredScreenState.Screen.PASSCODE && !destroyed) {
+            coverMask.apply(SecuredLockCurtain.coverNow(), passcodeView);
+        } else {
+            coverMask.release();
         }
     }
 
@@ -979,18 +1307,15 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         for (ChatSummary c : chats) {
             if (c.getChatId() != SecuredEngineKt.SAVED_MESSAGES_CHAT_ID) onlyNotes = false;
         }
-        emptyView.setVisibility(onlyNotes ? View.VISIBLE : View.GONE);
+        emptyView.setVisibility(onlyNotes && mode.showsEmptyHint() ? View.VISIBLE : View.GONE);   // locked: the banner says what to do
         listView.setVisibility(chats.isEmpty() ? View.GONE : View.VISIBLE);
         int unread = 0;
-        for (ChatSummary c : chats) {
-            if (!c.getMuted() && !c.getArchived()) unread += c.getUnreadCount();
+        if (!SecuredLockCurtain.coveredNow()) {   // under the passcode the badge shows no number
+            for (ChatSummary c : chats) {
+                if (!c.getMuted() && !c.getArchived()) unread += c.getUnreadCount();
+            }
         }
-        if (host != null) {
-            host.setSecuredUnread(unread);
-        } else {
-            localUnread = unread;
-            if (localSwitcher != null) localSwitcher.setSecuredUnread(unread);
-        }
+        setUnread(unread);
     }
 
     // ---- list model ------------------------------------------------------------------------------------------
@@ -1004,7 +1329,8 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
 
     private boolean matches(ChatSummary c, String q) {
         final String name = c.getChatId() == SecuredEngineKt.SAVED_MESSAGES_CHAT_ID && labels != null ? labels.savedMessages : c.getDisplayName();
-        final String text = c.getLastMessageText();
+        // A locked chat matches by name only: its text is withheld (the engine sends none; never searched if it did).
+        final String text = c.getContentLocked() ? null : c.getLastMessageText();
         return (name != null && name.toLowerCase(Locale.ROOT).contains(q))
                 || (text != null && text.toLowerCase(Locale.ROOT).contains(q));
     }
@@ -1151,7 +1477,7 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
         if (position < 0 || position >= items.size()) return false;
         final Item it = items.get(position);
         // Saved Messages has no pin, mute, archive or delete in the list (its history is cleared inside the chat).
-        if (it.type != T_CHAT || it.id == SecuredEngineKt.SAVED_MESSAGES_CHAT_ID) return false;
+        if (mode.isLocked() || it.type != T_CHAT || it.id == SecuredEngineKt.SAVED_MESSAGES_CHAT_ID) return false;   // read-only while locked
         view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
         toggleSelected(it.id, view);
         return true;
@@ -1330,7 +1656,7 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
     private void toast(String message) {
         final Context c = getParentActivity();
         if (c == null || message == null) return;
-        Toast.makeText(c, c.getString(R.string.sec_list_action_failed, message), Toast.LENGTH_LONG).show();
+        Kit.toast(c, c.getString(R.string.sec_list_action_failed, message), Toast.LENGTH_LONG);   // an answer can come after the lock
     }
 
     private void confirmDelete(List<Long> ids) {
@@ -1381,8 +1707,8 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
 
         @Override
         public int getMovementFlags(RecyclerView recyclerView, RecyclerView.ViewHolder viewHolder) {
-            if (!selected.isEmpty() || viewHolder.getItemViewType() != T_CHAT || !(viewHolder.itemView instanceof DialogCell)) {
-                return 0;
+            if (mode.isLocked() || !selected.isEmpty() || viewHolder.getItemViewType() != T_CHAT || !(viewHolder.itemView instanceof DialogCell)) {
+                return 0;   // read-only while locked: a swipe would hide the row before the engine refuses
             }
             final int pos = viewHolder.getAdapterPosition();
             if (pos >= 0 && pos < items.size() && items.get(pos).id == SecuredEngineKt.SAVED_MESSAGES_CHAT_ID) {
@@ -1451,7 +1777,9 @@ public class SecuredDialogsActivity extends BaseFragment implements MainTabsActi
     }
 
     void showPendingLinkIfReady() {
-        if (pendingLink == null || engine == null || safeState() != EngineState.RUNNING) {
+        // Locked with a profile: showConnect asks for a code (once: it takes the link with it). With no profile the link
+        // waits through set-up until the list (SecuredScreenState.pendingLinkReady decides).
+        if (pendingLink == null || engine == null || !SecuredScreenState.pendingLinkReady(currentScreen())) {
             return;
         }
         final BaseFragment over = linkTarget();

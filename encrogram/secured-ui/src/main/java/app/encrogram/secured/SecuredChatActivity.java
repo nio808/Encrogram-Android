@@ -200,7 +200,17 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
     // AR10: first-load spinner, retry after an error, spinner while older messages load.
     private RadialProgressView loadingView;
     private RadialProgressView olderSpinner;
-    private boolean loadFailed;
+    /** Why the first load failed, if it did ({@link SecuredChatLoad}): decides the notice, its tap and the automatic reload. */
+    private SecuredChatLoad.Failure loadFailure = SecuredChatLoad.Failure.NONE;
+    /** The passcode's cover over this chat ({@link SecuredLockCurtain}); null before createView. */
+    private SecuredLockCurtain curtain;
+    /** The chat opened under the cover: members, draft and first page wait for the cover to go (nothing read, nothing marked read). */
+    private boolean firstLoadWaits;
+    /** A live event for this chat arrived under the cover and was dropped: the uncover loads the newest page. */
+    private boolean eventsMissed;
+    /** A picker's answer that came back while covered ("Lock after: at once"): handed to the attach flow after unlock. */
+    private Intent heldPick;
+    private int heldPickRequest, heldPickResult;
     // AR13: more search pages may exist; the count pill.
     private boolean searchMore;
     private boolean searchLoadingMore;
@@ -241,6 +251,8 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
     private FrameLayout invitedBar;
     private FrameLayout cantPostBar;
     private FrameLayout deleteBar;
+    private FrameLayout lockedBar;       // replaces the composer while Secured is locked (no plan)
+    private SecuredPlanNotice lockedNotice;
     private TextView invitedTitle;
     private TextView cantPostText;
     private TextView joinButton;
@@ -381,12 +393,59 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         chatResources.setHideTicks(notes);
     }
 
+    // ---- paid plan: lock and limits ----------------------------------------------------------------------------
+
+    /** One predicate for "Secured is locked now": the composer, reactions, reply, edit, forward and delete-for-everyone follow it. */
+    private boolean planLocked() {
+        return SecuredPlanGate.isLocked(engine);
+    }
+
+    /** The plan changed (activated, grace, ended, removed): header, bars and limits are re-decided. Main thread. */
+    private final app.encrogram.core.api.PlanListener planListener = status -> {
+        if (!destroyed) updateHeader();
+    };
+
+    /** The same sentence as the list's banner: both ask {@link SecuredScreenState#lockedNotice}. */
+    private SecuredScreenState.Banner lockedBanner() {
+        return SecuredScreenState.lockedNotice(SecuredUi.planStatus());
+    }
+
+    private String lockedText(Context c) {
+        switch (lockedBanner()) {
+            case UNLOCKING:
+                return c.getString(R.string.secplan_unlocking);
+            case ENDED:
+                return c.getString(R.string.secplan_banner_ended);
+            default:
+                return c.getString(R.string.secplan_banner_needs);
+        }
+    }
+
+    /** Hides what the plan does not include: the paperclip and the mic without file sending (voice is a file). One helper answers. */
+    private void applyPlanLimits() {
+        final boolean files = SecuredPlanGate.allows(SecuredPlanLimits.Feature.SEND_FILES);
+        if (attachButton != null && input != null) {
+            attachButton.setVisibility(files ? View.VISIBLE : View.GONE);
+            input.setPadding(dp(50), dp(11), files ? dp(48) : dp(16), dp(11));
+        }
+        updateMicVisibility();
+    }
+
+    /** A control that slipped through while locked: the same readable notice as an engine NEEDS_PLAN error. */
+    private void showPlanLocked() {
+        final Context c = getContext();
+        if (c == null || destroyed) return;
+        Kit.showBulletin(this, BulletinFactory.of(this).createErrorBulletin(lockedText(c), chatResources));
+    }
+
     // ---- engine events ---------------------------------------------------------------------------------------
 
     private final SecuredListener listener = new SecuredListener() {
         @Override
         public void onStateChanged(EngineState state) {
             updateHeader();
+            // The code worked and the engine runs: a failed load (locked) tries again by itself, once per change.
+            if (SecuredChatLoad.reloadOn(state, loadFailure) && !destroyed) loadMessages();
         }
 
         @Override
@@ -401,9 +460,13 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
             updateStalls();
         }
 
+        // Under the cover a live event for this chat is dropped, not applied to the rows the cover hides; the first
+        // uncover after one was dropped reloads the chat as a fresh open (SecuredChatLoad.onUncover).
+
         @Override
         public void onMessageReceived(SecuredMessage message) {
             if (message.getChatId() != chatId || destroyed) return;
+            if (droppedUnderCover()) return;
             if (!message.getOutgoing() && !resultsShown() && indexOf(message.getMessageId()) < 0 && (hasNewer || !isAtBottom())) {
                 unreadBelow++;
             }
@@ -417,6 +480,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         @Override
         public void onMessageStatusChanged(long cid, long messageId, MessageStatus status) {
             if (cid != chatId || destroyed) return;
+            if (droppedUnderCover()) return;
             final int idx = indexOf(messageId);
             if (idx < 0) return;
             final SecuredMessage updated = withStatus(messages.get(idx), status);
@@ -433,6 +497,10 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
             final long id = message.getMessageId();
             liveProgress.remove(id);
             progressAt.remove(id);
+            if (covered() && bitmaps != null && (message.getDeleted() || message.getMedia() == null)) {
+                bitmaps.forget(chatId, id);   // nothing is shown under the cover, but a withdrawn picture is not kept
+            }
+            if (droppedUnderCover()) return;
             final int idx = indexOf(id);
             if (idx >= 0 && messages.get(idx).getMedia() != null && (message.getDeleted() || message.getMedia() == null)) {
                 // Deleted for everyone (or its file withdrawn): close what still shows or plays it.
@@ -447,12 +515,16 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         @Override
         public void onMessagesRemoved(long cid, List<Long> messageIds) {
             if (cid != chatId || destroyed) return;
+            if (covered() && bitmaps != null) {
+                for (Long id : messageIds) bitmaps.forget(chatId, id);   // gone for good: not kept under the cover either
+            }
+            if (droppedUnderCover()) return;
             removeMessages(messageIds);
         }
 
         @Override
         public void onMediaProgress(long cid, long messageId, long transferredBytes, long totalBytes) {
-            if (cid != chatId || destroyed) return;
+            if (cid != chatId || destroyed || covered()) return;   // a byte count only: the newest page after uncover carries the state
             // Redraws the one visible cell; the list is not rebuilt per step (contract: onMediaProgress).
             liveProgress.put(messageId, new long[]{transferredBytes, totalBytes});
             progressAt.put(messageId, android.os.SystemClock.uptimeMillis());
@@ -465,8 +537,142 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         }
     };
 
+    /** On screen and not under the passcode's cover: only then is anything marked read or seen. */
     private boolean isVisibleToUser() {
-        return fragmentView != null && !isPaused;
+        return fragmentView != null && !isPaused && !covered();
+    }
+
+    private boolean covered() {
+        return curtain != null && curtain.covered();
+    }
+
+    /** A live event under the cover: not applied; remembered, so the uncover reloads the chat as a fresh open. */
+    private boolean droppedUnderCover() {
+        if (!covered()) return false;
+        eventsMissed = true;
+        return true;
+    }
+
+    /** The group whose "password to open" also covers this chat; none for a contact or Saved Messages. */
+    private long lockGroupId() {
+        return groupChat ? chatId : SecuredLockCurtain.NO_GROUP;
+    }
+
+    /**
+     * This instance counts as one of the group's live screens ({@link SecuredUi#groupScreenOpened}): from onFragmentCreate
+     * to onFragmentDestroy, once each. The group is locked again only when its last screen goes.
+     */
+    private boolean holdsGroup;
+
+    /** The curtain this screen had was closing for a wipe: a curtain attached again (a rebuilt or revived view) keeps it. */
+    private boolean closedForWipe;
+
+    // ---- passcode (owner, 7 December 2026) ---------------------------------------------------------------------
+
+    /**
+     * The cover appeared: nothing of the chat keeps playing or floating above it. The viewer, the player, a recording,
+     * the emoji and mention pickers, the link dialog, a picker run, a selection and the in-chat search all stop or close.
+     * The engine refuses this chat's content meanwhile; what the list holds stays under the opaque cover.
+     */
+    private void onLockCovered() {
+        if (audio != null) audio.release();
+        SecuredMediaViewer.closeAll();
+        if (voice != null) voice.onPause();
+        if (emojiPanel != null) emojiPanel.dismissPopups();
+        if (emojiShown) hideEmojiPanel();
+        if (mentionPicker != null && mentionPicker.isShowing()) hideMentions();
+        if (input != null) input.dismissInputDialog();
+        if (attach != null) attach.onCovered();
+        if (!selectedIds.isEmpty()) clearSelection();
+        if (searching && actionBar != null) actionBar.closeSearchField();
+        SecuredBackground.setOpenChat(null);   // not seen while covered: its notifications show as for any other chat
+    }
+
+    /**
+     * The cover went away: what it hid is loaded ({@link SecuredChatLoad#onUncover}: as a fresh open if the chat opened
+     * covered or live events were dropped, a refused load again), and the chat counts as seen, by the rule of a fresh
+     * open: after the unread count was read and the first page asked for.
+     */
+    private void onLockUncovered() {
+        if (destroyed || fragmentView == null) return;
+        switch (SecuredChatLoad.onUncover(firstLoadWaits, eventsMissed, initialLoaded, loadFailure)) {
+            case FIRST_LOAD:
+                firstLoadWaits = false;
+                eventsMissed = false;   // the first page is read fresh
+                loadAsOpened();
+                break;
+            case REOPEN:
+                dropWindow();   // no merge of the stale rows: a message removed meanwhile must not come back
+                loadAsOpened();
+                break;
+            case LOAD:
+                loadMessages();
+                break;
+            default:
+                refreshIfBlockChanged();   // a block or unblock made in group info while this chat was covered
+                break;
+        }
+        final Intent pick = heldPick;
+        heldPick = null;
+        if (pick != null && attach != null) attach.onActivityResult(heldPickRequest, heldPickResult, pick);
+        if (!copiesToDrop.isEmpty()) {
+            final ArrayList<Long> drop = new ArrayList<>(copiesToDrop);
+            copiesToDrop.clear();
+            for (Long id : drop) dropFailedCopy(id);
+        }
+        if (!isPaused && engine != null) {
+            engine.markRead(chatId);
+            SecuredBackground.setOpenChat(chatId);
+            SecuredBackground.clearChat(chatId);
+        }
+        updateHeader();
+    }
+
+    /**
+     * A wipe started (the curtain's onWipe, also when this chat was covered already): the composer forgets the old
+     * profile's unsent text, reply, edit and mentions, and a held picker answer. saveDraft writes nothing back from now
+     * on ({@link SecuredLockCurtain#closingForWipe}).
+     */
+    private void onWipeStarted() {
+        heldPick = null;
+        copiesToDrop.clear();
+        draftReplyId = null;
+        mentionMap.clear();
+        hideMentions();
+        if (replyingTo != null || editing != null) cancelStrip();
+        if (input != null) input.setText("");
+    }
+
+    /** Members (groups), the saved draft and the first page. Only through {@link #loadAsOpened}. */
+    private void firstLoad() {
+        if (groupChat) loadMembers();
+        restoreSavedDraft();
+        loadMessages();
+    }
+
+    /**
+     * How this chat opens, the one path for createView and for the cover going away (finding 6 of the fix-round review):
+     * the unread count as the engine has it now (read only uncovered: under a cover the engine withholds it), then
+     * {@link #firstLoad}, whose first window reaches the first unread message and places the divider. The caller marks
+     * the chat read afterwards (onResume, onLockUncovered), so the count and the page are read first.
+     */
+    private void loadAsOpened() {
+        final ChatSummary s = summary();
+        unreadAtOpen = s != null && !notes ? Math.max(0, s.getUnreadCount()) : 0;
+        unreadDividerBefore = Long.MIN_VALUE;
+        firstLoad();
+    }
+
+    /** The loaded window goes, as before a fresh open: empty rows and the first-load spinner until the first page. */
+    private void dropWindow() {
+        replaceWindow(Collections.<SecuredMessage>emptyList());
+        loadFailure = SecuredChatLoad.Failure.NONE;
+        initialLoaded = false;
+        endReached = false;
+        hasNewer = false;
+        unreadBelow = 0;
+        rebuildRows(false);
+        updateSpinners();
     }
 
     @Override
@@ -474,15 +680,28 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         return chatResources;
     }
 
+    /**
+     * Also after onFragmentDestroy on this same instance: a tablet's pane re-layout (LaunchActivity.checkLayout) destroys
+     * and re-creates it in one main-thread turn, on a small tablet when it turns, and when multi-window starts or ends.
+     * Everything onFragmentDestroy undoes is done again here (or in onResume); with the view kept, {@link #reviveView}.
+     */
     @Override
     public boolean onFragmentCreate() {
         engine = SecuredUi.engine();
         if (engine == null) {
             return false;
         }
+        destroyed = false;
         engine.addListener(listener);
+        SecuredUi.addPlanListener(planListener);
         NotificationCenter.getGlobalInstance().addObserver(emojiLoaded, NotificationCenter.emojiLoaded);
-        return super.onFragmentCreate();
+        if (!super.onFragmentCreate()) return false;
+        if (groupChat && !holdsGroup) {
+            holdsGroup = true;
+            SecuredUi.groupScreenOpened(chatId);   // before the re-layout's posted close runs: the group stays open
+        }
+        if (fragmentView != null) reviveView();
+        return true;
     }
 
     // Telegram's bundled emoji images load lazily and announce it with this local event (no data, no network):
@@ -516,6 +735,16 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
     public void onFragmentDestroy() {
         saveDraft();
         destroyed = true;
+        if (curtain != null) curtain.detach();
+        if (holdsGroup) {
+            // The group's password to open is asked again once its last screen has gone (SecuredUi.groupScreenClosed). A
+            // tablet's pane re-layout calls onFragmentDestroy and then, in the same turn, onFragmentCreate on this same
+            // instance, which counts it again before the posted close runs. That re-layout also comes with a rotation
+            // on a small tablet and with multi-window starting or ending, not only with a tablet's own layout.
+            holdsGroup = false;
+            SecuredUi.groupScreenClosed(chatId);
+        }
+        heldPick = null;
         SecuredDialogsActivity.chatClosed(chatId);   // tablet: the list stops highlighting this chat
         // Media: stop the player and the viewer (both release their decrypted playback), drop prepared attachments
         // and the in-memory bitmaps.
@@ -523,6 +752,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         AndroidUtilities.cancelRunOnUIThread(stallCheck);
         if (audio != null) audio.release();
         if (attach != null) attach.destroy();
+        attach = null;   // a destroyed one drops every answer: createView or reviveView makes a new one
         if (bitmaps != null) bitmaps.clear();
         if (flagSecure != null) flagSecure.detach();
         AndroidUtilities.cancelRunOnUIThread(hideFloatingDate);
@@ -536,6 +766,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         if (emojiPanel != null) emojiPanel.dismissPopups();
         if (voice != null) voice.destroy();
         NotificationCenter.getGlobalInstance().removeObserver(emojiLoaded, NotificationCenter.emojiLoaded);
+        SecuredUi.removePlanListener(planListener);
         if (engine != null) {
             engine.removeListener(listener);
         }
@@ -571,8 +802,11 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         Theme.createChatResources(context, false);
         hasOwnBackground = true;
         sharedResources = new ChatMessageSharedResources(context);
+        // The passcode first: under its cover nothing of this chat is read for display. The header's name and kind are
+        // read (they sit behind the cover's blank bar, or name the group whose password is asked); the unread count
+        // is read by loadAsOpened, uncovered only (here below, or onLockUncovered).
         final ChatSummary summary = summary();
-        unreadAtOpen = summary != null && !notes ? Math.max(0, summary.getUnreadCount()) : 0;
+        unreadAtOpen = 0;
         unreadDividerBefore = Long.MIN_VALUE;
         name = notes ? tg(org.telegram.messenger.R.string.SavedMessages) : summary != null ? summary.getDisplayName() : "";
         selfNameShown = selfName();
@@ -631,7 +865,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         if (groupChat) {
             mentionPicker = new SecuredMentionPicker(context, SecuredResourcesProvider.get(), this::insertMention);
             listFrame.addView(mentionPicker, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 0, Gravity.BOTTOM, 8, 0, 8, 4));
-            loadMembers();
+            // the members load with the first page (firstLoad), after the passcode is decided
         }
         column.addView(listFrame, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 0, 1f));
         column.addView(buildReplyStrip(context), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 48, 8, 4, 8, 0));
@@ -639,6 +873,8 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         column.addView(composerView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         searchBar = buildSearchBar(context);
         column.addView(searchBar, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 48));
+        lockedBar = buildLockedBar(context);
+        column.addView(lockedBar, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         if (groupChat) {
             invitedBar = buildInvitedBar(context);
             cantPostBar = buildCantPostBar(context);
@@ -651,6 +887,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         emojiContainer.setVisibility(View.GONE);
         column.addView(emojiContainer, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 0));
         root.setDelegate(this::onKeyboardSize);
+        if (panHelper != null) panHelper.onDetach();   // a revived view's helper, replaced by this view's
         panHelper = new AdjustPanLayoutHelper(root);
         root.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
             @Override
@@ -663,16 +900,63 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
                 if (panHelper != null) panHelper.onDetach();
             }
         });
-        if (!notes) {
-            // Saved Messages takes text only in v1, so it has no recorder.
-            voice = new SecuredVoiceRecorder(voiceHost);
-            voiceOverlay = new SecuredVoiceOverlay(context, SecuredResourcesProvider.get(), voice);
-            root.addView(voiceOverlay, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
-        }
+        buildVoice(context);
 
-        restoreSavedDraft();
-        loadMessages();
+        updateBottomBars();   // the bars and the plan's limits, now that the composer and the bars all exist
+        applyPlanLimits();
+        if (attachCurtain()) {
+            firstLoadWaits = true;   // no draft, no page, no markRead until the cover goes
+        } else {
+            firstLoadWaits = false;
+            loadAsOpened();
+        }
         return root;
+    }
+
+    /** The recorder and its overlay on root (createView, and a revived view). Saved Messages takes text only in v1: none. */
+    private void buildVoice(Context context) {
+        if (voice != null) voice.destroy();
+        if (voiceOverlay != null) AndroidUtilities.removeFromParent(voiceOverlay);
+        voice = null;
+        voiceOverlay = null;
+        if (notes) return;
+        voice = new SecuredVoiceRecorder(voiceHost);
+        voiceOverlay = new SecuredVoiceOverlay(context, SecuredResourcesProvider.get(), voice);
+        root.addView(voiceOverlay, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
+    }
+
+    /**
+     * The curtain over root (createView, and a revived view): last on root, so it lies over everything, and decided
+     * before any draft or page is read. A group's chat also follows the group's "password to open". True: covered now.
+     */
+    private boolean attachCurtain() {
+        if (curtain != null) {
+            if (curtain.closingForWipe()) closedForWipe = true;
+            curtain.detach();
+        }
+        curtain = SecuredLockCurtain.attach(this, root, lockGroupId(), this::onLockCovered, this::onLockUncovered, this::onWipeStarted);
+        return curtain.covered();
+    }
+
+    /**
+     * A tablet's pane re-layout (LaunchActivity.checkLayout) ran onFragmentDestroy and then onFragmentCreate on this same
+     * instance, and the view was kept: createView runs again only if this screen is rebuilt on top, so what destroy took
+     * down and createView would have built comes back here. The listeners and the group's count are onFragmentCreate's;
+     * FLAG_SECURE, the open-chat mark and the stall check are onResume's; bitmaps, the avatar and the player come back
+     * when next used.
+     */
+    private void reviveView() {
+        if (root == null) return;
+        Kit.reviveFragment(this);
+        if (attach == null) attach = new SecuredAttach(attachHost);
+        if (panHelper == null) panHelper = new AdjustPanLayoutHelper(root);
+        buildVoice(root.getContext());
+        // A cover now (the passcode locked meanwhile) runs onLockCovered and waits for the unlock, as at any cover. With
+        // none, what an earlier cover left undone is loaded now (the re-layout has paused the screen: no markRead yet).
+        final boolean coveredNow = attachCurtain();
+        if (SecuredChatLoad.catchUpOnRevive(coveredNow, SecuredChatLoad.onUncover(firstLoadWaits, eventsMissed, initialLoaded, loadFailure))) {
+            onLockUncovered();
+        }
     }
 
     /** The user's already-cached Telegram wallpaper, or null. Never starts a load; never a per-chat (downloaded) one. */
@@ -905,7 +1189,16 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         olderSpinner.setContentDescription(context.getString(R.string.sec_au_older_loading));
         listFrame.addView(olderSpinner, LayoutHelper.createFrame(28, 28, Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, 8, 0, 0));
         emptyView.setOnClickListener(v -> {
-            if (loadFailed) loadMessages();   // "Tap to retry"
+            switch (SecuredChatLoad.tapAction(loadFailure)) {
+                case RELOAD:
+                    loadMessages();   // "Tap to retry"
+                    break;
+                case CODE_SHEET:
+                    SecuredPlanGate.showCodeSheet(this, null);   // locked: a retry cannot work, the code can
+                    break;
+                default:
+                    break;
+            }
         });
 
         jumpButton = new FrameLayout(context);
@@ -1032,6 +1325,15 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         return bar;
     }
 
+    /** The composer's replacement while locked: the plan notice with "Enter code" (the list banner's view, in the chat panel's frame). */
+    private FrameLayout buildLockedBar(Context context) {
+        final FrameLayout bar = buildBar(context);
+        lockedNotice = new SecuredPlanNotice(context, Kit.color(Theme.key_chat_fieldOverlayText), () -> SecuredPlanGate.showCodeSheet(this, null));
+        lockedNotice.view.setPadding(dp(16), dp(8), dp(8), dp(8));
+        bar.addView(lockedNotice.view, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER));
+        return bar;
+    }
+
     private FrameLayout buildCantPostBar(Context context) {
         final FrameLayout bar = buildBar(context);
         cantPostText = Kit.text(context, "", 15, Kit.color(Theme.key_chat_fieldOverlayText), false);
@@ -1081,13 +1383,18 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         return bar;
     }
 
-    /** Shows exactly one of: the composer, the invitation bar, or the can't-post notice. Hidden during search. */
+    /**
+     * Owns the bottom of the screen for every chat: exactly one of the composer, the plan notice (locked), the invitation
+     * bar, the can't-post notice or the delete bar (groups). All hidden during search. Locked beats the rest: nothing that
+     * needs our relays is offered, and the join button would only fail.
+     */
     private void updateBottomBars() {
-        if (composerView == null || !groupChat) return;
+        if (composerView == null) return;
         final Context c = composerView.getContext();
-        final boolean invited = isInvited();
+        final boolean locked = planLocked();
+        final boolean invited = groupChat && isInvited();
         final boolean canPost = canPostHere();
-        final boolean channel = isOwnerOrChannel(false);
+        final boolean channel = groupChat && isOwnerOrChannel(false);
         if (invitedTitle != null) {
             invitedTitle.setText(c.getString(channel ? R.string.secgroup_invited_bar_channel : R.string.secgroup_invited_bar));
         }
@@ -1096,21 +1403,30 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
             cantPostText.setText(!chatReady() ? c.getString(R.string.secgroup_connecting_bar)
                     : c.getString(channel ? R.string.secgroup_cant_post_channel : R.string.secgroup_cant_post_group));
         }
+        if (lockedNotice != null) {
+            lockedNotice.setText(lockedText(c));
+            lockedNotice.setActionVisible(lockedBanner() != SecuredScreenState.Banner.UNLOCKING);
+        }
         if (joinButton != null) joinButton.setAlpha(joining ? 0.5f : 1f);
-        composerView.setVisibility(!searching && canPost ? View.VISIBLE : View.GONE);
+        composerView.setVisibility(!searching && !locked && canPost ? View.VISIBLE : View.GONE);
         if (composerView.getVisibility() != View.VISIBLE) {
             hideEmojiPanel();
             hideMentions();
         }
-        if (invitedBar != null) invitedBar.setVisibility(!searching && invited ? View.VISIBLE : View.GONE);
-        final boolean removed = isRemovedOrLeft();
-        if (cantPostBar != null) cantPostBar.setVisibility(!searching && !canPost && !invited && !removed ? View.VISIBLE : View.GONE);
-        if (deleteBar != null) deleteBar.setVisibility(!searching && removed ? View.VISIBLE : View.GONE);
-        if (!canPost && replyStrip != null) cancelStrip();
+        if (lockedBar != null) lockedBar.setVisibility(!searching && locked ? View.VISIBLE : View.GONE);
+        if (invitedBar != null) invitedBar.setVisibility(!searching && !locked && invited ? View.VISIBLE : View.GONE);
+        final boolean removed = groupChat && isRemovedOrLeft();
+        if (cantPostBar != null) cantPostBar.setVisibility(!searching && !locked && !canPost && !invited && !removed ? View.VISIBLE : View.GONE);
+        if (deleteBar != null) deleteBar.setVisibility(!searching && !locked && removed ? View.VISIBLE : View.GONE);
+        if ((!canPost || locked) && replyStrip != null) cancelStrip();
     }
 
     private void acceptInvite() {
-        if (joining) return;
+        if (joining || destroyed) return;
+        if (SecuredPlanGate.isLocked(engine)) {   // paid gate: joining makes a queue on our relay
+            SecuredPlanGate.showCodeSheet(this, this::acceptInvite);
+            return;
+        }
         if (!engineRunning()) {
             showNotRunning();
             return;
@@ -1142,6 +1458,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
     }
 
     private boolean chatReady() {
+        if (planLocked()) return false;   // locked: reactions, reply, forward, swipe-to-reply and the action-mode items follow this
         final ChatSummary s = summary();
         return s == null || s.getReady();
     }
@@ -1194,6 +1511,9 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
             sub = c.getString(R.string.secnotes_subtitle);
         } else if (state == EngineState.FAILED) {
             sub = c.getString(R.string.sec_engine_failed_title);
+        } else if (planLocked()) {
+            // Not "connecting": nothing is trying to connect. Just after a code worked it is "Unlocking", as the bar says.
+            sub = c.getString(lockedBanner() == SecuredScreenState.Banner.UNLOCKING ? R.string.secplan_unlocking : R.string.secplan_chat_subtitle);
         } else if (state != EngineState.RUNNING) {
             sub = c.getString(R.string.secchat_connecting);
         } else if (!engine.isOnline()) {
@@ -1218,6 +1538,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
             if (adapter != null) adapter.notifyItemRangeChanged(0, rows.size());
         }
         updateBottomBars();
+        applyPlanLimits();
         if (muteSubItem != null && s != null) {
             muteSubItem.setTextAndIcon(c.getString(s.getMuted() ? R.string.sec_list_unmute : R.string.sec_list_mute),
                     s.getMuted() ? org.telegram.messenger.R.drawable.msg_unmute : org.telegram.messenger.R.drawable.msg_mute);
@@ -1383,7 +1704,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
     /** The mic shows where Send would be: an empty box, not while editing, never in Saved Messages. */
     private void updateMicVisibility() {
         if (micButton == null) return;
-        final boolean show = !sendShown && editing == null;
+        final boolean show = !sendShown && editing == null && SecuredPlanGate.allows(SecuredPlanLimits.Feature.SEND_FILES);
         micButton.setVisibility(show ? View.VISIBLE : View.GONE);
     }
 
@@ -1882,7 +2203,10 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
 
     /** AR9: keeps the unsent text and reply target in memory (SecuredUi), never on disk. An edit in progress is not a draft. */
     private void saveDraft() {
-        if (input == null || editing != null) return;
+        // Opened under a cover (passcode or the group's password), the draft was never put back in the box: saving the
+        // empty box would erase it. Closing for a wipe (onPause, onFragmentDestroy, a rebuilt view): never written back,
+        // even when the wipe is already over (the screen's removal is posted).
+        if (input == null || editing != null || firstLoadWaits || closingForWipe()) return;
         final Editable e = input.getText();
         SecuredUi.setDraft(chatId, e != null ? e.toString() : "", replyingTo != null ? replyingTo.getMessageId() : null,
                 input.getContext().getString(R.string.sec_au_draft) + " ");
@@ -1933,7 +2257,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
             if (destroyed) return;
             if (result instanceof SecuredResult.Ok) {
                 upsertMessage(((SecuredResult.Ok<SecuredMessage>) result).getValue(), true);
-                itemAction(Collections.singletonList(failed.getMessageId()), ItemAction.DeleteForMe.INSTANCE, null);
+                dropFailedCopy(failed.getMessageId());
             } else {
                 showToast(((SecuredResult.Err) result).getError());
             }
@@ -1946,6 +2270,27 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
             }
         } catch (Throwable t) {
             showToast(null);
+        }
+    }
+
+    /** Failed copies whose delete the lock refused (the chat locked between a send-again and its answer). */
+    private final ArrayList<Long> copiesToDrop = new ArrayList<>();
+
+    /** The failed copy of a message sent again goes for me; refused by the lock, it goes once the cover has (finding 7). */
+    private void dropFailedCopy(long id) {
+        if (engine == null) return;
+        try {
+            engine.itemAction(chatId, Collections.singletonList(id), ItemAction.DeleteForMe.INSTANCE, result -> {
+                if (destroyed || !(result instanceof SecuredResult.Err)) return;
+                final SecuredError e = ((SecuredResult.Err) result).getError();
+                if (behindLock(e)) {
+                    if (!copiesToDrop.contains(id)) copiesToDrop.add(id);
+                } else {
+                    showError(e);
+                }
+            });
+        } catch (Throwable t) {
+            showError(null);
         }
     }
 
@@ -1970,15 +2315,21 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
 
     private void showToast(SecuredError e) {
         final Context context = getContext();
-        if (context == null) return;
+        // A screen closed for a wipe says nothing more: its send belonged to the erased profile.
+        if (context == null || behindLock(e) || closingForWipe()) return;
+        if (!destroyed && SecuredPlanGate.offerCodeFor(this, e)) return;
         final String reason = e != null ? e.getMessage() : context.getString(R.string.sec_engine_failed_unknown);
         final String text = context.getString(R.string.sec_send_failed, reason);
         if (destroyed || getParentActivity() == null) {
-            Toast.makeText(context, text, Toast.LENGTH_LONG).show();   // screen gone: the system toast still says it
+            Kit.toast(context, text, Toast.LENGTH_LONG);   // screen gone: the system toast still says it (not over a cover)
             return;
         }
         // H13: Telegram's error bulletin, not a system toast (which carries the app icon, a link symbol).
-        BulletinFactory.of(this).createErrorBulletin(text, chatResources).show();
+        Kit.showBulletin(this, BulletinFactory.of(this).createErrorBulletin(text, chatResources));
+    }
+
+    private boolean closingForWipe() {
+        return closedForWipe || (curtain != null && curtain.closingForWipe());
     }
 
     // ---- engine actions --------------------------------------------------------------------------------------
@@ -2000,11 +2351,17 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         }
     }
 
+    /** LOCKED is not a failure to show: the passcode's cover (or the group's lock) already says it. */
+    private static boolean behindLock(SecuredError e) {
+        return e != null && e.getKind() == SecuredError.Kind.LOCKED;
+    }
+
     private void showError(SecuredError e) {
         final Context c = getContext();
-        if (c == null || destroyed) return;
+        if (c == null || destroyed || behindLock(e)) return;
+        if (SecuredPlanGate.offerCodeFor(this, e)) return;   // locked: the code sheet, not a bare message
         final String reason = e != null ? e.getMessage() : c.getString(R.string.sec_engine_failed_unknown);
-        BulletinFactory.of(this).createErrorBulletin(c.getString(R.string.secchat_action_failed, reason), chatResources).show();
+        Kit.showBulletin(this, BulletinFactory.of(this).createErrorBulletin(c.getString(R.string.secchat_action_failed, reason), chatResources));
     }
 
     /**
@@ -2014,6 +2371,10 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
      */
     private void react(SecuredMessage m, String emoji, boolean add) {
         if (m == null || m.getDeleted() || notes) return;
+        if (planLocked()) {
+            showPlanLocked();
+            return;
+        }
         final int idx = indexOf(m.getMessageId());
         final SecuredMessage cur = idx >= 0 ? messages.get(idx) : m;
         final List<Long> id = Collections.singletonList(cur.getMessageId());
@@ -2054,7 +2415,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         if (sb.length() == 0) return;
         // Marked sensitive, like the composer's copy.
         SecuredSheets.copyToClipboard(c, sb.toString(), true);
-        BulletinFactory.of(this).createCopyBulletin(tg(org.telegram.messenger.R.string.MessageCopied), chatResources).show();
+        Kit.showBulletin(this, BulletinFactory.of(this).createCopyBulletin(tg(org.telegram.messenger.R.string.MessageCopied), chatResources));
     }
 
     private void pickForwardTarget(List<SecuredMessage> list) {
@@ -2077,7 +2438,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         } catch (Throwable ignore) {
         }
         if (targets.isEmpty()) {
-            BulletinFactory.of(this).createErrorBulletin(activity.getString(R.string.secchat_no_forward_targets), chatResources).show();
+            Kit.showBulletin(this, BulletinFactory.of(this).createErrorBulletin(activity.getString(R.string.secchat_no_forward_targets), chatResources));
             return;
         }
         final CharSequence[] names = new CharSequence[targets.size()];
@@ -2089,10 +2450,33 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         builder.setItems(names, (dialog, which) -> {
             if (which < 0 || which >= targets.size()) return;
             final ChatSummary target = targets.get(which);
+            // Read again now, not when the list opened: a group with a password to open takes nothing until it is opened.
+            if (contentLockedNow(target.getChatId())) {
+                showOpenFirst();
+                return;
+            }
             clearSelection();
             forward(ids, target);
         });
         Kit.show(this, builder.create());
+    }
+
+    /** [id]'s content is withheld right now (its group's password to open has not been typed in this session). */
+    private boolean contentLockedNow(long id) {
+        if (engine == null) return false;
+        try {
+            for (ChatSummary c : engine.chats()) {
+                if (c.getChatId() == id) return c.getContentLocked();
+            }
+        } catch (Throwable ignore) {
+        }
+        return false;
+    }
+
+    private void showOpenFirst() {
+        final Context c = getContext();
+        if (c == null || destroyed) return;
+        Kit.showBulletin(this, BulletinFactory.of(this).createErrorBulletin(c.getString(R.string.secgrouplock_open_first), chatResources));
     }
 
     /** Saved Messages has no name from the engine: Telegram's own localized string. */
@@ -2108,11 +2492,14 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
                 final Context c = getContext();
                 if (result instanceof SecuredResult.Ok) {
                     if (c != null) {
-                        BulletinFactory.of(this).createSimpleBulletin(org.telegram.messenger.R.raw.forward,
-                                c.getString(R.string.secchat_forwarded_to, targetName(target))).show();
+                        Kit.showBulletin(this, BulletinFactory.of(this).createSimpleBulletin(org.telegram.messenger.R.raw.forward,
+                                c.getString(R.string.secchat_forwarded_to, targetName(target))));
                     }
                 } else {
-                    showError(((SecuredResult.Err) result).getError());
+                    final SecuredError err = ((SecuredResult.Err) result).getError();
+                    // This chat is open (not covered), so a LOCKED answer is the target's group lock: say so, never nothing.
+                    if (behindLock(err) && !covered()) showOpenFirst();
+                    else showError(err);
                 }
             });
         } catch (Throwable t) {
@@ -2123,7 +2510,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
     private void confirmDelete(List<SecuredMessage> list) {
         final Activity activity = getParentActivity();
         if (activity == null || list.isEmpty()) return;
-        boolean everyoneAllowed = true;
+        boolean everyoneAllowed = !planLocked();   // no delete-for-everyone while locked: it needs our relays
         final ArrayList<Long> ids = new ArrayList<>();
         for (SecuredMessage m : list) {
             ids.add(m.getMessageId());
@@ -2168,6 +2555,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
      * One of our own invite or group links (valid or not: Approved, or a SimpleX link to an unapproved relay) never goes to
      * a browser, whose history would keep the key part. It opens the connect sheet, prefilled, so its normal checks and readable
      * errors (expired, own invite, unknown relay) apply. checkLink is a local parse, called on the main thread like the sheet does.
+     * A group link locked with a password (NeedsPassword) is ours too: the sheet asks for the group's password.
      * Nothing is logged. Returns false for any other URL.
      */
     private boolean openSecuredLink(String url) {
@@ -2178,6 +2566,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         } catch (Throwable t) {
             return false;
         }
+        // Approved, UnapprovedRelay and NeedsPassword all open the connect sheet; only Malformed is not a Secured link.
         if (check instanceof LinkCheck.Malformed) return false;
         SecuredSheets.showConnect(this, engine, url.trim());
         return true;
@@ -2504,7 +2893,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
     private void showMediaNote(String text) {
         final Context c = getContext();
         if (c == null || destroyed || text == null) return;
-        BulletinFactory.of(this).createErrorBulletin(text, chatResources).show();   // Telegram's error icon, not the link-like info tip
+        Kit.showBulletin(this, BulletinFactory.of(this).createErrorBulletin(text, chatResources));   // Telegram's error icon, not the link-like info tip
     }
 
     // ---- message cell delegate: every click is ours ----------------------------------------------------------
@@ -2602,7 +2991,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         options.addIf(m.getOutgoing() && m.getStatus() == MessageStatus.FAILED && !deleted && !media && !m.getForwarded() && ready && canPostHere() && m.getEvent() == null,
                 org.telegram.messenger.R.drawable.msg_retry, getContext().getString(R.string.sec_au_send_again), () -> sendAgain(m));
         options.addIf(!deleted && hasText, org.telegram.messenger.R.drawable.msg_copy, tg(org.telegram.messenger.R.string.Copy), () -> copyMessages(Collections.singletonList(m)));
-        options.addIf(!deleted && m.getCanEdit(), org.telegram.messenger.R.drawable.msg_edit, tg(org.telegram.messenger.R.string.Edit), () -> startEdit(m));
+        options.addIf(!deleted && ready && m.getCanEdit(), org.telegram.messenger.R.drawable.msg_edit, tg(org.telegram.messenger.R.string.Edit), () -> startEdit(m));
         options.addIf(!deleted && ready && !media, org.telegram.messenger.R.drawable.msg_forward, tg(org.telegram.messenger.R.string.Forward), () -> pickForwardTarget(Collections.singletonList(m)));
         // P12 (Play UGC): report someone else's group message to the group's moderators. Channel readers can too: the
         // core sends a report through the member-support chat, not as a post.
@@ -2622,6 +3011,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         openMenu = options;
         options.show();
         Kit.securePopup(options.actionBarPopupWindow);
+        Kit.remember(this, options);   // the passcode's cover closes it
     }
 
     /** Our 8-emoji picker: only the reactions the SimpleX protocol accepts (SECURED_REACTIONS). */
@@ -2669,7 +3059,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
     private void showNotLoaded() {
         final Context c = getContext();
         if (c != null && !destroyed) {
-            BulletinFactory.of(this).createSimpleBulletin(org.telegram.messenger.R.raw.chats_infotip, c.getString(R.string.secchat_quote_not_loaded)).show();
+            Kit.showBulletin(this, BulletinFactory.of(this).createSimpleBulletin(org.telegram.messenger.R.raw.chats_infotip, c.getString(R.string.secchat_quote_not_loaded)));
         }
     }
 
@@ -2747,7 +3137,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
      */
     private void refreshIfBlockChanged() {
         final int now = SecuredUi.blockEpoch();
-        if (now == seenBlockEpoch || destroyed || engine == null || !groupChat) return;
+        if (now == seenBlockEpoch || destroyed || engine == null || !groupChat || covered()) return;   // covered: after unlock
         if (!initialLoaded || messages.isEmpty()) {   // nothing loaded yet (the first load reads fresh) or nothing to refresh
             seenBlockEpoch = now;
             return;
@@ -2805,6 +3195,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
                 }
                 final List<SecuredMessage> page = ((SecuredResult.Ok<List<SecuredMessage>>) result).getValue();
                 replaceWindow(page);
+                eventsMissed = false;   // the window is fresh: nothing dropped under a cover is missing any more
                 endReached = page.size() < PAGE_SIZE;
                 hasNewer = false;
                 unreadBelow = 0;
@@ -2876,7 +3267,12 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         }
     }
 
+    /** Locked: the plan's code sheet (that is what is missing). Otherwise the engine is simply not up yet. */
     private void showNotRunning() {
+        if (planLocked()) {
+            SecuredPlanGate.showCodeSheet(this, null);
+            return;
+        }
         final Context c = getContext();
         showError(c == null ? null : new SecuredError(SecuredError.Kind.ENGINE_NOT_RUNNING, c.getString(R.string.secchat_connecting)));
     }
@@ -2920,7 +3316,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
                 new ChatAction.SetDisappearing(ttl == 0 ? null : Integer.valueOf(ttl)), () -> {
                     final Context c = getContext();
                     if (c != null && ttl != 0) {
-                        BulletinFactory.of(this).createSimpleBulletin(org.telegram.messenger.R.raw.chats_infotip, c.getString(R.string.secchat_disappear_saved, name)).show();
+                        Kit.showBulletin(this, BulletinFactory.of(this).createSimpleBulletin(org.telegram.messenger.R.raw.chats_infotip, c.getString(R.string.secchat_disappear_saved, name)));
                     }
                 }));
     }
@@ -2963,8 +3359,8 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
                     if (code != null && !verified) {
                         showError(new SecuredError(SecuredError.Kind.NOT_ALLOWED, c.getString(R.string.secchat_verify_failed)));
                     } else {
-                        BulletinFactory.of(this).createSimpleBulletin(org.telegram.messenger.R.raw.chats_infotip,
-                                c.getString(code != null ? R.string.secchat_verify_done : R.string.secchat_verify_cleared)).show();
+                        Kit.showBulletin(this, BulletinFactory.of(this).createSimpleBulletin(org.telegram.messenger.R.raw.chats_infotip,
+                                c.getString(code != null ? R.string.secchat_verify_done : R.string.secchat_verify_cleared)));
                     }
                 }
                 updateHeader();
@@ -3049,7 +3445,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         hideEmojiPanel();
         hideMentions();
         if (mentionButton != null) mentionButton.setVisibility(View.GONE);
-        if (groupChat) updateBottomBars();
+        updateBottomBars();
         if (emptyView != null) emptyView.setText((notes ? R.string.secnotes_empty : R.string.sec_chat_empty));
         rebuildRows(false);
         updateJumpButton(false);
@@ -3071,7 +3467,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         updateSpinners();
         if (avatarContainer != null) avatarContainer.setVisibility(View.VISIBLE);
         if (composerView != null) composerView.setVisibility(View.VISIBLE);
-        if (groupChat) updateBottomBars();
+        updateBottomBars();
         if (emptyView != null) emptyView.setText((notes ? R.string.secnotes_empty : R.string.sec_chat_empty));
         rebuildRows(false);
         final Long jump = pendingJump;
@@ -3108,7 +3504,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
 
     private void runSearch() {
         if (!searching || destroyed || searchText.isEmpty()) return;
-        if (!engineRunning()) {
+        if (!engineRunning()) {   // locked: a chat's messages (and so its search) open after a code is entered
             showNotRunning();
             return;
         }
@@ -3354,13 +3750,13 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
 
     /** AR10: first-load spinner and the older-pages spinner follow the loading flags. */
     private void updateSpinners() {
-        if (loadingView != null) loadingView.setVisibility(!initialLoaded && !loadFailed && !resultsShown() ? View.VISIBLE : View.GONE);
+        if (loadingView != null) loadingView.setVisibility(!initialLoaded && loadFailure == SecuredChatLoad.Failure.NONE && !resultsShown() ? View.VISIBLE : View.GONE);
         if (olderSpinner != null) olderSpinner.setVisibility((loadingOlder && !resultsShown()) || (resultsShown() && searchLoadingMore) ? View.VISIBLE : View.GONE);
     }
 
     private void loadMessages() {
         if (engine == null) return;
-        loadFailed = false;
+        loadFailure = SecuredChatLoad.Failure.NONE;
         if (emptyView != null) {
             emptyView.setClickable(false);
             if (messages.isEmpty()) emptyView.setVisibility(View.GONE);
@@ -3373,8 +3769,10 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
                 if (destroyed) return;
                 if (!(result instanceof SecuredResult.Ok)) {
                     // Show the engine's error, never the "no messages" text: the engine did not report an empty chat.
-                    if (emptyView != null && messages.isEmpty()) {
-                        showLoadFailed(((SecuredResult.Err) result).getError().getMessage());
+                    // A LOCKED refusal is always recorded (COVERED), also over live rows: the unlock loads again.
+                    final SecuredError err = ((SecuredResult.Err) result).getError();
+                    if (emptyView != null && (messages.isEmpty() || SecuredChatLoad.of(err.getKind()) == SecuredChatLoad.Failure.COVERED)) {
+                        showLoadFailed(err);
                     } else {
                         initialLoaded = true;   // live messages are shown: drop the first-load spinner
                         updateSpinners();
@@ -3390,6 +3788,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
                 for (SecuredMessage m : early) {
                     if (indexOf(m.getMessageId()) < 0) insertSorted(m);
                 }
+                eventsMissed = false;   // read fresh: what was dropped under a cover is in this page
                 endReached = page.size() < count;
                 initialLoaded = true;
                 updateSpinners();
@@ -3408,14 +3807,22 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
                 engine.markRead(chatId);
             });
         } catch (Throwable t) {
-            if (emptyView != null) showLoadFailed(emptyView.getContext().getString(R.string.sec_engine_failed_unknown));
+            if (emptyView != null) showLoadFailed(null);
         }
     }
 
-    private void showLoadFailed(String reason) {
-        loadFailed = true;
+    /** [error] null: the engine call itself threw. A locked failure shows only its sentence (a tap opens the code sheet). */
+    private void showLoadFailed(SecuredError error) {
+        loadFailure = SecuredChatLoad.of(error == null ? null : error.getKind());
         updateSpinners();
-        emptyView.setText(reason + "\n" + emptyView.getContext().getString(R.string.sec_au_tap_retry));
+        if (!SecuredChatLoad.showsNotice(loadFailure)) {   // COVERED: the passcode's cover is the answer
+            emptyView.setClickable(false);
+            emptyView.setVisibility(View.GONE);
+            return;
+        }
+        final Context c = emptyView.getContext();
+        final String reason = error == null ? c.getString(R.string.sec_engine_failed_unknown) : error.getMessage();
+        emptyView.setText(SecuredChatLoad.offersRetry(loadFailure) ? reason + "\n" + c.getString(R.string.sec_au_tap_retry) : reason);
         emptyView.setClickable(true);
         emptyView.setVisibility(View.VISIBLE);
     }
@@ -3745,7 +4152,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         }
         updateSearchCount();
         if (emptyView != null) {
-            emptyView.setVisibility((loadFailed || (resultsShown() ? searchDone : initialLoaded)) && rows.isEmpty() ? View.VISIBLE : View.GONE);
+            emptyView.setVisibility((loadFailure != SecuredChatLoad.Failure.NONE || (resultsShown() ? searchDone : initialLoaded)) && rows.isEmpty() ? View.VISIBLE : View.GONE);
         }
         if (listView != null) {
             listView.post(() -> {
@@ -3905,6 +4312,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
     public void onResume() {
         super.onResume();
         isPaused = false;
+        if (curtain != null) curtain.onResume();   // the lock may have closed while away ("Lock after")
         SecuredUi.nudgeLink();   // a link that waited (passcode, transition) shows now that this screen is resumed
         // Secured screens stay out of Recents thumbnails and screenshots (SPEC: protect screen, on by default).
         if (flagSecure == null && getParentActivity() != null) {
@@ -3913,10 +4321,13 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
         if (flagSecure != null) flagSecure.attach();
         Kit.reassertSecure(getParentActivity());
         AndroidUtilities.requestAdjustResize(getParentActivity(), classGuid);
-        if (engine != null) engine.markRead(chatId);
-        refreshIfBlockChanged();   // D2: back from group info after a block or unblock
-        SecuredBackground.setOpenChat(chatId);
-        SecuredBackground.clearChat(chatId);
+        refreshIfBlockChanged();   // D2: back from group info after a block or unblock (waits while covered)
+        if (!covered()) {
+            // Under the cover the chat is not seen: not read, its notifications neither suppressed nor cleared.
+            if (engine != null) engine.markRead(chatId);
+            SecuredBackground.setOpenChat(chatId);
+            SecuredBackground.clearChat(chatId);
+        }
         updateHeader();
         AndroidUtilities.cancelRunOnUIThread(stallCheck);
         AndroidUtilities.runOnUIThread(stallCheck, 2000);
@@ -3926,6 +4337,7 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
     public void onPause() {
         super.onPause();
         isPaused = true;
+        if (curtain != null) curtain.onPause();
         saveDraft();
         if (audio != null) audio.pause();
         SecuredMediaViewer.pauseAll();
@@ -3945,7 +4357,16 @@ public class SecuredChatActivity extends BaseFragment implements SecuredScreen {
     @Override
     public void onActivityResultFragment(int requestCode, int resultCode, Intent data) {
         super.onActivityResultFragment(requestCode, resultCode, data);
-        if (attach != null && !destroyed) attach.onActivityResult(requestCode, resultCode, data);
+        if (attach == null || destroyed) return;
+        // Asked from memory too: this runs before onResume, possibly before the lock's listener call has arrived.
+        if (covered() || SecuredLockCurtain.coveredNow(lockGroupId())) {
+            // Back from the picker to the passcode ("Lock after: at once"): the pick waits for the unlock, nothing shows now.
+            heldPick = data;
+            heldPickRequest = requestCode;
+            heldPickResult = resultCode;
+            return;
+        }
+        attach.onActivityResult(requestCode, resultCode, data);
     }
 
     @Override

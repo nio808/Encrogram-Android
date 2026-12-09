@@ -41,6 +41,8 @@ final class SecuredRestoreActivity extends SecuredBackupScreen {
     private EngineState engineState = EngineState.NOT_STARTED;
     private boolean listening;
     private List<String> words;   // set once the 12 words were accepted by findBackup
+    private SecuredRestorePlan.Notice planNotice = SecuredRestorePlan.Notice.NONE;   // what the step says about the plan
+    private TextView planError;   // the "found" step's error line while that step shows, else null
 
     private EditText input;
     private TextView counter, hint, findButton;
@@ -51,6 +53,11 @@ final class SecuredRestoreActivity extends SecuredBackupScreen {
         @Override
         public void onStateChanged(EngineState state) {
             engineState = state;
+            ui(() -> {
+                if (destroyed) return;
+                final SecuredRestorePlan.Notice next = SecuredRestorePlan.onEngine(planNotice, state);
+                if (next != planNotice) setPlanNotice(next);   // render only a change: other error lines stay
+            });
         }
     };
 
@@ -92,6 +99,15 @@ final class SecuredRestoreActivity extends SecuredBackupScreen {
         super.onFragmentDestroy();
     }
 
+    /**
+     * A pane re-layout: the listener comes back in onResume; onFragmentDestroy dropped the accepted words, so the "found"
+     * step (the one with a plan line) could not restore: back to typing them.
+     */
+    @Override
+    void onRevived() {
+        if (planError != null && words == null && content != null) showInput(content.getContext());
+    }
+
     @Override
     public boolean onBackPressed(boolean invoked) {
         if (words != null && input != null && content.indexOfChild(input) < 0) {
@@ -109,8 +125,41 @@ final class SecuredRestoreActivity extends SecuredBackupScreen {
         showInput(c);
     }
 
+    /**
+     * The passcode's cover appeared: the typed words leave the field, and with them the suggestions and the "not a
+     * word" line (onWordsEdited follows the cleared text). The "found" step shows no word, so the words it holds for
+     * Restore stay. A plain clear, not {@link SecuredCodeEntry#scrub}: every edit already read the words as Strings, and
+     * scrubbing would ask the engine for suggestions of the overwritten text.
+     */
+    @Override
+    void onCovered() {
+        if (input != null && content.indexOfChild(input) >= 0) {
+            AndroidUtilities.hideKeyboard(input);
+            input.setText("");
+        }
+    }
+
+    /** The one place the plan notice is rendered: the locked sentence, the accepted line, or nothing. */
+    private void setPlanNotice(SecuredRestorePlan.Notice notice) {
+        planNotice = notice;
+        if (planError == null) return;   // not on the "found" step: nothing to render
+        final Context c = planError.getContext();
+        switch (notice) {
+            case LOCKED:
+                setError(planError, c.getString(R.string.secplan_banner_needs));
+                break;
+            case UNLOCKED:
+                setNote(planError, c.getString(R.string.secplan_restore_accepted));   // good news: not in error red
+                break;
+            default:
+                setError(planError, null);
+        }
+    }
+
     private void showInput(Context c) {
         words = null;
+        planError = null;
+        planNotice = SecuredRestorePlan.onWordsEdited();
         final TextView title = heading(c, c.getString(R.string.sec_rs_title));
         final TextView text = para(c, c.getString(R.string.sec_rs_text));
 
@@ -172,6 +221,7 @@ final class SecuredRestoreActivity extends SecuredBackupScreen {
     }
 
     private void onWordsEdited(Context c) {
+        planNotice = SecuredRestorePlan.onWordsEdited();
         final String text = input.getText().toString();
         final List<String> tokens = tokens(text);
         counter.setText(c.getString(R.string.sec_rs_count, tokens.size()));
@@ -253,8 +303,11 @@ final class SecuredRestoreActivity extends SecuredBackupScreen {
         final TextView text = bodyText(c, c.getString(R.string.sec_rs_found_text));
         final View warning = point(c, c.getString(R.string.sec_rs_found_warning));
         final TextView error = errorView(c);
+        error.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);   // the plan line and restore errors are announced
         final TextView restore = Kit.button(c, c.getString(R.string.sec_rs_restore), true);
         final TextView change = Kit.button(c, c.getString(R.string.sec_rs_change_words), false);
+        planError = error;
+        setPlanNotice(planNotice);
         restore.setOnClickListener(v -> restore(c, info, restore, change, error));
         change.setOnClickListener(v -> showInput(c));
         showStep(title, lp(text, 12), lp(warning, 20), lp(error, 12), lp(restore, 20), lp(change, 10));
@@ -264,12 +317,19 @@ final class SecuredRestoreActivity extends SecuredBackupScreen {
 
     private void restore(Context c, BackupInfo info, TextView restore, TextView change, TextView error) {
         if (engine == null || words == null) return;
+        // A tap clears any earlier plan line; the locked sentence comes back only if the engine is locked right now.
+        setPlanNotice(SecuredRestorePlan.onRestoreTapped(engineState));
         // The engine restores only onto a phone with no Secured profile.
         switch (engineState) {
             case NEEDS_PROFILE:
                 break;
             case RUNNING:
                 setError(error, c.getString(R.string.sec_rs_has_profile));
+                return;
+            case NEEDS_PLAN:
+                // Locked: the code sheet, with no follow-up action (the gate's waiter drops it when the engine lands
+                // in NEEDS_PROFILE, where a phone with no profile ends up). The words stay; Restore is tapped again.
+                SecuredPlanGate.showCodeSheet(this, null);
                 return;
             case FAILED:
                 setError(error, c.getString(R.string.sec_rs_engine_failed));
@@ -307,6 +367,7 @@ final class SecuredRestoreActivity extends SecuredBackupScreen {
     private void showDone(Context c, BackupInfo info) {
         words = null;   // a finished restore: Back must not return to the words
         input = null;
+        planError = null;
         final TextView title = heading(c, c.getString(R.string.sec_rs_done_title));
         final TextView back = bodyText(c, c.getString(R.string.sec_rs_done_back));
         final TextView resync = bodyText(c, c.getString(R.string.sec_rs_done_resync));

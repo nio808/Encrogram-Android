@@ -67,4 +67,11 @@ internal class FakeMediaHost(var now: Long) : MediaHost {
     var elapsed: Long = 0
 
     override fun elapsedMs(): Long = elapsed
+
+    /** How often an upload was refused for the file server's password (F10). */
+    var accessRefusals = 0
+
+    override fun uploadAccessRefused() {
+        accessRefusals++
+    }
 }

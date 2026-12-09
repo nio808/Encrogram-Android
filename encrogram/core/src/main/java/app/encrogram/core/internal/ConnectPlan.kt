@@ -75,6 +75,8 @@ internal object ConnectPlan {
         LinkCheck.Approved -> null
         is LinkCheck.UnapprovedRelay -> Verdict.Refuse(ErrorMapper.unapprovedRelay(r.host), "${tag}_unapproved")
         LinkCheck.Malformed -> Verdict.Refuse(ErrorMapper.invalidLink(), "${tag}_malformed")
+        // Never reached with a locked link: it is unlocked to its plain form before any plan is asked for.
+        LinkCheck.NeedsPassword -> Verdict.Refuse(ErrorMapper.invalidLink(), "${tag}_needs_password")
     }
 
     /**

@@ -10,9 +10,6 @@ import app.encrogram.core.api.MessageStatus
  */
 internal object FileStatusMapper {
 
-    /** The same ceiling as MediaPolicy's cap (100 MiB while on the shared server). */
-    const val MAX_FILE_BYTES = 100L * 1024 * 1024
-
     class Mapped(
         val state: MediaState,
         val failure: MediaFailure?,
@@ -60,7 +57,7 @@ internal object FileStatusMapper {
     /** An offer not yet accepted: our own verdict and the user's choices decide what it shows. */
     private fun invitation(file: CoreFile): Mapped {
         val l = file.local
-        if (file.sizeBytes > MAX_FILE_BYTES) return fail(MediaFailure.TOO_LARGE)
+        if (file.sizeBytes > MediaPolicy.DEFAULT.capBytes) return fail(MediaFailure.TOO_LARGE)
         val v = l.verdict
         if (v != null && v != Verdict.PASSED) return fail(verdictFailure(v))
         if (l.cancelled) return ok(MediaState.WAITING)
@@ -93,6 +90,14 @@ internal object FileStatusMapper {
             else -> other
         }
     }
+
+    /**
+     * F10: an upload our file server refused for its password (XFTP AUTH, which the core reports as the file error `auth`,
+     * agentFileError in Subscriber.hs). The plan's file password may have changed on the server: the engine asks the plan
+     * to renew it. The message still shows its failed state ([map]: SEND_FAILED) and can be sent again.
+     */
+    fun uploadAccessRefused(file: CoreFile): Boolean =
+        file.statusTag == "sndError" && file.errorTag == "auth" && file.protocol == "xftp"
 
     /** `sizeBytes * done / total`, clamped to the plaintext size. Never trusts done above total. */
     private fun scaled(file: CoreFile): Long {

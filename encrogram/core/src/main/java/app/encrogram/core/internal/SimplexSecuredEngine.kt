@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import app.encrogram.core.background.BackgroundState
+import app.encrogram.core.background.SecuredBackground
 import app.encrogram.core.background.SecuredNotifier
 import app.encrogram.core.api.BackupInfo
 import app.encrogram.core.api.BackupState
@@ -14,7 +15,11 @@ import app.encrogram.core.api.ChatSummary
 import app.encrogram.core.api.ContactRequest
 import app.encrogram.core.api.EngineState
 import app.encrogram.core.api.GroupMember
+import app.encrogram.core.api.GroupProtection
 import app.encrogram.core.api.ItemAction
+import app.encrogram.core.api.LockAccess
+import app.encrogram.core.api.LockAnswer
+import app.encrogram.core.api.LockPurpose
 import app.encrogram.core.api.LinkCheck
 import app.encrogram.core.api.MediaInput
 import app.encrogram.core.api.MediaPlayback
@@ -27,7 +32,9 @@ import app.encrogram.core.api.MessagePage
 import app.encrogram.core.api.MessageStatus
 import app.encrogram.core.api.MyName
 import app.encrogram.core.api.NameLookup
+import app.encrogram.core.api.PlanLimits
 import app.encrogram.core.api.PreparedMedia
+import app.encrogram.core.api.RelayAccess
 import app.encrogram.core.api.RelayConfig
 import app.encrogram.core.api.ReportReason
 import app.encrogram.core.api.SAVED_MESSAGES_CHAT_ID
@@ -41,7 +48,9 @@ import app.encrogram.core.api.SecuredMessage
 import app.encrogram.core.api.SecuredNames
 import app.encrogram.core.api.SecuredProfile
 import app.encrogram.core.api.SecuredResult
+import app.encrogram.core.api.SecuredWipes
 import app.encrogram.core.api.VoiceRecording
+import app.encrogram.core.api.WipeState
 import app.encrogram.core.api.isGroupChatId
 import app.encrogram.core.backup.BackupClient
 import app.encrogram.core.backup.BackupSecrets
@@ -52,8 +61,11 @@ import app.encrogram.core.backup.Bip39
 import app.encrogram.core.backup.Envelope
 import app.encrogram.core.backup.KeyVault
 import app.encrogram.core.backup.Kdf
+import app.encrogram.core.backup.OwedEraseBackground
+import app.encrogram.core.backup.OwedEraseSender
 import app.encrogram.core.backup.RepairKey
 import app.encrogram.core.backup.RestoreRepair
+import app.encrogram.core.internal.EngineGate.Needs
 import app.encrogram.core.internal.ErrorMapper.Op
 import app.encrogram.core.internal.InputRules.MAX_PAGE
 import app.encrogram.core.internal.SecuredLog.Ev
@@ -61,6 +73,7 @@ import app.encrogram.core.internal.media.CtrlGate
 import app.encrogram.core.internal.media.MediaCoordinator
 import app.encrogram.core.internal.media.MediaHost
 import app.encrogram.core.internal.media.MediaLedger
+import app.encrogram.core.internal.media.MediaPolicy
 import app.encrogram.core.internal.media.MediaRetention
 import app.encrogram.core.internal.media.MediaVault
 import app.encrogram.core.internal.media.SimplexMediaTransport
@@ -69,13 +82,21 @@ import app.encrogram.core.internal.media.prep.MediaPreparer
 import app.encrogram.core.internal.media.prep.android.AndroidImageCodec
 import app.encrogram.core.internal.media.prep.android.AndroidVideoTool
 import app.encrogram.core.internal.media.prep.android.ContentInputOpener
+import app.encrogram.core.lock.CodeCheck
+import app.encrogram.core.lock.GroupCloses
 import app.encrogram.core.names.NameResolver
 import app.encrogram.core.names.NameRules
 import app.encrogram.core.names.NamesWiring
 import app.encrogram.core.names.RequestedNameStore
+import app.encrogram.core.wipe.OwedErase
+import app.encrogram.core.wipe.WipeLatch
+import app.encrogram.core.wipe.WipeMachine
+import app.encrogram.core.wipe.WipePart
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
@@ -86,6 +107,7 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
@@ -128,15 +150,52 @@ internal class SimplexSecuredEngine internal constructor(
     private val backupWiring: BackupWiring = BackupWiring.PRODUCTION,
     /** `@names`: the names host and the thread lookups run on; tests pass a fake host. */
     private val namesWiring: NamesWiring = NamesWiring.PRODUCTION,
-    /** The database passphrase ([DbKeyStore.obtain]); throws [DbKeyStore.KeyFailure]. */
+    /**
+     * G3: the relay passwords and plan limits. [RelayAccess.OPEN] (no plan gate): passwords as written in [config], no
+     * limits, never NEEDS_PLAN. The grant is asked for at every start and whenever its listener fires, never stored.
+     */
+    private val access: RelayAccess = RelayAccess.OPEN,
+    /**
+     * Secured's locks on this phone (passcode session, groups opened with their password, typed-secret checks).
+     * [LockAccess.NONE]: nothing is ever locked.
+     */
+    private val lock: LockAccess = LockAccess.NONE,
+    /**
+     * K5: the group's password settings ride in its profile's `fullName` ([GroupLock.CARRIER_ENABLED]; a parameter so
+     * tests can prove the switch). Off: "password to open" is NOT_ALLOWED and nothing is read from or written to `fullName`.
+     */
+    private val carrier: Boolean = GroupLock.CARRIER_ENABLED,
+    /** The rounds a "password to open" check value from the carrier may ask for ([GroupLock.ROUNDS]; tests read cheap ones). */
+    private val openRounds: IntRange = GroupLock.ROUNDS,
+    /** elapsedRealtime, for the back-off of a failed link drop ([LinkDrop.Failed]); tests move it by hand. */
+    private val elapsedMs: () -> Long = { SystemClock.elapsedRealtime() },
+    /**
+     * Where the installed wipe stands ([app.encrogram.core.api.SecuredWipe.state]; IDLE with none installed), asked the
+     * way the lock asks `LockWiring.wiping`. While it isn't IDLE no profile is made or restored ([wipeOwedRefusal]).
+     */
+    private val wipeState: () -> WipeState = { installedWipeState() },
+    /**
+     * F9: the process's one sender of what an erase owes ([OwedEraseBackground.sender], same note and same backup address
+     * from the same build value); null: none installed (tests), and this engine makes its own on [worker].
+     */
+    private val owedSender: () -> OwedEraseSender? = { null },
+    /** The database passphrase ([DbKeyStore.obtain]); throws [DbKeyStore.KeyFailure]. Last: tests pass it as a trailing lambda. */
     private val databaseKey: (databaseExists: Boolean) -> String,
 ) : SecuredEngine {
 
+    /** Production wiring with no plan gate. */
+    constructor(appContext: Context, config: RelayConfig) : this(appContext, config, RelayAccess.OPEN)
+
+    /** Production wiring with the plan gate and no locks. */
+    constructor(appContext: Context, config: RelayConfig, access: RelayAccess) : this(appContext, config, access, LockAccess.NONE)
+
     /** Production wiring ([app.encrogram.core.api.SecuredEngines]). */
-    constructor(appContext: Context, config: RelayConfig) : this(
+    constructor(appContext: Context, config: RelayConfig, access: RelayAccess, lock: LockAccess) : this(
         appContext, config, JniNativeApi, HandlerMainThread(),
         daemonThread("encrogram-secured-engine"), daemonThread("encrogram-secured-net"), PartialWakeGuard(appContext),
-        BackupWiring.PRODUCTION, NamesWiring.PRODUCTION, { exists -> DbKeyStore(appContext).obtain(exists) },
+        BackupWiring.PRODUCTION, NamesWiring.PRODUCTION, access, lock, GroupLock.CARRIER_ENABLED, GroupLock.ROUNDS,
+        { SystemClock.elapsedRealtime() }, { installedWipeState() }, { OwedEraseBackground.sender() },
+        { exists -> DbKeyStore(appContext).obtain(exists) },
     )
 
     private class StartFailure(val error: SecuredError, val logTag: String) : Exception(logTag)
@@ -258,8 +317,42 @@ internal class SimplexSecuredEngine internal constructor(
     /** Bumped by each start check and each stop, so a check from an earlier run stops at its next step. */
     private var relayCheckGen = 0L
 
-    /** "Reset Secured" is under way ([resetSecured]): engine thread. The state stays STARTING, so commands are refused. */
-    private var resetting = false
+    /**
+     * What is emptying the store right now (engine thread): "Reset Secured" ([resetSecured]) or a wipe ([wipePart]).
+     * Anything but [Clearing.NONE] keeps the state STARTING, so commands are refused, [stop] is ignored and a start does
+     * nothing.
+     *
+     * | Now            | Event                                   | Next                                                    |
+     * |----------------|-----------------------------------------|---------------------------------------------------------|
+     * | NONE           | reset begins                            | RESET                                                   |
+     * | NONE           | wipe quiesce begins                     | WIPE_QUIESCING                                          |
+     * | RESET, WIPE_*  | reset begins                            | unchanged; refused (RESET_RUNNING)                      |
+     * | RESET          | wipe quiesce begins                     | unchanged; the quiesce waits for the reset ([afterReset]) |
+     * | RESET          | reset ends                              | NONE, then a waiting quiesce begins                     |
+     * | WIPE_QUIESCING | wipe quiesce begins (another wipe)      | unchanged; answered at the chain's end ([whenQuiet])    |
+     * | WIPE_QUIESCING | quiesce chain ends                      | WIPE_QUIET, then a waiting reopen runs                  |
+     * | WIPE_QUIESCING | wipe reopens (its wait ran out)         | unchanged; the reopen waits for the chain ([reopensWhenQuiet]) |
+     * | WIPE_QUIET     | wipe quiesce begins (another wipe)      | unchanged; answered at once                             |
+     * | WIPE_QUIET     | wipe reopens                            | NONE: a fresh, empty store                              |
+     * | RESET          | wipe reopens                            | the reopen waits too when a quiesce waits, else answered at once |
+     * | NONE           | wipe reopens                            | NONE: nothing was stopped for it; answered at once      |
+     * | any            | the wipe machine quiesces again (another pass) while a reopen still waits | reopens waiting from the earlier pass answered with an error and dropped ([answerStaleReopens]); then as above |
+     *
+     * So the sequence "quiesce (still stopping), reopen, quiesce, reopen" ends as one wipe does: quiet once the chain
+     * ends, reopened by the last reopen only.
+     */
+    private enum class Clearing { NONE, RESET, WIPE_QUIESCING, WIPE_QUIET }
+
+    private var clearing = Clearing.NONE
+
+    /** Wipe quiesces that came while a reset ran: begun at its end. Engine thread. */
+    private val afterReset = ArrayList<() -> Unit>()
+
+    /** Another wipe's quiesce that came while this one's chain still ran: answered at its end. Engine thread. */
+    private val whenQuiet = ArrayList<() -> Unit>()
+
+    /** Wipe reopens that came before the quiesce chain ended: run at its end. Engine thread. */
+    private val reopensWhenQuiet = ArrayList<(SecuredError?) -> Unit>()
 
     /** Present from profile creation until our servers have been verified once: start with the network locked. */
     private val lockdownMarker: File get() = File(dataDir, LOCKDOWN_MARKER)
@@ -277,6 +370,22 @@ internal class SimplexSecuredEngine internal constructor(
     /** Keystore and phrase work ("Show 12 words", new words, storing them): never waits behind an upload (finding 6). */
     private val phraseExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
         Thread(r, "encrogram-secured-phrase").apply { isDaemon = true }
+    }
+
+    /**
+     * What an erase with EVERYTHING (the duress code) still owes on our server ([OwedErase], beside the wipe's marker),
+     * sent ([sendOwedErase]) when this engine is built, after each wipe ([wipePart]) and at each RUNNING, whatever the
+     * state (NEEDS_PROFILE and NEEDS_PLAN included). The process's one sender on its own thread when installed (F9:
+     * [OwedEraseBackground], which also sends with no engine), else one of this engine's on [worker]. Unrelated to
+     * [backupStore]'s own delete queue.
+     */
+    private val owedErase: OwedEraseSender by lazy {
+        owedSender() ?: OwedEraseSender(OwedErase.at(appContext.noBackupFilesDir), backupClient, worker)
+    }
+
+    init {
+        // An erase that couldn't reach our server before (offline, or the process died) tries again at each start.
+        sendOwedErase()
     }
     private val backupLock = Any()
     @Volatile private var backupStatus: BackupState? = null
@@ -330,8 +439,11 @@ internal class SimplexSecuredEngine internal constructor(
             mediaHost, SimplexMediaTransport { send(it, setOf("fileAlreadyReceiving", "fileCancel")) }, files,
             MediaLedger(File(dataDir, "media_ledger")),
             MediaPreparer(ContentInputOpener(appContext), AndroidImageCodec(), AndroidVideoTool(), files),
+            // Identity only (which relays a description may name): the build's addresses, never the plan's passwords.
             config.xftpServers.mapNotNull { ServerAddress.parse(it) },
             MediaCoordinator.lazyThread("encrogram-secured-media-prep"), MediaCoordinator.lazyThread("encrogram-secured-media-read"),
+            // G3: the plan's file size, once a prepared file's size is known (the product cap is the preparer's own).
+            sendCheck = { size -> planRefusal { PlanLimitRules.fileSize(it, size, MediaPolicy.DEFAULT.capBytes) } },
         )
     }
 
@@ -362,6 +474,98 @@ internal class SimplexSecuredEngine internal constructor(
         override fun running() = state == EngineState.RUNNING && ctrl != 0L
         override fun nowMs() = System.currentTimeMillis()
         override fun elapsedMs() = SystemClock.elapsedRealtime()
+        override fun uploadAccessRefused() = renewAccess()
+    }
+
+    // ---- locks on the screen and group passwords (K5, research/locks-and-duress.md §3.2-3.3) ----
+    /**
+     * Groups whose link [setJoinPassword] is replacing: from its first relay step until its answer, [groupLink] hands
+     * nothing out, so the plain link it makes never leaves this phone unlocked. Added on the engine thread, removed by
+     * the answer (main thread).
+     */
+    private val linkChanging: MutableSet<Long> = ConcurrentHashMap.newKeySet()
+
+    /** Where this phone's own plain link of a group whose "password to join" is on stands ([dropOwnLinkIfJoinLocked]). */
+    private sealed class LinkDrop {
+        /** `/_delete link #g` is on its way: no second one. */
+        object Sent : LinkDrop()
+
+        /** Deleted, or there was none: nothing to do while the bit stays on. */
+        object Gone : LinkDrop()
+
+        /**
+         * The delete failed at [atMs] ([elapsedMs]): tried again only once [GroupRules.LINK_DROP_RETRY_MS] has passed or at
+         * the next RUNNING ([afterRunning]), never at each list load (review rk4, finding 4).
+         */
+        class Failed(val atMs: Long) : LinkDrop()
+    }
+
+    /** Per group chat id ([dropOwnLinkIfJoinLocked]); absent: not tried (or the bit went off since). Engine thread. */
+    private val linkDrops = HashMap<Long, LinkDrop>()
+    /** Groups whose damaged settings were logged ([GroupLock.parse] null), once each per store. Engine thread. */
+    private val damagedLogged = HashSet<Long>()
+
+    init {
+        // The read gate: when the passcode session or a group's open mark changes, the list is published again, so the rows
+        // it covers blank and unblank ([publishChats]). The lock calls this on the main thread; the work is the engine's.
+        lock.setSessionListener { onLockSessionChanged() }
+    }
+
+    private fun onLockSessionChanged() {
+        try {
+            post {
+                publishChats()
+                notifyChatsChanged()
+            }
+        } catch (e: RejectedExecutionException) {
+            // The engine thread has ended: there is no list left to publish.
+        }
+    }
+
+    /** [g]'s password settings behind the carrier switch ([CoreJson.groupLock]): null = damaged, which never unlocks. */
+    private fun lockSettingsOf(g: CoreGroup): GroupLock.Settings? = CoreJson.groupLock(g, carrier, openRounds)
+
+    /**
+     * A group's two locks as this phone knows them ([GroupLock.protection]); [GroupProtection.canChange]: the owner's checks
+     * pass. A lock that can't say whether it keeps the locked link ([KeptLink.Unknown]) makes no claim about it: the join
+     * password shows as the group's profile has it.
+     */
+    private fun protectionOf(g: CoreGroup): GroupProtection =
+        GroupLock.protection(lockSettingsOf(g), keptLink(g.chatId) is KeptLink.Kept, GroupRules.passwordRefusal(g) == null)
+
+    /** [KeptLink.of] this engine's lock. */
+    private fun keptLink(chatId: Long): KeptLink = KeptLink.of(lock, chatId)
+
+    /**
+     * Engine thread: the read gate for [chatId] now ([ReadGate]): the passcode session, or a group's "password to open"
+     * (a damaged value counts as on) not typed in this session. Saved Messages and contacts follow the passcode only.
+     */
+    private fun contentLocked(chatId: Long): Boolean =
+        ReadGate.locked(lock, chatId, groupCache[chatId]?.let { GroupLock.openOn(lockSettingsOf(it)) } ?: false)
+
+    /**
+     * Engine thread, after the call's [gate]: true when [chatId]'s content is covered, and then [callback] has LOCKED. Only
+     * at the public reads that hand content out; the engine's own work (receiving, counts, backup, retention, downloads)
+     * and listener events go on: this is a lock on the screen.
+     */
+    private fun <T> readLocked(chatId: Long, callback: SecuredCallback<T>): Boolean {
+        if (!contentLocked(chatId)) return false
+        SecuredLog.i(Ev.ACTION_REFUSED, "read_locked")
+        err(callback, ErrorMapper.locked())
+        return true
+    }
+
+    /** The engine's own copy of a typed secret; the caller's array is overwritten at once (as the lock does with codes). */
+    private fun takeSecret(typed: CharArray): CharArray = typed.copyOf().also { typed.fill('\u0000') }
+
+    /**
+     * [callback] that overwrites [secret] when its one answer comes, before passing it on. Every exit of a chain (a
+     * refusal, a store stopped midway, a crash caught by [post] or [onPhrase]) ends in exactly one answer, so none leaves
+     * the secret in memory; the step that uses it overwrites it sooner.
+     */
+    private fun <T> overwritingOnAnswer(secret: CharArray, callback: SecuredCallback<T>) = SecuredCallback<T> { r ->
+        secret.fill('\u0000')
+        callback.onResult(r)
     }
 
     // =============================================================================================================
@@ -370,8 +574,8 @@ internal class SimplexSecuredEngine internal constructor(
 
     override fun start() = post { startOnEngine() }
 
-    // During a reset the engine is already stopped and reopens by itself at its end ([resetSecured]).
-    override fun stop() = post { if (resetting) SecuredLog.i(Ev.RESET, "stop_ignored") else stopOnEngine() }
+    // During a reset or a wipe the engine is already stopped and reopens at its end ([resetSecured], [wipePart]).
+    override fun stop() = post { if (clearing != Clearing.NONE) SecuredLog.i(Ev.RESET, "stop_ignored") else stopOnEngine() }
 
     override fun state(): EngineState = state
 
@@ -443,20 +647,27 @@ internal class SimplexSecuredEngine internal constructor(
                 }
                 else -> err(callback, unexpected(r))
             }
-            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.PROFILE))
+            is CoreReply.Error -> err(callback, coreError(r.error, Op.PROFILE))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
     }
 
-    override fun chats(): List<ChatSummary> = chatSnapshot
+    /** The published list, checked again against the lock as it is now ([ReadGate.coverNow]): a lock never waits for a publish. */
+    override fun chats(): List<ChatSummary> = ReadGate.coverNow(chatSnapshot, lock)
 
-    override fun isOnline(): Boolean = online
+    /** Never while locked: nothing is sent or received, so no relay connection is up (G3). */
+    override fun isOnline(): Boolean = online && state != EngineState.NEEDS_PLAN
 
     override fun messages(chatId: Long, limit: Int, callback: SecuredCallback<List<SecuredMessage>>) =
         messages(chatId, MessagePage(limit), callback)
 
-    override fun messages(chatId: Long, page: MessagePage, callback: SecuredCallback<List<SecuredMessage>>) = post(callback) {
-        if (!ensureRunning(callback)) return@post
+    override fun messages(chatId: Long, page: MessagePage, callback: SecuredCallback<List<SecuredMessage>>) =
+        readMessages(chatId, page, startedRead(callback))
+
+    private fun readMessages(chatId: Long, page: MessagePage, callback: SecuredCallback<List<SecuredMessage>>) = post(callback) {
+        if (!gate(callback, Needs.STARTED)) return@post
+        // A page and a text search alike: both hand out the chat's content.
+        if (readLocked(chatId, callback)) return@post
         if (listOfNotNull(page.beforeId, page.afterId, page.aroundId).size > 1) {
             return@post err(callback, ErrorMapper.invalid("Only one of before, after and around can be set."))
         }
@@ -481,7 +692,7 @@ internal class SimplexSecuredEngine internal constructor(
                 } else {
                     err(callback, unexpected(r))
                 }
-            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.LOAD))
+            is CoreReply.Error -> err(callback, coreError(r.error, Op.LOAD))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
     }
@@ -527,7 +738,7 @@ internal class SimplexSecuredEngine internal constructor(
                     }
                 }
             }
-            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.INVITE))
+            is CoreReply.Error -> err(callback, coreError(r.error, Op.INVITE, AuthCause.OUR_PASSWORD))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
     }
@@ -568,7 +779,7 @@ internal class SimplexSecuredEngine internal constructor(
                     null
                 }
             is CoreReply.Error -> {
-                err(callback, ErrorMapper.fromCore(r.error, Op.INVITE))
+                err(callback, coreError(r.error, Op.INVITE))
                 null
             }
             CoreReply.Invalid -> {
@@ -589,24 +800,38 @@ internal class SimplexSecuredEngine internal constructor(
 
     override fun connect(link: String, callback: SecuredCallback<Unit>) = post(callback) {
         if (!ensureRunning(callback)) return@post
-        // Same check as checkLink: our relays' compact links get their port and key hash back first.
-        val analysis = LinkChecker.analyze(LinkChecker.expand(link, config.smpServers), config.allowedHosts, config.smpServers)
-        when (val check = analysis.result) {
-            is LinkCheck.UnapprovedRelay -> {
-                SecuredLog.w(Ev.CONNECT_REFUSED, "unapproved_relay")
-                return@post err(callback, ErrorMapper.unapprovedRelay(check.host))
-            }
-            LinkCheck.Malformed -> {
-                SecuredLog.w(Ev.CONNECT_REFUSED, "malformed")
-                return@post err(callback, ErrorMapper.invalidLink())
-            }
-            LinkCheck.Approved -> Unit
+        connectOnEngine(link, callback)
+    }
+
+    /** Same check as [checkLink]: our relays' compact links get their port and key hash back first. */
+    private fun analyzeLink(link: String): LinkChecker.Analysis =
+        LinkChecker.analyze(LinkChecker.expand(link, config.smpServers), config.allowedHosts, config.smpServers)
+
+    /** Why [connect] refuses a link [analyzeLink] read as [result], with its log tag; null for an approved one. */
+    private fun connectRefusal(result: LinkCheck): Pair<String, SecuredError>? = when (result) {
+        is LinkCheck.UnapprovedRelay -> "unapproved_relay" to ErrorMapper.unapprovedRelay(result.host)
+        LinkCheck.Malformed -> "malformed" to ErrorMapper.invalidLink()
+        // A locked group link opens only through connect(link, password, ...): a caller that forgot the password fails closed.
+        LinkCheck.NeedsPassword -> "needs_password" to ErrorMapper.needsPassword()
+        LinkCheck.Approved -> null
+    }
+
+    /**
+     * Engine thread, after the gate: [connect]'s checks, the plan and the connect. Also the second half of [connect] with a
+     * password, with the plain link the password opened: a secret there, so nothing here logs or returns [link] (every
+     * refusal is fixed words; an unapproved relay names the host, which the locked link showed already).
+     */
+    private fun connectOnEngine(link: String, callback: SecuredCallback<Unit>) {
+        val analysis = analyzeLink(link)
+        connectRefusal(analysis.result)?.let { (tag, error) ->
+            SecuredLog.w(Ev.CONNECT_REFUSED, tag)
+            return err(callback, error)
         }
-        val normalized = analysis.normalized ?: return@post err(callback, ErrorMapper.invalidLink())
+        val normalized = analysis.normalized ?: return err(callback, ErrorMapper.invalidLink())
         // A cut-off key never opens the link's data, and asking for the plan of a one-time invite already uses it up (H4).
         if (LinkChecker.hasDamagedKey(normalized)) {
             SecuredLog.w(Ev.CONNECT_REFUSED, "damaged_key")
-            return@post err(callback, ErrorMapper.damagedLink())
+            return err(callback, ErrorMapper.damagedLink())
         }
         // Always ask for the plan first, and connect only on its verdict (ConnectPlan): the request a short link holds
         // must be on our relay too, our own invite would connect us to ourselves (the core proceeds on ownLink), and
@@ -617,13 +842,72 @@ internal class SimplexSecuredEngine internal constructor(
         sendNetAsync(Commands.connectPlan(userId, normalized), callback) { plan -> connectWithPlan(plan, normalized, groupInput, callback) }
     }
 
+    /**
+     * A locked group link ([LinkCheck.NeedsPassword]) and the password typed for it (K5 part 2, [GroupLinkLock]).
+     * - Engine thread: the gate, then the link's shape and host. Anything but a locked link is refused as [connect] would
+     *   refuse it (a plain link: "not a valid link"; the password is never tried on it).
+     * - Phrase thread (typed secrets and Keystore work: the key stretch keeps neither the engine thread nor the network
+     *   thread's queue waiting): the lock's one entry point, duress code first ([LockPurpose.GROUP_LINK], not counted),
+     *   then [GroupLinkLock.open]. A lock that can't answer (its file loading, being erased, unwritable) is LOCKED
+     *   ([ErrorMapper.lockUnavailable]), never OPENED.
+     * - OPENED goes back to the engine thread, gated again (a wipe may have begun meanwhile: then NOT_RUNNING like every
+     *   call during one), into [connectOnEngine] with the plain link; its Ok is OPENED, its Err passes as it is.
+     * - WRONG and WIPED (and WAIT, which a link never gets) are answered as they are: nothing was sent anywhere.
+     */
+    override fun connect(link: String, password: CharArray, callback: SecuredCallback<LockAnswer>) {
+        val typed = takeSecret(password)
+        val answer = overwritingOnAnswer(typed, callback)
+        post(answer) {
+            if (!ensureRunning(answer)) return@post
+            val analysis = analyzeLink(link)
+            val locked = analysis.normalized
+            if (analysis.result != LinkCheck.NeedsPassword || locked == null) {
+                val (tag, error) = connectRefusal(analysis.result) ?: ("not_locked" to ErrorMapper.invalidLink())
+                SecuredLog.w(Ev.CONNECT_REFUSED, tag)
+                return@post err(answer, error)
+            }
+            onPhrase(answer) { openLockedLink(locked, typed, answer) }
+        }
+    }
+
+    /** Phrase thread: [typed] tried on [locked] through the lock, overwritten before the lock's answer is acted on. */
+    private fun openLockedLink(locked: String, typed: CharArray, answer: SecuredCallback<LockAnswer>) {
+        var plain: String? = null
+        val tried = try {
+            // The plain link is kept from inside the check, so the key is stretched once.
+            lock.attempt(LockPurpose.GROUP_LINK, null, typed) { t -> GroupLinkLock.open(locked, t).also { plain = it } != null }
+        } catch (e: IOException) {
+            SecuredLog.w(Ev.CONNECT_REFUSED, "lock_unavailable")
+            return err(answer, ErrorMapper.lockUnavailable())
+        } finally {
+            typed.fill('\u0000')
+        }
+        val opened = plain
+        if (tried.result != LockAnswer.Result.OPENED || opened == null) {
+            SecuredLog.i(Ev.CONNECT_REFUSED, "link_password_" + tried.result.name.lowercase())
+            // OPENED with no link can't happen (the check says yes only with one); it never passes as opened.
+            return if (tried.result == LockAnswer.Result.OPENED) err(answer, ErrorMapper.engine("link_open")) else ok(answer, tried)
+        }
+        post(answer) {
+            if (!ensureRunning(answer)) return@post
+            connectOnEngine(opened, SecuredCallback<Unit> { r ->
+                answer.onResult(
+                    when (r) {
+                        is SecuredResult.Ok -> SecuredResult.Ok(LockAnswer.OPENED)
+                        is SecuredResult.Err -> r
+                    },
+                )
+            })
+        }
+    }
+
     /** Engine thread: [connect] after the core's `/_connect plan` answer. */
     private fun connectWithPlan(plan: CoreReply, normalized: String, groupInput: Boolean, callback: SecuredCallback<Unit>) {
         val verdict = when (plan) {
             is CoreReply.Result ->
                 if (plan.type == "connectionPlan") ConnectPlan.verdict(plan.body, config.allowedHosts, config.smpServers, groupInput)
                 else ConnectPlan.Verdict.Refuse(unexpected(plan), "plan_reply")
-            is CoreReply.Error -> ConnectPlan.Verdict.Refuse(ErrorMapper.fromCore(plan.error, Op.CONNECT), "plan_error")
+            is CoreReply.Error -> ConnectPlan.Verdict.Refuse(coreError(plan.error, Op.CONNECT), "plan_error")
             CoreReply.Invalid -> ConnectPlan.Verdict.Refuse(ErrorMapper.engine("invalid_reply"), "plan_reply")
         }
         when (verdict) {
@@ -645,7 +929,7 @@ internal class SimplexSecuredEngine internal constructor(
                     "connectionPlan" -> err(callback, ErrorMapper.fromConnectionPlan(CoreJson.connectionPlanTag(r.body)))
                     else -> err(callback, unexpected(r))
                 }
-                is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.CONNECT))
+                is CoreReply.Error -> err(callback, coreError(r.error, Op.CONNECT, AuthCause.EITHER))
                 CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
             }
         }
@@ -682,14 +966,14 @@ internal class SimplexSecuredEngine internal constructor(
                 AddressJson.shown(shown.body) ?: return err(callback, ErrorMapper.engine("address.no_link"))
             }
             is CoreReply.Error ->
-                return if (isNoAddress(shown.error)) ok(callback, null) else err(callback, ErrorMapper.fromMyLink(shown.error))
+                return if (isNoAddress(shown.error)) ok(callback, null) else err(callback, myLinkError(shown.error))
             CoreReply.Invalid -> return err(callback, ErrorMapper.engine("invalid_reply"))
         }
         if (fixed != null) {
             val now = (fixed as? CoreReply.Result)?.takeIf { it.type == "userContactLinkUpdated" }?.let { AddressJson.shown(it.body) }
             if (now == null || AddressJson.manualSettings(now.settings) != null) {
                 SecuredLog.e(Ev.CHAT_ACTION, "my_link_auto_accept_stuck")
-                return err(callback, if (fixed is CoreReply.Error) ErrorMapper.fromMyLink(fixed.error) else SecuredError(SecuredError.Kind.ENGINE, ErrorMapper.MY_LINK_AUTO_ACCEPT))
+                return err(callback, if (fixed is CoreReply.Error) myLinkError(fixed.error) else SecuredError(SecuredError.Kind.ENGINE, ErrorMapper.MY_LINK_AUTO_ACCEPT))
             }
             SecuredLog.w(Ev.CHAT_ACTION, "my_link_auto_accept_off")
         }
@@ -731,7 +1015,7 @@ internal class SimplexSecuredEngine internal constructor(
                 ok(callback, invite)
                 markChanged()
             }
-            is CoreReply.Error -> err(callback, ErrorMapper.fromMyLink(r.error))
+            is CoreReply.Error -> err(callback, myLinkError(r.error, AuthCause.OUR_PASSWORD))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
     }
@@ -751,7 +1035,7 @@ internal class SimplexSecuredEngine internal constructor(
                     refreshChats(notify = true)
                     ok(callback, Unit)
                 }
-                is CoreReply.Error -> if (isNoAddress(r.error)) ok(callback, Unit) else err(callback, ErrorMapper.fromMyLink(r.error))
+                is CoreReply.Error -> if (isNoAddress(r.error)) ok(callback, Unit) else err(callback, myLinkError(r.error))
                 CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
             }
         }
@@ -803,7 +1087,7 @@ internal class SimplexSecuredEngine internal constructor(
                     ok(callback, chatId)
                 }
                 is CoreReply.Error -> {
-                    err(callback, ErrorMapper.fromRequest(r.error))
+                    err(callback, requestError(r.error, AuthCause.EITHER))
                     // A request gone meanwhile (rejected or accepted elsewhere) leaves the list.
                     refreshChats(notify = true)
                 }
@@ -824,7 +1108,7 @@ internal class SimplexSecuredEngine internal constructor(
                 ok(callback, Unit)
             }
             is CoreReply.Error -> {
-                err(callback, ErrorMapper.fromRequest(r.error))
+                err(callback, requestError(r.error))
                 refreshChats(notify = true)
             }
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
@@ -957,6 +1241,8 @@ internal class SimplexSecuredEngine internal constructor(
         }
         post(callback) {
             if (!ensureRunning(callback)) return@post
+            // Forgetting a requested name is always allowed; claiming one needs a plan that includes it.
+            if (label != null && planRefused(callback, "plan_name") { PlanLimitRules.claimName(it) }) return@post
             if (!requestedName.set(label)) return@post err(callback, SecuredError(SecuredError.Kind.STORAGE, ErrorMapper.STORAGE))
             SecuredLog.i(Ev.NAMES, if (label == null) "requested_forgotten" else "requested_set")
             ok(callback, Unit)
@@ -984,6 +1270,8 @@ internal class SimplexSecuredEngine internal constructor(
         postRefusal(chatId)?.let { return@post refuse(callback, "send_group", it) }
         foreignRefusal(chatId)?.let { return@post refuseForeign(callback, it) }
         if (replyToId != null) {
+            // The answer quotes the message replied to: never one the read gate covers (review rk3, finding 4).
+            if (readLocked(chatId, callback)) return@post
             val quoted = itemOrErr(chatId, replyToId, callback) ?: return@post
             if (quoted.deleted) return@post refuse(callback, "reply_deleted", ErrorMapper.CANT_REPLY)
             // The core copies the quoted content to every member: never a report or a blocked member's message (P11).
@@ -1014,7 +1302,7 @@ internal class SimplexSecuredEngine internal constructor(
                 ok(callback, MessageMapper.toMessage(item, roleIn(chatId)))
                 applyNewItems(listOf(item))
             }
-            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.SEND))
+            is CoreReply.Error -> err(callback, coreError(r.error, Op.SEND))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
     }
@@ -1026,6 +1314,12 @@ internal class SimplexSecuredEngine internal constructor(
             return@post err(callback, ErrorMapper.invalid("Select 1 to ${InputRules.MAX_ITEM_IDS} messages."))
         }
         if (chatCache[chatId] == null) return@post err(callback, ErrorMapper.chatGone())
+        // Review rk3, finding 4: every action on a covered chat's messages is refused, as a read is. A forward copies them
+        // into an open chat; an edit, a reaction and a delete that only marks hand the whole message back
+        // (onMessageChanged); and their refusals tell whose a message is. A screen showing the lock view has nothing to
+        // select, so nothing honest is lost. A forward into a covered chat is refused too: its copies land there.
+        if (readLocked(chatId, callback)) return@post
+        if (action is ItemAction.ForwardTo && readLocked(action.toChatId, callback)) return@post
         val notes = chatId == SAVED_MESSAGES_CHAT_ID
         // Edits, reactions and deletes for everyone are sent to the other side (b1); forwards are checked at their target.
         if (action is ItemAction.Edit || action is ItemAction.React || action == ItemAction.DeleteForEveryone) {
@@ -1083,9 +1377,11 @@ internal class SimplexSecuredEngine internal constructor(
     }
 
     override fun markRead(chatId: Long) = post {
-        if (state != EngineState.RUNNING || ctrl == 0L) return@post
+        if (gateRefusal(Needs.RELAY) != null) return@post
         // Notes are never unread.
         if (chatId == SAVED_MESSAGES_CHAT_ID) return@post
+        // A covered chat isn't being read: its unread count stays (the screen shows the lock view, not the messages).
+        if (contentLocked(chatId)) return@post
         val ref = refOf(chatId) ?: return@post
         val r = send(Commands.markRead(ref))
         if (r is CoreReply.Result) {
@@ -1114,7 +1410,7 @@ internal class SimplexSecuredEngine internal constructor(
                 if (verified != null && verified != chatCache[chatId]?.verified) refreshChats(notify = true)
                 ok(callback, code)
             }
-            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.VERIFY))
+            is CoreReply.Error -> err(callback, coreError(r.error, Op.VERIFY))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
     }
@@ -1130,23 +1426,27 @@ internal class SimplexSecuredEngine internal constructor(
                 ok(callback, checked != null && CoreJson.connectionVerified(r.body))
                 refreshChats(notify = true)
             }
-            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.VERIFY))
+            is CoreReply.Error -> err(callback, coreError(r.error, Op.VERIFY))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
     }
 
     // ---- media: the engine's checks, then MediaCoordinator (docs/media-plan.md §4.5) ----
 
-    override fun prepareMedia(input: MediaInput, callback: SecuredCallback<PreparedMedia>) =
-        if (state != EngineState.RUNNING) {
+    override fun prepareMedia(input: MediaInput, callback: SecuredCallback<PreparedMedia>) {
+        // Off the engine thread, as before: the state and the plan as they are now; the size is checked once known.
+        val refusal = if (state != EngineState.RUNNING) ErrorMapper.notRunning(state) else planRefusal { PlanLimitRules.sendFiles(it) }
+        if (refusal != null) {
             MediaCoordinator.release(input)
-            err(callback, ErrorMapper.notRunning(state))
-        } else {
-            media.prepare(input, callback)
+            if (state == EngineState.RUNNING) SecuredLog.i(Ev.ACTION_REFUSED, "plan_files")
+            return err(callback, refusal)
         }
+        media.prepare(input, callback)
+    }
 
     override fun startVoiceRecording(callback: SecuredCallback<VoiceRecording>) = post(callback) {
         if (!ensureRunning(callback)) return@post
+        if (planRefused(callback, "plan_files") { PlanLimitRules.sendFiles(it) }) return@post
         media.startVoiceRecording(callback)
     }
 
@@ -1154,10 +1454,14 @@ internal class SimplexSecuredEngine internal constructor(
 
     override fun sendMedia(chatId: Long, prepared: PreparedMedia, caption: String, replyToId: Long?, callback: SecuredCallback<SecuredMessage>) = post(callback) {
         if (!ensureRunning(callback)) return@post
+        // Again at send: the plan may have changed since the file was prepared.
+        if (planRefused(callback, "plan_files") { PlanLimitRules.fileSize(it, prepared.sizeBytes, MediaPolicy.DEFAULT.capBytes) }) return@post
         if (chatId == SAVED_MESSAGES_CHAT_ID) return@post refuse(callback, "media_notes", ErrorMapper.MEDIA_NOT_IN_SAVED)
         val ref = refOf(chatId) ?: return@post err(callback, ErrorMapper.chatGone())
         postRefusal(chatId)?.let { return@post refuse(callback, "send_group", it) }
         foreignRefusal(chatId)?.let { return@post refuseForeign(callback, it) }
+        // As [sendMessage]: the answer would quote a covered message.
+        if (replyToId != null && readLocked(chatId, callback)) return@post
         val quoted = replyToId?.let { itemOrErr(chatId, it, callback) ?: return@post }
         if (quoted?.deleted == true) return@post refuse(callback, "reply_deleted", ErrorMapper.CANT_REPLY)
         if (quoted != null && (quoted.report != null || quoted.blockedSender)) return@post refuse(callback, "reply_hidden", ErrorMapper.CANT_REPLY)
@@ -1171,10 +1475,10 @@ internal class SimplexSecuredEngine internal constructor(
         withItem(chatId, messageId, callback) { media.cancel(it, callback) }
 
     override fun readMediaBytes(chatId: Long, messageId: Long, callback: SecuredCallback<ByteArray>) =
-        withItem(chatId, messageId, callback) { media.readBytes(it, callback) }
+        startedRead(callback).let { cb -> withItem(chatId, messageId, cb, Needs.STARTED, contentRead = true) { media.readBytes(it, cb) } }
 
     override fun openMediaForPlayback(chatId: Long, messageId: Long, callback: SecuredCallback<MediaPlayback>) =
-        withItem(chatId, messageId, callback) { media.openPlayback(it, callback) }
+        startedRead(callback).let { cb -> withItem(chatId, messageId, cb, Needs.STARTED, contentRead = true) { media.openPlayback(it, cb) } }
 
     // ---- storage and "keep media" (A7) ----
 
@@ -1193,11 +1497,11 @@ internal class SimplexSecuredEngine internal constructor(
 
     /** B7, "Keep messages": the core's chat item TTL for this profile ([Retention]). */
     override fun messageRetentionDays(callback: SecuredCallback<Int?>) = post(callback) {
-        if (!ensureRunning(callback)) return@post
+        if (!gate(callback, Needs.LOCAL)) return@post
         when (val r = send(Retention.getCommand(userId))) {
             is CoreReply.Result ->
                 if (r.type == "chatItemTTL") ok(callback, Retention.daysOf(r.body)) else err(callback, unexpected(r))
-            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.CHAT))
+            is CoreReply.Error -> err(callback, coreError(r.error, Op.CHAT))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
     }
@@ -1213,7 +1517,7 @@ internal class SimplexSecuredEngine internal constructor(
                 ok(callback, Unit)
                 refreshChats(notify = true)   // older messages may be gone from every chat
             }
-            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.CHAT))
+            is CoreReply.Error -> err(callback, coreError(r.error, Op.CHAT))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
     }
@@ -1303,9 +1607,21 @@ internal class SimplexSecuredEngine internal constructor(
         return null
     }
 
-    /** Engine thread, RUNNING: [chatId]'s message [messageId] as the chat shows it, or the reason goes to [callback]. */
-    private fun <T> withItem(chatId: Long, messageId: Long, callback: SecuredCallback<T>, block: (CoreItem) -> Unit) = post(callback) {
-        if (!ensureRunning(callback)) return@post
+    /**
+     * Engine thread, as [needs] allows ([EngineGate]): [chatId]'s message [messageId] as the chat shows it, or the reason
+     * goes to [callback]. [contentRead]: the call hands the content out (media bytes, playback), so the read gate applies
+     * ([readLocked]); taps that only move a file (accept, cancel) don't ask it.
+     */
+    private fun <T> withItem(
+        chatId: Long,
+        messageId: Long,
+        callback: SecuredCallback<T>,
+        needs: Needs = Needs.RELAY,
+        contentRead: Boolean = false,
+        block: (CoreItem) -> Unit,
+    ) = post(callback) {
+        if (!gate(callback, needs)) return@post
+        if (contentRead && readLocked(chatId, callback)) return@post
         block(itemOrErr(chatId, messageId, callback) ?: return@post)
     }
 
@@ -1317,6 +1633,7 @@ internal class SimplexSecuredEngine internal constructor(
     /** `/_group` with history and full delete on; a channel also carries our marker (CoreJson.CHANNEL_MARKER_PREF). */
     override fun createGroup(name: String, channel: Boolean, callback: SecuredCallback<Long>) = post(callback) {
         if (!ensureRunning(callback)) return@post
+        if (planRefused(callback, "plan_groups") { PlanLimitRules.createGroup(it) }) return@post
         val groupName = validName(name) ?: return@post err(callback, nameError(name))
         when (val r = send(Commands.newGroup(userId, CoreJson.newGroupProfile(groupName, channel)))) {
             is CoreReply.Result -> {
@@ -1329,7 +1646,7 @@ internal class SimplexSecuredEngine internal constructor(
                 requestUrgentBackup("group", CONTACT_BACKUP_DELAY_MS)
                 ok(callback, CoreJson.groupChatId(groupId))
             }
-            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.CHAT))
+            is CoreReply.Error -> err(callback, coreError(r.error, Op.CHAT))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
     }
@@ -1353,6 +1670,7 @@ internal class SimplexSecuredEngine internal constructor(
             val contact = row != null && row.kind == ChatKind.DIRECT && id > 0 && !isGroupChatId(id) && row.ready
             if (!contact) return@post refuse(callback, "add_not_contact", ErrorMapper.NOT_A_CONTACT)
         }
+        if (planRefused(callback, "plan_group_size") { PlanLimitRules.groupSize(it, g.memberCount + ids.size) }) return@post
         // A new member is introduced to everyone (b1): not while someone is on a relay we don't run, nor such a contact.
         foreignRefusal(chatId)?.let { return@post refuseForeign(callback, it) }
         if (ids.any { foreignRefusal(it) != null }) return@post refuseForeign(callback, ErrorMapper.FOREIGN_RELAY_ADD)
@@ -1395,7 +1713,7 @@ internal class SimplexSecuredEngine internal constructor(
                     refreshChats(notify = true)
                     ok(callback, Unit)
                 }
-                is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.CHAT))
+                is CoreReply.Error -> err(callback, coreError(r.error, Op.CHAT, AuthCause.EITHER))
                 CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
             }
         }
@@ -1407,8 +1725,10 @@ internal class SimplexSecuredEngine internal constructor(
      * any more: the core keeps the others' rows as they were (xGrpDel changes only ours, Subscriber.hs:3717-3727), so
      * they are reported REMOVED, matching the row's member count of 0.
      */
-    override fun members(chatId: Long, callback: SecuredCallback<List<GroupMember>>) = post(callback) {
-        if (!ensureRunning(callback)) return@post
+    override fun members(chatId: Long, callback: SecuredCallback<List<GroupMember>>) = readMembers(chatId, startedRead(callback))
+
+    private fun readMembers(chatId: Long, callback: SecuredCallback<List<GroupMember>>) = post(callback) {
+        if (!gate(callback, Needs.STARTED)) return@post
         val groupId = CoreJson.groupIdFromChatId(chatId) ?: return@post err(callback, ErrorMapper.chatGone())
         val g = groupCache[chatId] ?: return@post err(callback, ErrorMapper.chatGone())
         when (val r = send(Commands.listMembers(groupId))) {
@@ -1426,7 +1746,7 @@ internal class SimplexSecuredEngine internal constructor(
                 }
                 ok(callback, list)
             }
-            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.LOAD))
+            is CoreReply.Error -> err(callback, coreError(r.error, Op.LOAD))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
     }
@@ -1441,11 +1761,12 @@ internal class SimplexSecuredEngine internal constructor(
             is CoreReply.Result -> {
                 if (r.type != "leftMemberUser") return@post err(callback, unexpected(r))
                 SecuredLog.i(Ev.GROUP_ACTION, "leave")
+                forgetJoinLinkSoon(chatId)
                 refreshChats(notify = true)
                 requestUrgentBackup("group", CONTACT_BACKUP_DELAY_MS)
                 ok(callback, Unit)
             }
-            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.CHAT))
+            is CoreReply.Error -> err(callback, coreError(r.error, Op.CHAT))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
     }
@@ -1530,6 +1851,8 @@ internal class SimplexSecuredEngine internal constructor(
         if (chatId == SAVED_MESSAGES_CHAT_ID) return@post refuse(callback, "report_saved", ErrorMapper.NOT_IN_SAVED)
         if (!isGroupChatId(chatId)) return@post refuse(callback, "report_contact", ErrorMapper.REPORT_GROUPS_ONLY)
         val g = groupCache[chatId] ?: return@post err(callback, ErrorMapper.chatGone())
+        // Its checks read the message (whose it is, how long): not while the read gate covers the group (rk3, finding 4).
+        if (readLocked(chatId, callback)) return@post
         if (g.invited) return@post refuse(callback, "report_invited", ErrorMapper.NOT_JOINED)
         if (g.gone) return@post refuse(callback, "report_gone", ErrorMapper.NOT_A_MEMBER)
         if (comment.length > InputRules.MAX_REPORT_COMMENT_CHARS) return@post err(callback, ErrorMapper.invalid(ErrorMapper.REPORT_COMMENT_LENGTH))
@@ -1546,7 +1869,7 @@ internal class SimplexSecuredEngine internal constructor(
                 SecuredLog.i(Ev.GROUP_ACTION, "report")
                 ok(callback, Unit)
             }
-            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.SEND))
+            is CoreReply.Error -> err(callback, coreError(r.error, Op.SEND))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
     }
@@ -1562,12 +1885,52 @@ internal class SimplexSecuredEngine internal constructor(
      * at a time in the order issued, so a second call close behind reads the link the first one made (never a second
      * queue on our relay), and a call after [deleteGroupLink] reads only once the delete went through, so it never
      * hands out the link being deleted.
+     *
+     * K5, "password to join": while it is on, the rule is [GroupRules.linkRefusal]'s table (the owner keeping the locked
+     * link gets that link and nothing is made; anyone else is refused). While [setJoinPassword] replaces the link nothing
+     * is handed out, and a plain link read on the network thread is handed out only if no join password came meanwhile.
+     * While the lock can't say whether it keeps the locked link ([KeptLink.Unknown]) nothing is handed out or made:
+     * [ErrorMapper.JOIN_LINK_UNKNOWN], before and after the network thread.
      */
     override fun groupLink(chatId: Long, callback: SecuredCallback<SecuredInvite>) = post(callback) {
         if (!ensureRunning(callback)) return@post
         val g = groupCache[chatId] ?: return@post err(callback, ErrorMapper.chatGone())
-        GroupRules.linkRefusal(g)?.let { return@post refuse(callback, "link_role", it) }
-        val role = if (g.channel) Commands.ROLE_OBSERVER else Commands.ROLE_MEMBER
+        val kept = when (val k = keptLink(chatId)) {
+            KeptLink.Unknown -> return@post refuse(callback, "link_unknown", ErrorMapper.JOIN_LINK_UNKNOWN)
+            KeptLink.None -> null
+            is KeptLink.Kept -> k.link
+        }
+        GroupRules.linkRefusal(g, joinPassword = kept != null || GroupLock.joinOn(lockSettingsOf(g)), lockedLinkHere = kept != null)
+            ?.let { return@post refuse(callback, "link_role", it) }
+        if (chatId in linkChanging) return@post refuse(callback, "link_changing", ErrorMapper.GROUP_LINK_CHANGING)
+        // Joins through a link don't pass our check: hand one out only while the group has room under the plan's size.
+        if (planRefused(callback, "plan_group_size") { PlanLimitRules.groupLink(it, g.memberCount) }) return@post
+        if (kept != null) {
+            SecuredLog.i(Ev.GROUP_ACTION, "link_locked")
+            return@post ok(callback, SecuredInvite(kept))
+        }
+        fetchGroupLink(g, callback) { plain ->
+            val now = groupCache[chatId] ?: g
+            val keptNow = keptLink(chatId)
+            when {
+                keptNow is KeptLink.Unknown -> refuse(callback, "link_unknown", ErrorMapper.JOIN_LINK_UNKNOWN)
+                chatId in linkChanging || keptNow is KeptLink.Kept || GroupLock.joinOn(lockSettingsOf(now)) ->
+                    refuse(callback, "link_changing", ErrorMapper.GROUP_LINK_CHANGING)
+                else -> ok(callback, SecuredInvite(plain))
+            }
+        }
+    }
+
+    /** The role people join a group's link with: observers in a channel, else members. */
+    private fun linkRole(g: CoreGroup): String = if (g.channel) Commands.ROLE_OBSERVER else Commands.ROLE_MEMBER
+
+    /**
+     * Engine thread, after the caller's checks: the group's link read or made in one network task ([groupLink]), checked
+     * ([handOutGroupLink]), then [then] with it as it is handed out (the short link compacted, else the full link), back on
+     * the engine thread. Every failure goes to [callback].
+     */
+    private fun <T> fetchGroupLink(g: CoreGroup, callback: SecuredCallback<T>, then: (String) -> Unit) {
+        val role = linkRole(g)
         netScript(callback, { net ->
             val got = net(Commands.getGroupLink(g.groupId), false)
             // No link yet (StoreError SEGroupLinkNotFound, Store/Groups.hs:342-345): a new one is a new queue on our relay.
@@ -1577,36 +1940,50 @@ internal class SimplexSecuredEngine internal constructor(
             } else {
                 got to false
             }
-        }) { (r, created) -> groupLinkReplied(g, role, r, created, callback) }
+        }) { (r, created) -> groupLinkReplied(g, role, r, created, callback, then) }
     }
 
-    /** Engine thread: [groupLink]'s answer from the core, the existing link ([created] false) or a new one. */
-    private fun groupLinkReplied(g: CoreGroup, role: String, r: CoreReply, created: Boolean, callback: SecuredCallback<SecuredInvite>) {
+    /** Engine thread: [fetchGroupLink]'s answer from the core, the existing link ([created] false) or a new one. */
+    private fun <T> groupLinkReplied(
+        g: CoreGroup,
+        role: String,
+        r: CoreReply,
+        created: Boolean,
+        callback: SecuredCallback<T>,
+        then: (String) -> Unit,
+    ) {
         val existing: CoreGroupLink = when (r) {
             is CoreReply.Result -> when {
-                created && r.type == "groupLinkCreated" -> return handOutGroupLink(g, CoreJson.parseGroupLink(r.body), role, created = true, callback)
+                created && r.type == "groupLinkCreated" -> return handOutGroupLink(g, CoreJson.parseGroupLink(r.body), role, created = true, callback, then)
                 !created && r.type == "groupLink" -> CoreJson.parseGroupLink(r.body) ?: return err(callback, ErrorMapper.engine("group_link.reply"))
                 else -> return err(callback, unexpected(r))
             }
-            is CoreReply.Error -> return err(callback, ErrorMapper.fromCore(r.error, Op.INVITE))
+            is CoreReply.Error -> return err(callback, coreError(r.error, Op.INVITE, AuthCause.OUR_PASSWORD))
             CoreReply.Invalid -> return err(callback, ErrorMapper.engine("invalid_reply"))
         }
-        if (CoreJson.roleWord(existing.role) == role) return handOutGroupLink(g, existing, role, created = false, callback)
+        if (CoreJson.roleWord(existing.role) == role) return handOutGroupLink(g, existing, role, created = false, callback, then)
         // Stored on this phone only (APIGroupLinkMemberRole, Commands.hs:3255-3264): no relay, so the engine thread.
         val fixed = when (val f = send(Commands.setGroupLinkRole(g.groupId, role))) {
             is CoreReply.Result -> if (f.type == "groupLink") CoreJson.parseGroupLink(f.body) else return err(callback, unexpected(f))
-            is CoreReply.Error -> return err(callback, ErrorMapper.fromCore(f.error, Op.INVITE))
+            is CoreReply.Error -> return err(callback, coreError(f.error, Op.INVITE))
             CoreReply.Invalid -> return err(callback, ErrorMapper.engine("invalid_reply"))
         }
         SecuredLog.i(Ev.GROUP_ACTION, "link_role_fixed")
-        handOutGroupLink(g, fixed, role, created = false, callback)
+        handOutGroupLink(g, fixed, role, created = false, callback, then)
     }
 
     /**
-     * Engine thread: [groupLink]'s last step. Both the link and its connection request must be on our relay, else the
+     * Engine thread: [fetchGroupLink]'s last step. Both the link and its connection request must be on our relay, else the
      * link is deleted and nothing is handed out; a channel link must let people in as observers only.
      */
-    private fun handOutGroupLink(g: CoreGroup, link: CoreGroupLink?, role: String, created: Boolean, callback: SecuredCallback<SecuredInvite>) {
+    private fun <T> handOutGroupLink(
+        g: CoreGroup,
+        link: CoreGroupLink?,
+        role: String,
+        created: Boolean,
+        callback: SecuredCallback<T>,
+        then: (String) -> Unit,
+    ) {
         val l = link ?: return err(callback, ErrorMapper.engine("group_link.no_link"))
         val full = l.fullLink
         val approved = full != null && listOfNotNull(full, l.shortLink).all {
@@ -1621,30 +1998,93 @@ internal class SimplexSecuredEngine internal constructor(
         }
         if (CoreJson.roleWord(l.role) != role) return err(callback, ErrorMapper.engine("group_link.role"))
         SecuredLog.i(Ev.GROUP_ACTION, if (created) "link_create" else "link_get")
-        ok(callback, SecuredInvite(compactInvite(l.shortLink ?: full!!)))
+        then(compactInvite(l.shortLink ?: full!!))
     }
 
     /**
      * `/_delete link #g`. No role or membership check, like the core (APIDeleteGroupLink, Commands.hs:3265-3268): the
      * link is our own, so an admin who was made a member again can still delete the link they made (review #6).
      * No link is not an error: the result is the same. A [groupLink] call made after this reads the link only once the
-     * delete went through (both on the one network thread, in order).
+     * delete went through (both on the one network thread, in order). The locked link this phone keeps for the group goes
+     * with it ([dropGroupLink]). Refused while [setJoinPassword] replaces the link (review rk3, finding 6): a delete between
+     * its new link and its kept locked link would leave this phone handing out a locked link that opens nothing. Refused
+     * as well while the lock can't say whether it keeps a locked link ([KeptLink.Unknown]): the kept one couldn't be
+     * forgotten, and would later be handed out opening nothing.
      */
     override fun deleteGroupLink(chatId: Long, callback: SecuredCallback<Unit>) = post(callback) {
         if (!ensureRunning(callback)) return@post
         val g = groupCache[chatId] ?: return@post err(callback, ErrorMapper.chatGone())
+        if (chatId in linkChanging) return@post refuse(callback, "link_changing", ErrorMapper.GROUP_LINK_CHANGING)
+        if (keptLink(chatId) is KeptLink.Unknown) return@post refuse(callback, "link_unknown", ErrorMapper.JOIN_LINK_UNKNOWN)
+        dropGroupLink(g, callback) { ok(callback, Unit) }
+    }
+
+    /**
+     * Engine thread: `/_delete link #g` (no link is not an error), then the locked link this phone keeps for the group
+     * forgotten (it opens the link just deleted), then [then] on the engine thread. The forget runs on the phrase thread
+     * (the lock's write can wait behind a key stretch) and only when a link is kept. When it can't be written, or the
+     * lock stopped being able to say whether one is kept since the caller asked ([KeptLink.Unknown]), [callback] gets the
+     * refusal: the group still shows its join password, and the call can be tried again (the delete then finds no link).
+     */
+    private fun <T> dropGroupLink(g: CoreGroup, callback: SecuredCallback<T>, then: () -> Unit) {
         sendNetAsync(Commands.deleteGroupLink(g.groupId), callback) { r ->
             when (r) {
                 is CoreReply.Result -> {
                     if (r.type != "groupLinkDeleted") return@sendNetAsync err(callback, unexpected(r))
                     SecuredLog.i(Ev.GROUP_ACTION, "link_delete")
-                    ok(callback, Unit)
                 }
-                is CoreReply.Error ->
-                    if (r.error.type == "errorStore" && r.error.detail == "groupLinkNotFound") ok(callback, Unit)
-                    else err(callback, ErrorMapper.fromCore(r.error, Op.INVITE))
-                CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
+                is CoreReply.Error -> if (r.error.type != "errorStore" || r.error.detail != "groupLinkNotFound") {
+                    return@sendNetAsync err(callback, coreError(r.error, Op.INVITE))
+                }
+                CoreReply.Invalid -> return@sendNetAsync err(callback, ErrorMapper.engine("invalid_reply"))
             }
+            when (keptLink(g.chatId)) {
+                KeptLink.None -> return@sendNetAsync then()
+                KeptLink.Unknown -> return@sendNetAsync refuse(callback, "link_unknown", ErrorMapper.JOIN_LINK_UNKNOWN)
+                is KeptLink.Kept -> Unit
+            }
+            onPhrase(callback) {
+                val forgotten = try {
+                    lock.setJoinLink(g.chatId, null)
+                    true
+                } catch (e: IOException) {
+                    false
+                }
+                post(callback) {
+                    if (!forgotten) {
+                        SecuredLog.w(Ev.GROUP_ACTION, "join_link_forget_failed")
+                        return@post err(callback, ErrorMapper.lockNotSaved())
+                    }
+                    SecuredLog.i(Ev.GROUP_ACTION, "join_link_forgotten")
+                    publishChats()
+                    notifyChatsChanged()
+                    then()
+                }
+            }
+        }
+    }
+
+    /**
+     * The group was left or deleted: the locked link kept for it is forgotten, best effort, on the phrase thread. Tried
+     * also when the lock can't say whether one is kept ([KeptLink.Unknown]): the lock's own write waits for its file and
+     * forgets only from a record it read. The leave never waits for this. A kept link that couldn't be forgotten is
+     * harmless: it is never handed out again ([groupLink] refuses a group we left or deleted, and joining again makes a
+     * new group row with another chat id), so it only takes a line in the lock's file.
+     */
+    private fun forgetJoinLinkSoon(chatId: Long) {
+        if (keptLink(chatId) is KeptLink.None) return
+        val forget = Runnable {
+            try {
+                lock.setJoinLink(chatId, null)
+                SecuredLog.i(Ev.GROUP_ACTION, "join_link_forgotten")
+            } catch (e: Exception) {
+                SecuredLog.w(Ev.GROUP_ACTION, "join_link_forget_failed")
+            }
+        }
+        try {
+            phraseExecutor.execute(forget)
+        } catch (e: RejectedExecutionException) {
+            SecuredLog.w(Ev.GROUP_ACTION, "join_link_forget_failed")
         }
     }
 
@@ -1664,7 +2104,7 @@ internal class SimplexSecuredEngine internal constructor(
                     }
                     else -> err(callback, unexpected(r))
                 }
-                is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.CONNECT))
+                is CoreReply.Error -> err(callback, coreError(r.error, Op.CONNECT, AuthCause.EITHER))
                 CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
             }
         }
@@ -1719,7 +2159,21 @@ internal class SimplexSecuredEngine internal constructor(
      *   change while the members never got it, and the owner's retry must still send it;
      * - on any failure the chat list is reloaded, so the row shows what this phone stored.
      */
-    private fun updateGroupProfile(tag: String, g: CoreGroup, callback: SecuredCallback<Unit>, edit: (JSONObject) -> JSONObject) {
+    private fun updateGroupProfile(tag: String, g: CoreGroup, callback: SecuredCallback<Unit>, edit: (JSONObject) -> JSONObject) =
+        sendGroupProfile(tag, g, callback, edit) { error -> if (error == null) ok(callback, Unit) else err(callback, error) }
+
+    /**
+     * [updateGroupProfile] with the outcome passed to [then] on the engine thread (null: sent) instead of answered, so a
+     * longer chain ([setJoinPassword]) can go on. [callback] gets only a store stopped meanwhile ([netScript]). [edit] runs
+     * on the network thread: it must read no engine state.
+     */
+    private fun <T> sendGroupProfile(
+        tag: String,
+        g: CoreGroup,
+        callback: SecuredCallback<T>,
+        edit: (JSONObject) -> JSONObject,
+        then: (SecuredError?) -> Unit,
+    ) {
         val ref = ChatRef.group(g.groupId)
         netScript(callback, { net ->
             val read = net(Commands.getChat(ref, 1), false)
@@ -1730,28 +2184,366 @@ internal class SimplexSecuredEngine internal constructor(
         }) { (read, update) ->
             if (update == null) {
                 // Not sent: the profile couldn't be read.
-                return@netScript when (read) {
-                    is CoreReply.Result ->
-                        err(callback, if (read.type == "apiChat") ErrorMapper.engine("group_profile") else unexpected(read))
-                    is CoreReply.Error -> err(callback, ErrorMapper.fromCore(read.error, Op.CHAT))
-                    CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
-                }
+                return@netScript then(
+                    when (read) {
+                        is CoreReply.Result -> if (read.type == "apiChat") ErrorMapper.engine("group_profile") else unexpected(read)
+                        is CoreReply.Error -> coreError(read.error, Op.CHAT)
+                        CoreReply.Invalid -> ErrorMapper.engine("invalid_reply")
+                    },
+                )
             }
             when (update) {
                 is CoreReply.Result ->
                     if (update.type == "groupUpdated") {
                         SecuredLog.i(Ev.CHAT_ACTION, tag)
-                        ok(callback, Unit)
+                        then(null)
                         refreshChats(notify = true)
                         return@netScript
                     } else {
-                        err(callback, unexpected(update))
+                        then(unexpected(update))
                     }
-                is CoreReply.Error -> err(callback, ErrorMapper.fromCore(update.error, Op.CHAT))
-                CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
+                is CoreReply.Error -> then(coreError(update.error, Op.CHAT))
+                CoreReply.Invalid -> then(ErrorMapper.engine("invalid_reply"))
             }
             // The core may have kept the change (a relay timeout comes after its save): show what it stored.
             refreshSoon()
+        }
+    }
+
+    // ---- group passwords (K5, research/locks-and-duress.md §3.3): two independent locks, each set by the owner ----
+    //
+    // "Password to join" locks the group's invite link ([GroupLinkLock]); the owner's phone keeps the locked link in the
+    // lock store ([LockAccess.joinLink]). "Password to open" travels to every member in the group profile's fullName
+    // ([GroupLock], behind [carrier]) and is checked on each phone ([openGroup]); [contentLocked] keeps the group covered
+    // until then. Key stretching runs on the phrase thread, never on the engine or network thread. Logs carry fixed
+    // tags only: never a link, a password, a fullName or a check value.
+
+    /** Memory and the lock store only; works while locked for a plan, like the list. */
+    override fun groupProtection(chatId: Long, callback: SecuredCallback<GroupProtection>) = post(callback) {
+        if (!gate(callback, Needs.LOCAL)) return@post
+        val g = groupCache[chatId] ?: return@post err(callback, ErrorMapper.chatGone())
+        ok(callback, protectionOf(g))
+    }
+
+    /**
+     * "Password to join" ([SecuredEngine.setJoinPassword]): the group's link is replaced either way; with a password the
+     * new one is locked ([GroupLinkLock]) and this phone keeps the locked link ([LockAccess.setJoinLink]).
+     *
+     * The rule the order keeps: no link of this group is ever handed out plain while it may count as protected, and a
+     * failure leaves no plain link anyone was given. Each step runs only after the one before succeeded:
+     *
+     * | step | what                                                                   | when it fails, the group has                        |
+     * |------|------------------------------------------------------------------------|-----------------------------------------------------|
+     * | 0    | checks: owner, length, foreign relays, a damaged value, plan, the lock can say whether it keeps a locked link ([KeptLink]), one at a time | what it had: nothing changed |
+     * | 1    | the old link deleted on the relay, then the kept locked link forgotten | delete: nothing changed. Forget (or the lock can't say any more): no link; the kept locked link opens nothing |
+     * | 2    | with the carrier: the join bit set (or cleared) in the group's profile | no link; the bit as the core stored it (it saves before the relay) |
+     * | 3    | a new link made on our relay                                           | no link                                             |
+     * | 4    | with a password: locked and kept, on the phrase thread                 | the new link deleted again (best effort), so no link |
+     * | 4'   | that delete fails too, the engine stopped during the stretch, or the process dies between steps 3 and 4 | the bit on and a plain link on the relay nobody was given: never handed out (the bit refuses it; without the carrier the group shows no join password) |
+     * | 5    | the answer: the locked link, or the new plain link when turned off     |                                                     |
+     *
+     * The bit goes before the new link: every other phone without the locked link (other owners too) drops its own link
+     * as soon as it arrives, and again at later list loads until it is gone ([dropOwnLinkIfJoinLocked]; after a failure,
+     * once its back-off has passed); from then on [groupLink] refuses everyone but an owner keeping the locked link; and with
+     * the old link gone and the new one not made, the profile update writes no link data on the relay. From step 1 to
+     * the answer [groupLink] hands nothing out ([linkChanging]), so step 3's plain link never leaves this phone unlocked.
+     */
+    override fun setJoinPassword(chatId: Long, password: CharArray?, callback: SecuredCallback<SecuredInvite>) {
+        val secret = password?.let { takeSecret(it) }
+        val owned = if (secret == null) callback else overwritingOnAnswer(secret, callback)
+        val marked = AtomicBoolean(false)
+        // The mark goes before the answer is passed on, so a call the screen makes in its callback is answered as usual.
+        val answer = SecuredCallback<SecuredInvite> { r ->
+            if (marked.get()) linkChanging.remove(chatId)
+            owned.onResult(r)
+        }
+        post(answer) {
+            if (!ensureRunning(answer)) return@post
+            val g = groupCache[chatId] ?: return@post err(answer, ErrorMapper.chatGone())
+            joinPasswordRefusal(g, secret)?.let { (tag, message) -> return@post refuse(answer, tag, message) }
+            // The bit goes to every member in the profile (b1).
+            if (carrier) foreignRefusal(chatId)?.let { return@post refuseForeign(answer, it) }
+            // A new link is handed out at the end: only while the group has room under the plan's size, as [groupLink].
+            if (planRefused(answer, "plan_group_size") { PlanLimitRules.groupLink(it, g.memberCount) }) return@post
+            // Step 1 forgets the kept locked link: not while the lock can't say whether there is one.
+            if (keptLink(chatId) is KeptLink.Unknown) return@post refuse(answer, "link_unknown", ErrorMapper.JOIN_LINK_UNKNOWN)
+            if (!linkChanging.add(chatId)) return@post refuse(answer, "link_changing", ErrorMapper.GROUP_LINK_CHANGING)
+            marked.set(true)
+            SecuredLog.i(Ev.GROUP_ACTION, if (secret == null) "join_password_off" else "join_password_on")
+            dropGroupLink(g, answer) { joinBitStep(chatId, secret, answer) }
+        }
+    }
+
+    /**
+     * [setJoinPassword]'s step 0 for [g] and the new [password] (null: off), with its log tag. A damaged value counts as
+     * "open password on, nothing opens it"; a join change would have to write it again with "open" off, quietly opening
+     * the group for every member, so the owner sets the password to open again first ([setOpenPassword] repairs it).
+     */
+    private fun joinPasswordRefusal(g: CoreGroup, password: CharArray?): Pair<String, String>? {
+        GroupRules.passwordRefusal(g)?.let { return "join_password_role" to it }
+        GroupRules.newPasswordRefusal(password)?.let { return "join_password_rule" to it }
+        if (carrier && lockSettingsOf(g) == null) return "join_password_damaged" to ErrorMapper.GROUP_LOCK_DAMAGED
+        return null
+    }
+
+    /** [setJoinPassword]'s step 2, engine thread: the join bit in the group's profile (skipped without the carrier), then step 3. */
+    private fun joinBitStep(chatId: Long, secret: CharArray?, answer: SecuredCallback<SecuredInvite>) {
+        if (!ensureRunning(answer)) return
+        val g = groupCache[chatId] ?: return err(answer, ErrorMapper.chatGone())
+        if (!carrier) return newLinkStep(chatId, secret, answer)
+        val on = secret != null
+        val carry = carrier
+        val rounds = openRounds
+        // Network thread: the profile as stored now, only the join bit changed (step 0 refused a damaged value).
+        val edit = { p: JSONObject ->
+            CoreJson.groupLockUpdate(p, GroupLock.editable(CoreJson.groupLockInProfile(p, carry, rounds), on).withJoin(on), carry)
+        }
+        sendGroupProfile(if (on) "join_bit_on" else "join_bit_off", g, answer, edit) { error ->
+            if (error != null) err(answer, error) else newLinkStep(chatId, secret, answer)
+        }
+    }
+
+    /** [setJoinPassword]'s step 3, engine thread: a new link (the old one is gone); turned off, it is the answer. */
+    private fun newLinkStep(chatId: Long, secret: CharArray?, answer: SecuredCallback<SecuredInvite>) {
+        if (!ensureRunning(answer)) return
+        val g = groupCache[chatId] ?: return err(answer, ErrorMapper.chatGone())
+        fetchGroupLink(g, answer) { plain ->
+            if (secret == null) return@fetchGroupLink ok(answer, SecuredInvite(plain))
+            lockLinkStep(g, plain, secret, answer)
+        }
+    }
+
+    /**
+     * [setJoinPassword]'s step 4: [plain] locked with [secret] and kept, on the phrase thread (the key stretch, then the
+     * lock's write); [secret] is overwritten right after the stretch. Any failure deletes the new link again ([undoNewLink]).
+     */
+    private fun lockLinkStep(g: CoreGroup, plain: String, secret: CharArray, answer: SecuredCallback<SecuredInvite>) {
+        // A group link made without a short link is a full link, which can't be locked: fail closed.
+        if (!GroupLinkLock.lockable(plain)) {
+            SecuredLog.e(Ev.GROUP_ACTION, "join_link_not_lockable")
+            return undoNewLink(g, answer, ErrorMapper.engine("group_link.lock"))
+        }
+        onPhrase(answer) {
+            val locked = try {
+                GroupLinkLock.lock(plain, secret)
+            } catch (e: IllegalArgumentException) {
+                null
+            } finally {
+                secret.fill('\u0000')
+            }
+            val kept = locked != null && try {
+                lock.setJoinLink(g.chatId, locked)
+                true
+            } catch (e: IOException) {
+                false
+            } catch (e: IllegalArgumentException) {
+                false
+            }
+            post(answer) {
+                // Gated again after the stretch, as every step is (rk3, finding 6): a stop or a wipe that began meanwhile
+                // gets neither an answer with the locked link nor a delete sent.
+                if (!ensureRunning(answer)) return@post
+                when {
+                    locked == null -> undoNewLink(g, answer, ErrorMapper.engine("group_link.lock"))
+                    !kept -> undoNewLink(g, answer, ErrorMapper.lockNotSaved())
+                    else -> {
+                        SecuredLog.i(Ev.GROUP_ACTION, "join_link_kept")
+                        publishChats()
+                        notifyChatsChanged()
+                        ok(answer, SecuredInvite(locked))
+                    }
+                }
+            }
+        }
+    }
+
+    /** [setJoinPassword] failed after step 3: the new link is deleted again (best effort, logged), then [error] is the answer. */
+    private fun undoNewLink(g: CoreGroup, answer: SecuredCallback<SecuredInvite>, error: SecuredError) {
+        SecuredLog.w(Ev.GROUP_ACTION, "join_link_undo")
+        sendNetAsync(Commands.deleteGroupLink(g.groupId), answer) { r ->
+            if (!isResult(r, "groupLinkDeleted")) SecuredLog.w(Ev.GROUP_ACTION, "join_link_undo_failed")
+            err(answer, error)
+        }
+    }
+
+    /**
+     * "Password to open" ([SecuredEngine.setOpenPassword]): a new check value ([GroupLock.newCheck], a fresh salt; the key
+     * stretch on the phrase thread, the password overwritten as soon as it is made) in the group's profile, the join bit
+     * kept as the profile holds it. Members see the generic "group updated" row. With the carrier off: NOT_ALLOWED. This
+     * phone isn't marked open by it: the owner types it like everyone (marking would go through the lock's duress check).
+     */
+    override fun setOpenPassword(chatId: Long, password: CharArray?, callback: SecuredCallback<Unit>) {
+        val secret = password?.let { takeSecret(it) }
+        val answer = if (secret == null) callback else overwritingOnAnswer(secret, callback)
+        post(answer) {
+            if (!ensureRunning(answer)) return@post
+            if (!carrier) return@post refuse(answer, "open_password_off", ErrorMapper.OPEN_PASSWORD_UNAVAILABLE)
+            val g = groupCache[chatId] ?: return@post err(answer, ErrorMapper.chatGone())
+            GroupRules.passwordRefusal(g)?.let { return@post refuse(answer, "open_password_role", it) }
+            GroupRules.newPasswordRefusal(secret)?.let { return@post refuse(answer, "open_password_rule", it) }
+            // Every member gets the new profile (b1).
+            foreignRefusal(chatId)?.let { return@post refuseForeign(answer, it) }
+            if (secret == null) return@post writeOpenPassword(chatId, null, answer)
+            onPhrase(answer) {
+                val check = try {
+                    GroupLock.newCheck(secret)
+                } finally {
+                    secret.fill('\u0000')
+                }
+                post(answer) { writeOpenPassword(chatId, check, answer) }
+            }
+        }
+    }
+
+    /** Engine thread, gated again after the phrase thread: [check] (null: off) written as the group's "password to open". */
+    private fun writeOpenPassword(chatId: Long, check: CodeCheck.Value?, answer: SecuredCallback<Unit>) {
+        if (!ensureRunning(answer)) return
+        val g = groupCache[chatId] ?: return err(answer, ErrorMapper.chatGone())
+        GroupRules.passwordRefusal(g)?.let { return refuse(answer, "open_password_role", it) }
+        // Read here: the edit runs on the network thread. A damaged value is replaced ([GroupLock.editable]) with the join
+        // bit this phone knows, so the lock must be able to say: a guess would switch the join password for everyone.
+        val joinKept = when (keptLink(chatId)) {
+            KeptLink.Unknown -> return refuse(answer, "link_unknown", ErrorMapper.JOIN_LINK_UNKNOWN)
+            KeptLink.None -> false
+            is KeptLink.Kept -> true
+        }
+        val carry = carrier
+        val rounds = openRounds
+        val edit = { p: JSONObject ->
+            CoreJson.groupLockUpdate(p, GroupLock.editable(CoreJson.groupLockInProfile(p, carry, rounds), joinKept).withOpen(check), carry)
+        }
+        updateGroupProfile(if (check == null) "open_password_off" else "open_password_on", g, answer, edit)
+    }
+
+    /**
+     * Tries [typed] as the group's "password to open". A group with none (the carrier off included) is OPENED without
+     * asking the lock. Otherwise the phrase thread asks the lock's one entry point ([LockPurpose.GROUP_OPEN]: the duress
+     * code first, the try counted, then [GroupLock.opens]); a damaged value goes the same way and nothing opens it. A lock
+     * that can't answer is LOCKED ([ErrorMapper.lockUnavailable]), never OPENED. Works while locked for a plan, like the list.
+     *
+     * The lock's close count is read here, on the caller's thread, before anything is queued, and carried to the attempt
+     * ([GroupCloses]): a [closeGroup] from this moment on keeps the group closed, even one that lands while the engine or
+     * phrase thread is still busy (review rk5, finding 2). The lock keeps the count and decides; the engine only carries it.
+     */
+    override fun openGroup(chatId: Long, typed: CharArray, callback: SecuredCallback<LockAnswer>) {
+        val closes = lock as? GroupCloses
+        val closedAt = closes?.closesOf(chatId)
+        val secret = takeSecret(typed)
+        val answer = overwritingOnAnswer(secret, callback)
+        post(answer) {
+            if (!gate(answer, Needs.LOCAL)) return@post
+            val g = groupCache[chatId] ?: return@post err(answer, ErrorMapper.chatGone())
+            val settings = lockSettingsOf(g)
+            if (!GroupLock.openOn(settings)) return@post ok(answer, LockAnswer.OPENED)
+            onPhrase(answer) {
+                val opens = { t: CharArray -> GroupLock.opens(t, settings) }
+                val tried = try {
+                    if (closes != null && closedAt != null) {
+                        closes.attemptGroupOpen(chatId, secret, closedAt, opens)
+                    } else {
+                        // No baseline to carry (the build with no lock): the lock reads its own when the attempt begins.
+                        lock.attempt(LockPurpose.GROUP_OPEN, chatId, secret, opens)
+                    }
+                } catch (e: IOException) {
+                    SecuredLog.w(Ev.ACTION_REFUSED, "open_group_lock_unavailable")
+                    return@onPhrase err(answer, ErrorMapper.lockUnavailable())
+                } finally {
+                    secret.fill('\u0000')
+                }
+                SecuredLog.i(Ev.GROUP_ACTION, "open_group_" + tried.result.name.lowercase())
+                // WRONG, WAIT and WIPED are answered as they are (WIPED must reach the screen whatever the engine does).
+                // OPENED goes back through the gate, as [connect]'s does: a wipe that began meanwhile answers as it would.
+                if (tried.result != LockAnswer.Result.OPENED) return@onPhrase ok(answer, tried)
+                post(answer) {
+                    if (!gate(answer, Needs.LOCAL)) return@post
+                    ok(answer, tried)
+                }
+            }
+        }
+    }
+
+    /**
+     * Any thread, any engine state: locking a group again never waits for the engine. The lock's listener republishes.
+     * A close after [openGroup] was called wins, whether its attempt has begun or not: the lock marks a group open only
+     * when no close came since the baseline [openGroup] read (review rk3 and rk5, finding 2; `LockService.closeGroup`).
+     */
+    override fun closeGroup(chatId: Long) = lock.closeGroup(chatId)
+
+    /** `groupUpdated` (CEvtGroupUpdated, Controller.hs:997): the group as it is now, through [dropOwnLinkIfJoinLocked]. */
+    private fun dropOwnLinkOnJoinBit(body: JSONObject) {
+        CoreJson.parseGroup(body.optJSONObject("toGroup"))?.let { dropOwnLinkIfJoinLocked(it) }
+    }
+
+    /**
+     * After every list load while RUNNING (and once on reaching it): each listed group through [dropOwnLinkIfJoinLocked],
+     * so a `groupUpdated` this phone missed, a lock that couldn't say before, or a delete that failed long enough ago, is
+     * made good at a later load. Groups no longer listed are forgotten.
+     */
+    private fun dropJoinLockedLinks() {
+        if (!carrier) return
+        linkDrops.keys.retainAll(groupCache.keys)
+        for (g in groupCache.values) dropOwnLinkIfJoinLocked(g)
+    }
+
+    /**
+     * While a group's "password to join" is on, this phone's own plain link for it is deleted unless it keeps the locked
+     * link ([GroupRules.linkMustGo]: any role, the bit as read; review rk3, finding 1). [linkDrops] keeps it to one delete
+     * at a time, none once the link is known gone, and after a failure none before [GroupRules.linkDropRetryDue] (review
+     * rk4, finding 4: an offline admin's list loads queued a delete each on the one network thread):
+     *
+     * | the lock's kept link ([KeptLink]) | [linkDrops] for the group | [GroupRules.linkMustGo] | does                                            |
+     * |-----------------------------------|---------------------------|-------------------------|-------------------------------------------------|
+     * | Unknown                           | any                       | not asked               | nothing, [linkDrops] unchanged: asked again at the next load |
+     * | None or Kept                      | any                       | no                      | forgets it: when the bit comes on again, delete again |
+     * | None                              | none                      | yes                     | `/_delete link #g` on the network thread -> Sent |
+     * | None                              | Failed, retry due         | yes                     | the same -> Sent                                |
+     * | None                              | Failed, not due yet       | yes                     | nothing                                         |
+     * | None                              | Sent or Gone              | yes                     | nothing                                         |
+     *
+     * The reply: deleted, or no link ("not found") -> Gone; anything else (an error, a crash) -> Failed at [elapsedMs].
+     * Every Failed is forgotten on reaching RUNNING ([afterRunning]), and a stop or a new store forgets everything.
+     * Engine thread.
+     */
+    private fun dropOwnLinkIfJoinLocked(g: CoreGroup) {
+        if (!carrier || state != EngineState.RUNNING || ctrl == 0L) return
+        val id = g.chatId
+        val kept = keptLink(id)
+        // "Not known" is never "none" (review rk4, finding 1): a broken or loading lock deletes nothing.
+        if (kept is KeptLink.Unknown) return
+        val joinBit = lockSettingsOf(g)?.join == true
+        if (!GroupRules.linkMustGo(g, joinBit, lockedLinkHere = kept is KeptLink.Kept, changing = id in linkChanging)) {
+            linkDrops.remove(id)
+            return
+        }
+        when (val drop = linkDrops[id]) {
+            null -> Unit
+            is LinkDrop.Failed -> if (!GroupRules.linkDropRetryDue(drop.atMs, elapsedMs())) return
+            LinkDrop.Sent, LinkDrop.Gone -> return
+        }
+        linkDrops[id] = LinkDrop.Sent
+        // Only a reply that never comes back here reaches this callback (a crash; a stop has already forgotten it).
+        val unanswered = SecuredCallback<Unit> {
+            try {
+                post { if (linkDrops[id] === LinkDrop.Sent) linkDrops[id] = LinkDrop.Failed(elapsedMs()) }
+            } catch (e: RejectedExecutionException) {
+                // The engine thread has ended: nothing is left to retry.
+            }
+        }
+        sendNetAsync(Commands.deleteGroupLink(g.groupId), unanswered) { r ->
+            val gone = when {
+                isResult(r, "groupLinkDeleted") -> {
+                    SecuredLog.i(Ev.GROUP_ACTION, "link_dropped_join_password")
+                    true
+                }
+                r is CoreReply.Error && r.error.detail == "groupLinkNotFound" -> true
+                else -> {
+                    SecuredLog.w(Ev.GROUP_ACTION, "link_drop_failed")
+                    false
+                }
+            }
+            if (linkDrops[id] === LinkDrop.Sent) {
+                linkDrops[id] = if (gone) LinkDrop.Gone else LinkDrop.Failed(elapsedMs())
+            }
         }
     }
 
@@ -1760,14 +2552,18 @@ internal class SimplexSecuredEngine internal constructor(
      * for our own group messages each member's delivery, named from a fresh `/_members` (rows of members the core no
      * longer lists are left out, as the official app does). Version texts are user content: never logged.
      */
-    override fun messageInfo(chatId: Long, messageId: Long, callback: SecuredCallback<MessageInfo>) = post(callback) {
-        if (!ensureRunning(callback)) return@post
+    override fun messageInfo(chatId: Long, messageId: Long, callback: SecuredCallback<MessageInfo>) =
+        readMessageInfo(chatId, messageId, startedRead(callback))
+
+    private fun readMessageInfo(chatId: Long, messageId: Long, callback: SecuredCallback<MessageInfo>) = post(callback) {
+        if (!gate(callback, Needs.STARTED)) return@post
+        if (readLocked(chatId, callback)) return@post
         val ref = refOf(chatId) ?: return@post err(callback, ErrorMapper.chatGone())
         val info = when (val r = send(Commands.itemInfo(ref, messageId))) {
             is CoreReply.Result ->
                 if (r.type == "chatItemInfo") CoreJson.parseMessageInfo(r.body) ?: return@post err(callback, ErrorMapper.engine("item_info"))
                 else return@post err(callback, unexpected(r))
-            is CoreReply.Error -> return@post err(callback, ErrorMapper.fromCore(r.error, Op.LOAD))
+            is CoreReply.Error -> return@post err(callback, coreError(r.error, Op.LOAD))
             CoreReply.Invalid -> return@post err(callback, ErrorMapper.engine("invalid_reply"))
         }
         // As the chat shows it: our own earlier messages in a rejoin's history, a group message that had no recipients.
@@ -1790,7 +2586,7 @@ internal class SimplexSecuredEngine internal constructor(
                 if (r.type == "groupMembers") return CoreJson.parseMembers(r.body)
                 err(callback, unexpected(r))
             }
-            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.LOAD))
+            is CoreReply.Error -> err(callback, coreError(r.error, Op.LOAD))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
         return null
@@ -2317,6 +3113,8 @@ internal class SimplexSecuredEngine internal constructor(
      * urgent request count when the export ran; a newer request keeps the next upload owed.
      */
     private fun uploadOnWorker(ex: Exported, manual: Boolean, callback: SecuredCallback<Unit>?, seq: Long) {
+        // For the erase note ([OwedEraseSender.release]): a wipe that comes during this upload keeps what it noted.
+        val began = WipeLatch.generation
         val client = backupClient
         var unreadable = false
         val secrets = try {
@@ -2348,6 +3146,8 @@ internal class SimplexSecuredEngine internal constructor(
             }
             backupStore.noteSeen(secrets.id, counter)
             if (!backupStore.setServerTag(secrets.id, tag)) SecuredLog.w(Ev.BACKUP_IO_FAILED, "tag")
+            // The server copy under this id is this profile's again: an earlier erase no longer owes its deletion.
+            owedErase.release(secrets.id, began)
             // One block with requestUrgentBackup's: a request between reading the count and writing the flag would
             // otherwise be lost (R6.4). Lock order backupLock -> store, as in scheduleAuto.
             synchronized(backupLock) {
@@ -2591,6 +3391,34 @@ internal class SimplexSecuredEngine internal constructor(
         return if (left) OldCopies.LEFT_FOR_NOW else OldCopies.NONE_LEFT
     }
 
+    /**
+     * Any thread: [owedErase] sends what an erase with EVERYTHING still owes on our server, on its sender's thread
+     * ([OwedEraseSender.send]). Nothing without a backup address. Never throws.
+     */
+    private fun sendOwedErase() {
+        if (backupClient == null) return
+        try {
+            owedErase.send()
+        } catch (t: Throwable) {
+            SecuredLog.crash(Ev.BACKUP_FAILED, t)
+        }
+    }
+
+    /**
+     * The profile of backup [id] is on this phone again (a restore committed), so an erase no longer owes its server
+     * copy ([OwedEraseSender.release]). [since]: [WipeLatch.generation] when the restore began. On the caller's thread
+     * (one small note write): the sender may run on a thread of its own (F9), and the release must come before the send
+     * that RUNNING queues. Never throws.
+     */
+    private fun releaseOwedErase(id: String, since: Long) {
+        if (backupClient == null) return
+        try {
+            owedErase.release(id, since)
+        } catch (t: Throwable) {
+            SecuredLog.crash(Ev.BACKUP_IO_FAILED, t)
+        }
+    }
+
     /** Backup thread: best effort for an old copy that couldn't be queued; only if it is still this phone's (R6.3). */
     private fun deleteOldCopyOnWorker(id: String, tag: String?) {
         val client = backupClient ?: return
@@ -2648,6 +3476,8 @@ internal class SimplexSecuredEngine internal constructor(
 
     /** Backup thread: checks, download and decryption; the database work then runs on the engine thread. */
     private fun restoreOnWorker(words: List<String>, callback: SecuredCallback<Unit>) {
+        // First: no words are read and nothing is fetched while a wipe is owed. Asked again on the engine thread.
+        wipeOwedRefusal()?.let { return err(callback, it) }
         val client = backupClient ?: return err(callback, ErrorMapper.notAllowed(ErrorMapper.BACKUP_NOT_CONFIGURED))
         when (state) {
             EngineState.NEEDS_PROFILE -> Unit
@@ -2695,7 +3525,11 @@ internal class SimplexSecuredEngine internal constructor(
      *  6. lock the network until our servers are verified, and start like any other start ([configureAndRun]).
      */
     private fun restoreOnEngine(payload: Envelope.Payload, etag: String?, secrets: BackupSecrets, entropy: ByteArray, callback: SecuredCallback<Unit>) {
+        // For the erase note ([releaseOwedErase]): a wipe that comes during this restore keeps what it noted.
+        val restoreGeneration = WipeLatch.generation
         try {
+            // A wipe that began during the fetch: nothing is imported over its marker.
+            wipeOwedRefusal()?.let { return err(callback, it) }
             when (state) {
                 EngineState.NEEDS_PROFILE -> Unit
                 EngineState.RUNNING -> return err(callback, ErrorMapper.notAllowed(ErrorMapper.PROFILE_EXISTS))
@@ -2763,6 +3597,9 @@ internal class SimplexSecuredEngine internal constructor(
                 }
                 SecuredLog.i(Ev.RESTORE_DONE, "contacts", contacts.size)
                 SecuredLog.i(Ev.RESTORE_DONE, "groups", groupKeys.size)
+                // The profile is back under this id: an earlier erase no longer owes its server copy. Released here,
+                // before RUNNING's send ([afterRunning]), which then skips it.
+                releaseOwedErase(secrets.id, restoreGeneration)
                 configureAndRun(user)
             } catch (f: StartFailure) {
                 failClosed(f)
@@ -2853,8 +3690,7 @@ internal class SimplexSecuredEngine internal constructor(
             wipePartialRestore()
             openDatabase()
             startReceiver()
-            currentProfile = null
-            setState(EngineState.NEEDS_PROFILE)
+            noProfile()
         } catch (f: StartFailure) {
             failClosed(f)
         } catch (t: Throwable) {
@@ -3325,7 +4161,7 @@ internal class SimplexSecuredEngine internal constructor(
                 "chatItemNotChanged" -> ok(callback, Unit)
                 else -> err(callback, unexpected(r))
             }
-            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.EDIT))
+            is CoreReply.Error -> err(callback, coreError(r.error, Op.EDIT))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
     }
@@ -3340,7 +4176,7 @@ internal class SimplexSecuredEngine internal constructor(
                 ok(callback, Unit)
                 applyDeletions(CoreJson.parseDeletions(r.body))
             }
-            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.DELETE))
+            is CoreReply.Error -> err(callback, coreError(r.error, Op.DELETE))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
     }
@@ -3365,7 +4201,7 @@ internal class SimplexSecuredEngine internal constructor(
                 // Adding twice or removing an absent reaction: already the wanted state.
                 "reactionAlreadyAdded", "reactionAlreadyRemoved" -> ok(callback, Unit)
                 "tooManyReactions" -> refuse(callback, "react_limit", "You can add up to ${InputRules.MAX_OWN_REACTIONS} reactions to a message.")
-                else -> err(callback, ErrorMapper.fromCore(r.error, Op.REACT))
+                else -> err(callback, coreError(r.error, Op.REACT))
             }
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
@@ -3399,7 +4235,7 @@ internal class SimplexSecuredEngine internal constructor(
                 applyNewItems(items)
                 main.post { for (m in copies) SafeDelivery.each(listeners) { it.onMessageReceived(m) } }
             }
-            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.FORWARD))
+            is CoreReply.Error -> err(callback, coreError(r.error, Op.FORWARD))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
     }
@@ -3425,7 +4261,7 @@ internal class SimplexSecuredEngine internal constructor(
                 if (r.type == "apiChat") CoreJson.groupInfoOfChat(r.body)?.let { return it }
                 err(callback, unexpected(r))
             }
-            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.CHAT))
+            is CoreReply.Error -> err(callback, coreError(r.error, Op.CHAT))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
         return null
@@ -3479,14 +4315,14 @@ internal class SimplexSecuredEngine internal constructor(
         if (own.isNotEmpty()) {
             when (val r = send(Commands.deleteItems(ref, own, Commands.DeleteMode.BROADCAST))) {
                 is CoreReply.Result -> if (r.type == "chatItemsDeleted") deletions.addAll(CoreJson.parseDeletions(r.body)) else failure = unexpected(r)
-                is CoreReply.Error -> failure = ErrorMapper.fromCore(r.error, Op.DELETE)
+                is CoreReply.Error -> failure = coreError(r.error, Op.DELETE)
                 CoreReply.Invalid -> failure = ErrorMapper.engine("invalid_reply")
             }
         }
         if (others.isNotEmpty() && failure == null) {
             when (val r = send(Commands.deleteMemberItems(groupId, others))) {
                 is CoreReply.Result -> if (r.type == "chatItemsDeleted") deletions.addAll(CoreJson.parseDeletions(r.body)) else failure = unexpected(r)
-                is CoreReply.Error -> failure = ErrorMapper.fromCore(r.error, Op.DELETE)
+                is CoreReply.Error -> failure = coreError(r.error, Op.DELETE)
                 CoreReply.Invalid -> failure = ErrorMapper.engine("invalid_reply")
             }
         }
@@ -3510,7 +4346,7 @@ internal class SimplexSecuredEngine internal constructor(
         if (stillMember && !everyone) {
             when (val r = send(Commands.leaveGroup(g.groupId))) {
                 is CoreReply.Result -> if (r.type != "leftMemberUser") return err(callback, unexpected(r))
-                is CoreReply.Error -> return err(callback, ErrorMapper.fromCore(r.error, Op.CHAT))
+                is CoreReply.Error -> return err(callback, coreError(r.error, Op.CHAT))
                 CoreReply.Invalid -> return err(callback, ErrorMapper.engine("invalid_reply"))
             }
             SecuredLog.i(Ev.GROUP_ACTION, "leave")
@@ -3531,12 +4367,13 @@ internal class SimplexSecuredEngine internal constructor(
                 SecuredLog.i(Ev.GROUP_ACTION, tag)
                 ok(callback, Unit)
                 media.onChatRemoved(chatId)
+                forgetJoinLinkSoon(chatId)
                 refreshChats(notify = true)
             }
             is CoreReply.Error -> {
                 // After a leave the chat stays as "left": show that, then report.
                 refreshChats(notify = true)
-                err(callback, ErrorMapper.fromCore(r.error, Op.CHAT))
+                err(callback, coreError(r.error, Op.CHAT))
             }
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
@@ -3562,7 +4399,7 @@ internal class SimplexSecuredEngine internal constructor(
                 done()
                 refreshChats(notify = true)
             }
-            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.CHAT))
+            is CoreReply.Error -> err(callback, coreError(r.error, Op.CHAT))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
     }
@@ -3574,7 +4411,7 @@ internal class SimplexSecuredEngine internal constructor(
                 if (r.type == "apiChat") CoreJson.contactOfChat(r.body)?.let { return it }
                 err(callback, unexpected(r))
             }
-            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.CHAT))
+            is CoreReply.Error -> err(callback, coreError(r.error, Op.CHAT))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
         return null
@@ -3599,7 +4436,7 @@ internal class SimplexSecuredEngine internal constructor(
                 localView(CoreJson.parseChatItemsOfChat(r.body)).firstOrNull { it.itemId == itemId && (anyItem || it.isMessage) }?.let { return it }
                 err(callback, ErrorMapper.messageGone())
             }
-            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.LOAD))
+            is CoreReply.Error -> err(callback, coreError(r.error, Op.LOAD))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
         return null
@@ -3628,7 +4465,7 @@ internal class SimplexSecuredEngine internal constructor(
                 ok(callback, MessageMapper.toMessage(item))
                 applyNewItems(listOf(item))
             }
-            is CoreReply.Error -> err(callback, ErrorMapper.fromCore(r.error, Op.SEND))
+            is CoreReply.Error -> err(callback, coreError(r.error, Op.SEND))
             CoreReply.Invalid -> err(callback, ErrorMapper.engine("invalid_reply"))
         }
     }
@@ -3666,16 +4503,22 @@ internal class SimplexSecuredEngine internal constructor(
      */
     override fun deleteSecured(linkMayStay: Boolean, callback: SecuredCallback<Unit>) = onWorker(callback) {
         SecuredLog.w(Ev.RESET, if (linkMayStay) "delete_profile_link_may_stay" else "delete_profile")
+        // Locked (G3): no relay can be asked, so what the phone holds settles step 1 ([PlanLock.lockedLinkStep]).
+        val locked = onEngineThread(LINK_STEP_TIMEOUT_MS) { lockedLinkStep() }
+        if (locked == MyLinkRemoval.NOT_CONFIRMED && !linkMayStay) {
+            SecuredLog.w(Ev.RESET, "delete_profile_locked")
+            return@onWorker err(callback, ErrorMapper.deleteLocked())
+        }
         SecuredDelete(object : SecuredDelete.Steps {
-            override fun removeMyLink() = removeMyLinkForDelete()
+            override fun removeMyLink() = locked ?: removeMyLinkForDelete()
             override fun backupOn() = backupState().enabled
             override fun removeServerCopy() = this@SimplexSecuredEngine.removeServerCopy(queueFailure = false)
             override fun turnOffBackup(stayed: SecuredError?) = turnOffBackupHere(stayed)
             override fun removeOldCopies() = retryPendingDeletes()
             override fun reset(done: (SecuredError?) -> Unit) = resetSecured { r -> done((r as? SecuredResult.Err)?.error) }
         }).run(linkMayStay) { error ->
-            // A finished Delete can still carry a note on what stayed on the server; the state tells it from a stop.
-            val wiped = state == EngineState.NEEDS_PROFILE
+            // A finished Delete can still carry a note on what stayed on the server; no profile tells it from a stop.
+            val wiped = currentProfile == null && (state == EngineState.NEEDS_PROFILE || state == EngineState.NEEDS_PLAN)
             SecuredLog.w(Ev.RESET, when {
                 error == null -> "delete_profile_done"
                 wiped -> "delete_profile_done_with_note"
@@ -3716,6 +4559,13 @@ internal class SimplexSecuredEngine internal constructor(
         override fun queueDeleted(timeoutMs: Long) = events.poll(timeoutMs, TimeUnit.MILLISECONDS) != null
     }
 
+    /** Engine thread: null unless locked; then the link step from what this phone holds ([PlanLock.lockedLinkStep]). */
+    private fun lockedLinkStep(): MyLinkRemoval? {
+        if (state != EngineState.NEEDS_PLAN) return null
+        val hasProfile = currentProfile != null
+        return PlanLock.lockedLinkStep(hasProfile, if (hasProfile) storedLink() else StoredLink.None, pendingLinkDelete.read())
+    }
+
     /** Engine thread: the engine as [DeleteLinkStep] sees it. NEEDS_PROFILE is the only state known to hold no profile. */
     private fun linkStepEngine(): DeleteLinkStep.Engine = when {
         state == EngineState.RUNNING && ctrl != 0L -> DeleteLinkStep.Engine.RUNNING
@@ -3726,10 +4576,11 @@ internal class SimplexSecuredEngine internal constructor(
     /**
      * Engine thread: the personal link as stored, for [DeleteLinkStep] and [myName]. `/_show_address` is a local read that
      * never waits behind a network call, and it takes the link whatever its host or settings (a link [myLink] wouldn't
-     * show must still go). None while the engine isn't running: callers check the state first.
+     * show must still go). Also while locked (it needs no started chat, [Needs.LOCAL]). None in any other state: callers
+     * check the state first.
      */
     private fun storedLink(): StoredLink =
-        if (state != EngineState.RUNNING || ctrl == 0L) StoredLink.None
+        if (EngineGate.refusal(state, ctrl != 0L, Needs.LOCAL) != null) StoredLink.None
         else when (val r = send(Commands.showMyAddress(userId), expected = NO_ADDRESS)) {
             is CoreReply.Result ->
                 if (r.type == "userContactLink") AddressJson.shown(r.body).let { StoredLink.Present(it?.shortLink, it?.fullLink) }
@@ -3762,7 +4613,10 @@ internal class SimplexSecuredEngine internal constructor(
     private fun relayAnswers(callback: SecuredCallback<Unit>) = post(callback) {
         if (!ensureRunning(callback)) return@post
         val uid = userId
-        onNetThread(config.smpServers.map { Commands.testServer(uid, it) }, retry = false, callback) { replies ->
+        // `/_server test` makes a queue, so it needs the relay's password: the plan's, asked now (G3), never kept.
+        val relays = access.grant()?.let { RelayAddresses.effective(config, it) }
+            ?: return@post err(callback, ErrorMapper.engine("relay_test"))
+        onNetThread(relays.smp.map { Commands.testServer(uid, it) }, retry = false, callback) { replies ->
             val ok = replies.isNotEmpty() && replies.all {
                 it is CoreReply.Result && it.type == "serverTestResult" && !it.body.has("testFailure")
             }
@@ -3798,23 +4652,16 @@ internal class SimplexSecuredEngine internal constructor(
 
     private fun resetSteps(callback: SecuredCallback<Unit>) = object : SecuredReset.Steps {
         override fun begin(): Boolean {
-            if (resetting) {
+            if (clearing != Clearing.NONE) {
                 refuse(callback, "reset_running", ErrorMapper.RESET_RUNNING)
                 return false
             }
-            resetting = true
+            clearing = Clearing.RESET
             SecuredLog.w(Ev.RESET, "start")
             return true
         }
 
-        override fun stopEngine() {
-            cancelAutoTimer()
-            // Receiver and chat stopped, media generation bumped, the store closed inside CtrlGate.close, caches cleared.
-            stopOnEngine()
-            setState(EngineState.STARTING)
-            currentProfile = null
-            lastFailure = null
-        }
+        override fun stopEngine() = stopForClearing()
 
         override fun wipePhrase() {
             if (!vault.deleteAll()) SecuredLog.w(Ev.RESET, "phrase")
@@ -3829,15 +4676,7 @@ internal class SimplexSecuredEngine internal constructor(
 
         override fun wipeFiles(): Boolean {
             // In-memory state first; the empty files these write are then deleted with the folder.
-            media.onStoreReplaced()
-            archive.retainIf { false }
-            linkJoins.retainIf { false }
-            foreignStore.retainIf { false }
-            foreignUnsaved.clear()
-            pendingCache = null
-            repairSinceCache = Long.MAX_VALUE
-            lastAutoSync.clear()
-            syncRechecks.clear()
+            dropStoreMemory()
             val files = SecuredReset.deleteTree(dataDir)
             // The background flag lived in that folder: its in-memory copy goes too (H11).
             BackgroundState.forget()
@@ -3849,20 +4688,10 @@ internal class SimplexSecuredEngine internal constructor(
             return files && key
         }
 
-        override fun reopen(): SecuredError? = try {
-            loadNative()
-            openDatabase()
-            startReceiver()
-            currentProfile = null
-            setState(EngineState.NEEDS_PROFILE)
-            null
-        } catch (f: StartFailure) {
-            SecuredLog.e(Ev.RESET, "reopen_" + f.logTag)
-            f.error
-        }
+        override fun reopen(): SecuredError? = reopenStore()
 
         override fun end(error: SecuredError?) {
-            resetting = false
+            clearing = Clearing.NONE
             if (error == null) {
                 SecuredLog.w(Ev.RESET, "done")
                 ok(callback, Unit)
@@ -3870,6 +4699,191 @@ internal class SimplexSecuredEngine internal constructor(
                 failClosed(StartFailure(error, "reset"))
                 err(callback, error)
             }
+            // A wipe that came meanwhile quiesces now.
+            val waiting = ArrayList(afterReset)
+            afterReset.clear()
+            for (quiesce in waiting) quiesce()
+        }
+    }
+
+    /** Engine thread, the reset's and the wipe's stop: the store closed, STARTING until they reopen it. */
+    private fun stopForClearing() {
+        cancelAutoTimer()
+        // Receiver and chat stopped, media generation bumped, the store closed inside CtrlGate.close, caches cleared.
+        stopOnEngine()
+        setState(EngineState.STARTING)
+        currentProfile = null
+        lastFailure = null
+    }
+
+    /** Engine thread, the reset's and the wipe's: what is held in memory of the store's files goes. */
+    private fun dropStoreMemory() {
+        media.onStoreReplaced()
+        archive.retainIf { false }
+        linkJoins.retainIf { false }
+        foreignStore.retainIf { false }
+        foreignUnsaved.clear()
+        pendingCache = null
+        repairSinceCache = Long.MAX_VALUE
+        lastAutoSync.clear()
+        syncRechecks.clear()
+        damagedLogged.clear()
+    }
+
+    /** Engine thread, the reset's and the wipe's reopen: a fresh, empty store, then NEEDS_PROFILE (or locked). Null, or why not. */
+    private fun reopenStore(): SecuredError? = try {
+        loadNative()
+        openDatabase()
+        startReceiver()
+        noProfile()
+        null
+    } catch (f: StartFailure) {
+        SecuredLog.e(Ev.RESET, "reopen_" + f.logTag)
+        f.error
+    }
+
+    // ---- "Erase Secured on this phone": this engine's part ([app.encrogram.core.wipe.WipeMachine]) -------------------
+
+    /**
+     * This engine's part in a wipe ([app.encrogram.core.api.SecuredWipe]; registered by `SecuredEngines.create`):
+     * - [WipePart.quiesce] is "Reset Secured" up to its memory step ([SecuredReset.Scope.QUIESCE]): the engine stopped,
+     *   then behind the phrase and backup threads (a "store 12 words" or an upload in flight finishes first), then what is
+     *   held of the store's files dropped and the Secured notification cleared. The stop first tells the background
+     *   service a wipe began, so it stops itself at the STARTING it hears ([app.encrogram.core.background.SecuredService]). Nothing is
+     *   deleted here: the keys are already gone and the wipe deletes the files.
+     * - [WipePart.reopen] is the reset's reopen and end ([reopenEmpty]): a fresh, empty store, NEEDS_PROFILE (NEEDS_PLAN
+     *   without a grant), or FAILED with why.
+     * From the quiesce until the reopen the state stays STARTING ([clearing]): commands, [stop], a start, "Reset Secured"
+     * and a restore are refused or ignored, as during a reset.
+     * - [WipePart.AfterWipe.afterWipe]: what an erase with EVERYTHING noted is sent to our server ([sendOwedErase]), in
+     *   whatever state the reopen left (NEEDS_PROFILE, NEEDS_PLAN or FAILED). After a THIS_PHONE wipe it sends what an
+     *   earlier erase still owes, if anything.
+     */
+    internal val wipePart: WipePart = object : WipePart, WipePart.AfterWipe {
+        override val name = "engine"
+        override fun afterWipe() = sendOwedErase()
+        override fun quiesce(done: () -> Unit) {
+            // Queued before the new chain's begin, so only reopens asked before this quiesce are dropped.
+            try {
+                post { answerStaleReopens() }
+            } catch (e: RejectedExecutionException) {
+                // The engine thread has ended: no reopen is waiting on it.
+            }
+            quiesceForWipe(done)
+        }
+        override fun reopen(done: (SecuredError?) -> Unit) = reopenAfterWipe(done)
+    }
+
+    /**
+     * Engine thread, at each quiesce the wipe machine asks for (not at a quiesce a reset held back, [afterReset]): a reopen
+     * still waiting ([reopensWhenQuiet]) belongs to an earlier pass whose wait ran out. Left there, the end of a slow chain
+     * would reopen the store under this pass, whose files are about to be deleted; so it is answered now, with an error
+     * (it reopened nothing), and dropped. This pass's own reopen comes after this quiesce.
+     */
+    private fun answerStaleReopens() {
+        if (reopensWhenQuiet.isEmpty()) return
+        val stale = ArrayList(reopensWhenQuiet)
+        reopensWhenQuiet.clear()
+        SecuredLog.w(Ev.RESET, "wipe_reopen_superseded")
+        for (reopen in stale) reopen(ErrorMapper.engine("wipe_reopen"))
+    }
+
+    /** Any thread. [done] is called exactly once: at the chain's end, or at once when nothing is left to stop. */
+    private fun quiesceForWipe(done: () -> Unit) {
+        val answered = AtomicBoolean(false)
+        val once = { if (answered.compareAndSet(false, true)) done() }
+        try {
+            SecuredReset(::post, { hop(phraseExecutor, it) }, { hop(worker, it) }, wipeSteps(once), SecuredReset.Scope.QUIESCE).run()
+        } catch (e: RejectedExecutionException) {
+            // The engine thread has ended: nothing of this engine touches the disk any more.
+            once()
+        }
+    }
+
+    private fun wipeSteps(done: () -> Unit) = object : SecuredReset.Steps {
+        override fun begin(): Boolean {
+            when (clearing) {
+                Clearing.NONE -> {
+                    clearing = Clearing.WIPE_QUIESCING
+                    SecuredLog.w(Ev.RESET, "wipe_quiesce")
+                    return true
+                }
+                Clearing.RESET -> afterReset.add { quiesceForWipe(done) }
+                Clearing.WIPE_QUIESCING -> whenQuiet.add(done)
+                Clearing.WIPE_QUIET -> done()
+            }
+            return false
+        }
+
+        override fun stopEngine() {
+            // Before the state changes, so the background service stops at that state call ([SecuredService.stopsForWipe]).
+            SecuredBackground.wipeStarted()
+            stopForClearing()
+        }
+
+        // A barrier only: a "show / store 12 words" in flight finishes first. The keys are gone; the wipe deletes the files.
+        override fun wipePhrase() = Unit
+
+        override fun wipeBackup() {
+            cancelAutoTimer()
+            publishBackupState { BackupState() }
+        }
+
+        override fun dropMemory() {
+            dropStoreMemory()
+            SecuredNotifier.clearAll(appContext)
+        }
+
+        // Never called in Scope.QUIESCE: the wipe deletes the files, and [reopenAfterWipe] reopens.
+        override fun wipeFiles(): Boolean = false
+
+        override fun reopen(): SecuredError? = null
+
+        override fun end(error: SecuredError?) {
+            clearing = Clearing.WIPE_QUIET
+            SecuredLog.w(Ev.RESET, if (error == null) "wipe_quiet" else "wipe_quiet_stop_failed")
+            done()
+            val waiting = ArrayList(whenQuiet)
+            whenQuiet.clear()
+            for (other in waiting) other()
+            if (reopensWhenQuiet.isEmpty()) return
+            val reopens = ArrayList(reopensWhenQuiet)
+            reopensWhenQuiet.clear()
+            reopenEmpty { e -> for (r in reopens) r(e) }
+        }
+    }
+
+    /** Any thread: [done] once the store is back, or at once when this engine wasn't stopped for a wipe. */
+    private fun reopenAfterWipe(done: (SecuredError?) -> Unit) {
+        try {
+            post {
+                when (clearing) {
+                    Clearing.WIPE_QUIET -> reopenEmpty(done)
+                    // The quiesce outlasted the wipe's wait (an upload in flight): this reopen follows its end.
+                    Clearing.WIPE_QUIESCING -> reopensWhenQuiet.add(done)
+                    Clearing.RESET -> if (afterReset.isEmpty()) done(null) else reopensWhenQuiet.add(done)
+                    Clearing.NONE -> done(null)
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            done(ErrorMapper.engine("wipe_reopen"))
+        }
+    }
+
+    /** Engine thread: the reset's reopen and end for a wipe. The folder is gone, so what this process held of it goes too. */
+    private fun reopenEmpty(done: (SecuredError?) -> Unit) {
+        var error: SecuredError? = ErrorMapper.engine("wipe_reopen")
+        try {
+            BackgroundState.forget()
+            backupStore.forget()
+            error = reopenStore()
+        } catch (t: Throwable) {
+            SecuredLog.crash(Ev.RESET, t)
+        } finally {
+            clearing = Clearing.NONE
+            val e = error
+            if (e == null) SecuredLog.w(Ev.RESET, "wipe_reopened") else failClosed(StartFailure(e, "wipe"))
+            done(e)
         }
     }
 
@@ -3999,14 +5013,23 @@ internal class SimplexSecuredEngine internal constructor(
     // Start, profile, stop
     // =============================================================================================================
 
+    /**
+     * The one start path: a first start, a start after a stop or failure, and an unlock ([PlanLock.Action.UNLOCK]) all
+     * come here. Where it ends ([afterOpen]): NEEDS_PLAN, NEEDS_PROFILE, RUNNING or FAILED.
+     */
     private fun startOnEngine() {
+        listenToAccess()
+        // A reset or a wipe reopens the store by itself at its end ([clearing]).
+        if (clearing != Clearing.NONE) return
         when (state) {
             EngineState.STARTING, EngineState.RUNNING, EngineState.NEEDS_PROFILE -> return
+            // Locked: going on needs a grant (asked here too: its listener may not have fired yet).
+            EngineState.NEEDS_PLAN -> if (access.grant() == null) return
             EngineState.NOT_STARTED, EngineState.FAILED -> Unit
         }
         setState(EngineState.STARTING)
         try {
-            ServerConfigPlanner.configProblem(config)?.let {
+            ServerConfigPlanner.configProblem(config, access.fromPlan())?.let {
                 throw StartFailure(SecuredError(SecuredError.Kind.ENGINE, "Secured's servers aren't set up correctly in this build ($it)."), it)
             }
             loadNative()
@@ -4016,13 +5039,7 @@ internal class SimplexSecuredEngine internal constructor(
                 openDatabase()
             }
             startReceiver()
-            val user = activeUser()
-            if (user == null) {
-                currentProfile = null
-                setState(EngineState.NEEDS_PROFILE)
-                return
-            }
-            configureAndRun(user)
+            afterOpen(activeUser())
         } catch (f: StartFailure) {
             failClosed(f)
         } catch (t: Throwable) {
@@ -4031,12 +5048,41 @@ internal class SimplexSecuredEngine internal constructor(
         }
     }
 
+    /**
+     * Null, or why no profile may be made or restored now: the installed wipe isn't IDLE ([WipeState]). Its marker is
+     * still on disk, so the next start would erase whatever is made over it.
+     *
+     * | Wipe | Answer |
+     * |---|---|
+     * | IDLE | null: go on |
+     * | RUNNING, or a probe that throws | the engine's "not running yet" ([ErrorMapper.notRunning] of STARTING). A wipe after a duress code may still run when the first-run page shows: nothing on screen may mention erasing |
+     * | UNFINISHED | STORAGE [WipeMachine.INCOMPLETE] (the screens show their own page in that state; this is the backstop) |
+     */
+    private fun wipeOwedRefusal(): SecuredError? {
+        val wipe = try {
+            wipeState()
+        } catch (t: Throwable) {
+            SecuredLog.crash(Ev.ACTION_REFUSED, t)
+            WipeState.RUNNING
+        }
+        if (wipe == WipeState.IDLE) return null
+        SecuredLog.i(Ev.ACTION_REFUSED, "wipe_owed")
+        return when (wipe) {
+            WipeState.UNFINISHED -> SecuredError(SecuredError.Kind.STORAGE, WipeMachine.INCOMPLETE)
+            WipeState.IDLE, WipeState.RUNNING -> ErrorMapper.notRunning(EngineState.STARTING)
+        }
+    }
+
     private fun createProfileOnEngine(name: String, callback: SecuredCallback<SecuredProfile>) {
+        // Before anything else: while a wipe is owed nothing of a new profile is written.
+        wipeOwedRefusal()?.let { return err(callback, it) }
         when (state) {
             EngineState.NEEDS_PROFILE -> Unit
             EngineState.RUNNING -> return err(callback, SecuredError(SecuredError.Kind.ENGINE, "A Secured profile already exists."))
             else -> return err(callback, ErrorMapper.notRunning(state))
         }
+        // The plan ended a moment ago (its listener is queued behind this): a new profile waits for the next code.
+        if (access.grant() == null) return err(callback, ErrorMapper.needsPlan())
         val displayName = validName(name) ?: return err(callback, nameError(name))
         // A restore marker that couldn't be cleared would wipe this new profile at the next start.
         if (!clearRestoreMarker()) {
@@ -4053,7 +5099,7 @@ internal class SimplexSecuredEngine internal constructor(
         val user = if (r is CoreReply.Result && r.type == "activeUser") CoreJson.parseUser(r.body.optJSONObject("user")) else null
         if (user == null) {
             setState(EngineState.NEEDS_PROFILE)
-            return err(callback, if (r is CoreReply.Error) ErrorMapper.fromCore(r.error, Op.PROFILE) else ErrorMapper.engine("create_user"))
+            return err(callback, if (r is CoreReply.Error) coreError(r.error, Op.PROFILE) else ErrorMapper.engine("create_user"))
         }
         try {
             configureAndRun(user)
@@ -4192,6 +5238,7 @@ internal class SimplexSecuredEngine internal constructor(
         memberIdCache.clear()
         joinAcceptedAt.clear()
         joinHistorySwept.clear()
+        linkDrops.clear()
         // What a crash left in media prep/, view/ and link/ goes while the gate is still closed; then file calls may run.
         media.onStoreOpened()
         ctrlGate.reopen()
@@ -4223,7 +5270,7 @@ internal class SimplexSecuredEngine internal constructor(
             }
         is CoreReply.Error ->
             if (r.error.detail in NO_USER_YET) null
-            else throw StartFailure(ErrorMapper.fromCore(r.error, Op.START), r.error.tag)
+            else throw StartFailure(coreError(r.error, Op.START), r.error.tag)
         CoreReply.Invalid -> throw configFailure("active_user", r)
     }
 
@@ -4233,6 +5280,10 @@ internal class SimplexSecuredEngine internal constructor(
      * throws [StartFailure]; on a first run the unreachable SOCKS proxy stays in place.
      */
     private fun configureAndRun(user: CoreUser) {
+        // G3: asked now, never kept. No grant: locked, the chat never starts. Its passwords live in [relays] for this call.
+        val grant = access.grant() ?: return enterLocked(user)
+        val relays = RelayAddresses.effective(config, grant)
+            ?: throw StartFailure(ErrorMapper.planAccessInvalid(), "relay_password")
         userId = user.userId
         currentProfile = SecuredProfile(user.displayName, user.avatar)
         // First run (or a first run that never finished): the stored servers may still be the core's random
@@ -4262,13 +5313,8 @@ internal class SimplexSecuredEngine internal constructor(
             chatStarted = true
             expectResult(send(Commands.START_CHAT), "start", "chatStarted", "chatRunning")
 
-            // 4. Exactly our SMP and XFTP servers, then read them back the way the engine will use them.
-            val current = expectResult(send(Commands.getUserServers(userId)), "servers_get", "userServers")
-            val update = ServerConfigPlanner.customServersUpdate(current.body, config)
-            expectResult(send(Commands.setUserServers(userId, update)), "servers_set", "cmdOk")
-            val stored = expectResult(send(Commands.getUserServers(userId)), "servers_read", "userServers")
-            ServerConfigPlanner.verifyUserServers(stored.body, config)?.let { problem -> throw configFailure(problem, null) }
-            SecuredLog.i(Ev.CONFIG_OK)
+            // 4. Exactly our SMP and XFTP servers (with the plan's passwords), read back the way the engine will use them.
+            applyServers(relays)
 
             // 5. Local only: drop the preset contact card and load the chat list.
             removePresetContactCards()
@@ -4291,8 +5337,27 @@ internal class SimplexSecuredEngine internal constructor(
             failSafe(relock = unlockSent)
             throw f
         }
+        // The plan ended while the servers were set: never RUNNING without a grant.
+        if (access.grant() == null) return enterLocked(user)
         setState(EngineState.RUNNING)
         afterRunning()
+    }
+
+    /**
+     * Step 4 of [configureAndRun], and [reapplyServers]: exactly [relays] in the custom group, read back and checked as
+     * the engine will use them; with a plan, also that its passwords reached the core. The payloads hold the passwords:
+     * sent to the core, never logged. Throws [StartFailure].
+     */
+    private fun applyServers(relays: RelayAddresses.Effective) {
+        val current = expectResult(send(Commands.getUserServers(userId)), "servers_get", "userServers")
+        val update = ServerConfigPlanner.customServersUpdate(current.body, relays.smp, relays.xftp)
+        expectResult(send(Commands.setUserServers(userId, update)), "servers_set", "cmdOk")
+        val stored = expectResult(send(Commands.getUserServers(userId)), "servers_read", "userServers")
+        ServerConfigPlanner.verifyUserServers(stored.body, relays.smp, relays.xftp)?.let { problem -> throw configFailure(problem, null) }
+        if (access.fromPlan() && !ServerConfigPlanner.passwordsApplied(stored.body, relays.smp, relays.xftp)) {
+            throw configFailure("servers_password", null)
+        }
+        SecuredLog.i(Ev.CONFIG_OK)
     }
 
     /** Backup timer (an upload owed after a restore starts here), queued server deletes, the repair of restored contacts, and media catch-up. Never throws. */
@@ -4303,6 +5368,13 @@ internal class SimplexSecuredEngine internal constructor(
             checkMyLinkOnStart()
         } catch (t: Throwable) {
             SecuredLog.crash(Ev.CHAT_ACTION, t)
+        }
+        // The start's list load ran before RUNNING: its groups get their link check now, a failed drop tried again too.
+        try {
+            linkDrops.values.removeAll { it is LinkDrop.Failed }
+            dropJoinLockedLinks()
+        } catch (t: Throwable) {
+            SecuredLog.crash(Ev.GROUP_ACTION, t)
         }
         // N-A9: with `yesUp` the core copies each database to `.bak` before it migrates (simplexmq Agent/Store/SQLite.hs:95-97).
         // A start that reached RUNNING proved the migrated store, and the copy would keep messages deleted or expired later.
@@ -4322,6 +5394,7 @@ internal class SimplexSecuredEngine internal constructor(
                     }
                 }
             }
+            sendOwedErase()
             checkAllPending()
         } catch (t: Throwable) {
             SecuredLog.crash(Ev.RESTORE_REPAIR, t)
@@ -4417,7 +5490,7 @@ internal class SimplexSecuredEngine internal constructor(
         }
         stopReceiver()
         stopChatQuietly()
-        retentionGen++
+        stopRunWork()
         media.onStop()
         ctrlGate.close {
             try {
@@ -4440,15 +5513,10 @@ internal class SimplexSecuredEngine internal constructor(
         ownHistorySwept.clear()
         joinHistorySwept.clear()
         joinAcceptedAt.clear()
-        relayChecks.clear()
-        relayCheckGen++
         foreignUnsaved.clear()
         memberIdCache.clear()
         previewCache.clear()
-        noRecipients.clear()
-        noRecipientGen++
-        refreshWindowOpen = false
-        refreshOwed = false
+        linkDrops.clear()
         noteFolderId = null
         publishChats()
         publishRequests(emptyList())
@@ -4469,6 +5537,239 @@ internal class SimplexSecuredEngine internal constructor(
         setState(EngineState.FAILED)
         val e = f.error
         tellListeners { it.onError(e) }
+    }
+
+    /** The timers and checks of a run, each generation bumped so one already queued does nothing ([stopOnEngine], [endRun]). */
+    private fun stopRunWork() {
+        retentionGen++
+        relayChecks.clear()
+        relayCheckGen++
+        noRecipients.clear()
+        noRecipientGen++
+        refreshWindowOpen = false
+        refreshOwed = false
+    }
+
+    // =============================================================================================================
+    // Plan lock (G3). Decided elsewhere, done here: the transitions by [PlanLock], which calls may run by [EngineGate],
+    // the limits by [PlanLimitRules], our addresses with the plan's passwords by [RelayAddresses]. Engine thread.
+    // =============================================================================================================
+
+    /** [access]'s listener is set (once, by the first start or reset). Engine thread. */
+    private var accessListening = false
+
+    private fun listenToAccess() {
+        if (accessListening) return
+        accessListening = true
+        access.setListener(Runnable {
+            try {
+                post { onAccessChanged() }
+            } catch (e: RejectedExecutionException) {
+                // The engine thread has ended: nothing is left to lock or unlock.
+            }
+        })
+    }
+
+    /** The grant may have changed (any thread called the listener): [PlanLock.onGrantChange] decides, this does it. */
+    private fun onAccessChanged() {
+        when (PlanLock.onGrantChange(state, access.grant() != null)) {
+            PlanLock.Action.NONE -> Unit
+            PlanLock.Action.UNLOCK -> startOnEngine()
+            PlanLock.Action.LOCK -> lockOnEngine()
+            PlanLock.Action.REAPPLY -> reapplyServers()
+        }
+    }
+
+    /**
+     * The start's last step, with the store open and the receiver running ([PlanLock.afterOpen]): locked without a
+     * grant, NEEDS_PROFILE without a profile, else our servers and RUNNING ([configureAndRun]). Throws [StartFailure].
+     */
+    private fun afterOpen(user: CoreUser?) {
+        val next = PlanLock.afterOpen(access.grant() != null, user != null)
+        // An unlock goes on from an open store, whose network watch the lock stopped.
+        if (next != PlanLock.Next.LOCKED && !watchingNetwork) watchNetwork()
+        when (next) {
+            PlanLock.Next.LOCKED -> enterLocked(user)
+            PlanLock.Next.NEEDS_PROFILE -> {
+                currentProfile = null
+                setState(EngineState.NEEDS_PROFILE)
+            }
+            PlanLock.Next.RUN -> configureAndRun(checkNotNull(user))
+        }
+    }
+
+    /** No profile on this phone (after a reset, or a restore that failed before its commit): NEEDS_PROFILE, or locked. */
+    private fun noProfile() {
+        listenToAccess()
+        currentProfile = null
+        if (access.grant() == null) becomeLocked() else setState(EngineState.NEEDS_PROFILE)
+    }
+
+    /**
+     * Locked on the way up (a start with no grant, or a grant gone before RUNNING): the chat stopped, the list read from
+     * the phone (`/_get chats` needs no started chat), nothing sent. [user] null: no profile yet.
+     */
+    private fun enterLocked(user: CoreUser?) {
+        stopChatForLock()
+        if (user != null) {
+            userId = user.userId
+            currentProfile = SecuredProfile(user.displayName, user.avatar)
+            refreshChats(notify = false)
+        } else {
+            currentProfile = null
+        }
+        becomeLocked()
+    }
+
+    /**
+     * The plan's own timer runs on the main thread's postDelayed, which doesn't count deep sleep, so a plan can end while
+     * the phone sleeps with nobody calling [access]'s listener, and a phone that mostly sleeps would keep receiving past
+     * the end. [RelayAccess.grant] is decided when it is asked (memory only), so each event, each reconnect and each
+     * call through the relay gate ([gateRefusal] with [Needs.RELAY]: a send, a connect, any change the core takes to a
+     * relay) asks it once and locks when it is gone. Only [PlanLock.onGrantChange]'s LOCK row is acted on here: REAPPLY
+     * asks the core, which must not happen per event or call (the listener still brings that). Engine thread; true when
+     * it locked.
+     */
+    private fun lockIfPlanEnded(): Boolean {
+        if (!access.fromPlan() || access.grant() != null) return false
+        if (PlanLock.onGrantChange(state, granted = false) != PlanLock.Action.LOCK) return false
+        lockOnEngine()
+        return true
+    }
+
+    /** RUNNING or NEEDS_PROFILE, the grant gone ([PlanLock.Action.LOCK]): the run's network work ends, the store stays open. */
+    private fun lockOnEngine() {
+        endRun()
+        stopChatForLock()
+        becomeLocked()
+    }
+
+    /**
+     * Everything of a run that can reach a relay ends: network commands in flight finish and none issued before runs
+     * again (A6), the backup timer, the run's checks, prepared files and transfers in hand ([MediaCoordinator.onStop]).
+     */
+    private fun endRun() {
+        endNetGeneration()
+        cancelAutoTimer()
+        stopRunWork()
+        media.onStop()
+    }
+
+    /**
+     * `/_stop`, after our servers are put back as the build writes them (no password), so the core keeps no relay
+     * password while locked. That needs a started chat; best effort: the next start replaces them anyway.
+     */
+    private fun stopChatForLock() {
+        if (chatStarted && access.fromPlan() && userId != 0L) {
+            try {
+                val current = send(Commands.getUserServers(userId))
+                val stripped = (current as? CoreReply.Result)?.takeIf { it.type == "userServers" }?.let {
+                    isResult(send(Commands.setUserServers(userId, ServerConfigPlanner.customServersUpdate(it.body, config))), "cmdOk")
+                } == true
+                if (!stripped) SecuredLog.w(Ev.CONFIG_STEP_FAILED, "servers_strip")
+            } catch (t: Throwable) {
+                SecuredLog.crash(Ev.CONFIG_STEP_FAILED, t)
+            }
+        }
+        stopChatQuietly()
+    }
+
+    /** NEEDS_PLAN: the phone's network isn't watched (no callbacks, no reconnect), and every screen reloads once. */
+    private fun becomeLocked() {
+        listenToAccess()
+        if (watchingNetwork) {
+            watchingNetwork = false
+            network.stop()
+        }
+        netInfo = null
+        reconnectGen++
+        setState(EngineState.NEEDS_PLAN)
+        notifyChatsChanged()
+    }
+
+    /**
+     * RUNNING, the grant changed: our servers are set again when its passwords differ from what the core holds (limits
+     * need nothing: each call reads them). Any failure fails closed, like a start's.
+     */
+    private fun reapplyServers() {
+        val grant = access.grant() ?: return lockOnEngine()
+        try {
+            val relays = RelayAddresses.effective(config, grant) ?: throw StartFailure(ErrorMapper.planAccessInvalid(), "relay_password")
+            val stored = expectResult(send(Commands.getUserServers(userId)), "servers_read", "userServers")
+            if (ServerConfigPlanner.passwordsApplied(stored.body, relays.smp, relays.xftp)) return
+            applyServers(relays)
+        } catch (t: Throwable) {
+            val f = t as? StartFailure ?: run {
+                SecuredLog.crash(Ev.START_FAILED, t)
+                StartFailure(ErrorMapper.engine("internal"), "internal")
+            }
+            endRun()
+            failSafe(relock = false)
+            failClosed(f)
+        }
+    }
+
+    /**
+     * Engine thread: refuses [callback] when the plan's limits don't allow this ([rule], one of [PlanLimitRules]) and
+     * logs [tag]; no grant (it just ended, its listener is queued) counts as locked. True when refused.
+     */
+    private fun <T> planRefused(callback: SecuredCallback<T>, tag: String, rule: (PlanLimits) -> SecuredError?): Boolean {
+        val refusal = planRefusal(rule) ?: return false
+        SecuredLog.i(Ev.ACTION_REFUSED, tag)
+        err(callback, refusal)
+        return true
+    }
+
+    /** Any thread: [rule] on the plan's limits now, or NEEDS_PLAN when there is no grant. Null: allowed. */
+    private fun planRefusal(rule: (PlanLimits) -> SecuredError?): SecuredError? {
+        val grant = access.grant() ?: return ErrorMapper.needsPlan()
+        return rule(grant.limits)
+    }
+
+    // ---- F10: the plan's relay passwords changed on our servers --------------------------------------------------
+    // Every core error the engine maps goes through [coreError], [myLinkError] or [requestError]: the same answers as
+    // [ErrorMapper], except a refusal for the relay's password while the passwords come from the plan ([accessRefused]).
+    // The new passwords come back through [access]'s listener: [onAccessChanged], REAPPLY, [reapplyServers].
+
+    /** When the plan was last asked to renew the relay access. */
+    private val accessRenewal = AccessRenewal()
+
+    /** [auth]: what an SMP AUTH can mean for this call ([AuthCause]); a call that creates nothing on our relay leaves it out. */
+    private fun coreError(e: CoreError, op: Op, auth: AuthCause = AuthCause.OTHER_SIDE): SecuredError =
+        accessRefused(e, auth) ?: ErrorMapper.fromCore(e, op)
+
+    private fun myLinkError(e: CoreError, auth: AuthCause = AuthCause.OTHER_SIDE): SecuredError =
+        accessRefused(e, auth) ?: ErrorMapper.fromMyLink(e)
+
+    private fun requestError(e: CoreError, auth: AuthCause = AuthCause.OTHER_SIDE): SecuredError =
+        accessRefused(e, auth) ?: ErrorMapper.fromRequest(e)
+
+    /**
+     * F10, one table ([AuthCause]): an SMP AUTH ([ErrorMapper.isRelayAuth]) while the passwords come from the plan.
+     *
+     * | [auth]         | asks the plan again ([renewAccess]) | the user reads                     |
+     * |----------------|-------------------------------------|------------------------------------|
+     * | OTHER_SIDE     | no                                  | the call's own error, as before    |
+     * | EITHER         | yes                                 | the call's own error, as before    |
+     * | OUR_PASSWORD   | yes                                 | [ErrorMapper.ACCESS_RENEWING]      |
+     *
+     * Null means "the call's own error". Built-in passwords (no plan): always null. Nothing is tried again by itself.
+     */
+    private fun accessRefused(e: CoreError, auth: AuthCause): SecuredError? {
+        if (auth == AuthCause.OTHER_SIDE || !access.fromPlan() || !ErrorMapper.isRelayAuth(e)) return null
+        renewAccess()
+        return if (auth == AuthCause.OUR_PASSWORD) ErrorMapper.accessRenewing() else null
+    }
+
+    /** Asks the plan for the relay access again, only when it comes from the plan and at most once per [AccessRenewal.GAP_MS]. */
+    private fun renewAccess() {
+        if (!accessRenewal.shouldAsk(access.fromPlan(), elapsedMs())) return
+        SecuredLog.i(Ev.CONFIG_STEP_FAILED, "access_renew")
+        try {
+            access.renew()
+        } catch (t: Throwable) {
+            SecuredLog.crash(Ev.CONFIG_STEP_FAILED, t)
+        }
     }
 
     // =============================================================================================================
@@ -4535,6 +5836,7 @@ internal class SimplexSecuredEngine internal constructor(
         // Our check of a file description, in any state (a pure check and a ledger write); catch-up acts on it later.
         if (reply is CoreReply.Result && reply.type == "rcvFileDescrReady") return media.recordDescription(reply.body)
         if (state != EngineState.RUNNING) return
+        if (lockIfPlanEnded()) return
         if (reply is CoreReply.Result) {
             try {
                 backupOnEvent(reply)
@@ -4602,6 +5904,12 @@ internal class SimplexSecuredEngine internal constructor(
                 "receivedContactRequest" -> {
                     SecuredLog.i(Ev.EVENT, reply.type)
                     announceRequest(AddressJson.receivedRequestId(reply.body))
+                    refreshSoon()
+                }
+                // A chat-list event too; first, a join password that is on makes a phone without the locked link drop its own (K5).
+                "groupUpdated" -> {
+                    SecuredLog.i(Ev.EVENT, reply.type)
+                    dropOwnLinkOnJoinBit(reply.body)
                     refreshSoon()
                 }
                 in CHAT_LIST_EVENTS -> {
@@ -4673,6 +5981,7 @@ internal class SimplexSecuredEngine internal constructor(
     /** `/reconnect` on the network the phone settled on; only with a running chat and a network. */
     private fun reconnectAll() {
         if (state != EngineState.RUNNING || ctrl == 0L || netInfo?.coreOnline != true) return
+        if (lockIfPlanEnded()) return
         val r = send(Commands.RECONNECT_ALL)
         if (r is CoreReply.Result && r.type == "cmdOk") SecuredLog.i(Ev.NETWORK, "reconnect")
     }
@@ -4701,6 +6010,8 @@ internal class SimplexSecuredEngine internal constructor(
             return newest
         }
         previewCache[chatId]?.let { (seen, found) -> if (seen == newest.itemId) return found ?: newest }
+        // Locked (G3): the core reads a chat's items only once started. Not cached: the next reload looks again.
+        if (!chatStarted) return newest
         var before: Long? = null
         for (attempt in 1..LOOKBACK_PAGES) {
             val r = send(Commands.getChat(chat, LOOKBACK_COUNT, beforeId = before))
@@ -4783,6 +6094,7 @@ internal class SimplexSecuredEngine internal constructor(
      */
     private fun ownSentOf(g: CoreGroup): Map<String, String>? {
         ownSentCache[g.groupId]?.let { return it }
+        if (!chatStarted) return null   // locked (G3): asked again at the next load once started
         val r = send(Commands.getChat(ChatRef.group(g.groupId), OWN_SENT_READ))
         if (r !is CoreReply.Result || r.type != "apiChat") {
             SecuredLog.w(Ev.GROUP_ACTION, "own_sent_unreadable")
@@ -4840,7 +6152,7 @@ internal class SimplexSecuredEngine internal constructor(
      * take off the row's count.
      */
     private fun sweepHistory(g: CoreGroup, unread: Int): Int {
-        if (unread <= 0) return 0
+        if (unread <= 0 || !chatStarted) return 0   // locked (G3): nothing is marked read in the core
         val proofs = earlierProofs[g.chatId]
         val ownDue = proofs != null && ownHistorySwept[g.chatId] != proofs
         val joinDue = g.chatId !in joinHistorySwept && GroupRules.joinHistorySweepDue(g.joinedAtMs, System.currentTimeMillis())
@@ -4917,6 +6229,8 @@ internal class SimplexSecuredEngine internal constructor(
         for (listed in groups) {
             val id = listed.group.chatId
             groupCache[id] = listed.group
+            // A damaged password value keeps the group covered until its owner sets it again: said once per store.
+            if (lockSettingsOf(listed.group) == null && damagedLogged.add(id)) SecuredLog.w(Ev.GROUP_ACTION, "group_lock_damaged")
             // Invited: nothing is previewed before joining, so no look-back.
             val newest = listed.lastItem?.let { localView(listOf(it)).single() }
             // The look-back may come from its cache, made before a rejoin was recognised: mapped again (a no-op otherwise).
@@ -4949,6 +6263,8 @@ internal class SimplexSecuredEngine internal constructor(
             notifyChatsChanged()
             markChanged()
         }
+        // K5: no plain link of ours stays live for a group whose join password is on (a missed event, a failed delete).
+        if (state == EngineState.RUNNING) dropJoinLockedLinks()
     }
 
     /**
@@ -5103,9 +6419,33 @@ internal class SimplexSecuredEngine internal constructor(
         main.post { for (m in messages) SafeDelivery.each(listeners) { it.onMessageChanged(m) } }
     }
 
+    /**
+     * [chats]: the cached rows, rejoin-replaced ones left out, each group with its two password marks ([protectionOf]),
+     * and every row the read gate covers blanked ([ReadGate.cover]). [chatCache] keeps the real rows (patches and ticks
+     * compare them); only what leaves the engine is covered. The passcode is asked once per publish, and the lock's
+     * session listener publishes again whenever it or a group's open mark changes ([onLockSessionChanged]).
+     */
     private fun publishChats() {
+        // Nothing to cover (a stop, a reset, a wipe): the lock isn't asked.
+        if (chatCache.isEmpty()) {
+            chatSnapshot = emptyList()
+            return
+        }
         val hidden = hiddenChats
-        chatSnapshot = MessageMapper.sortChats(if (hidden.isEmpty()) chatCache.values else chatCache.values.filter { it.chatId !in hidden })
+        val passcodeLocked = lock.contentLocked()
+        val rows = ArrayList<ChatSummary>(chatCache.size)
+        for (cached in chatCache.values) {
+            if (cached.chatId in hidden) continue
+            val row = groupCache[cached.chatId]?.let { g ->
+                val p = protectionOf(g)
+                if (cached.joinPassword == p.joinPassword && cached.openPassword == p.openPassword) cached
+                else cached.copy(joinPassword = p.joinPassword, openPassword = p.openPassword)
+            } ?: cached
+            val group = isGroupChatId(row.chatId)
+            val opened = group && row.openPassword && lock.groupOpened(row.chatId)
+            rows.add(if (ReadGate.locked(passcodeLocked, group, row.openPassword, opened)) ReadGate.cover(row) else row)
+        }
+        chatSnapshot = MessageMapper.sortChats(rows)
     }
 
     /**
@@ -5120,6 +6460,7 @@ internal class SimplexSecuredEngine internal constructor(
 
     private fun memberIdsOf(g: CoreGroup): Set<String>? {
         memberIdCache[g.groupId]?.let { (count, ids) -> if (count == g.memberCount) return ids }
+        if (!chatStarted) return null   // locked (G3): `/_members` needs a started chat
         val r = send(Commands.listMembers(g.groupId))
         // Not cached: the next reload asks again.
         if (r !is CoreReply.Result || r.type != "groupMembers") return null
@@ -5301,11 +6642,30 @@ internal class SimplexSecuredEngine internal constructor(
         return ErrorMapper.engine(r.type)
     }
 
-    private fun <T> ensureRunning(callback: SecuredCallback<T>): Boolean {
-        if (state == EngineState.RUNNING && ctrl != 0L) return true
-        err(callback, ErrorMapper.notRunning(state))
+    /** Every call that reaches a relay or changes what the core holds: [gate] with [Needs.RELAY]. */
+    private fun <T> ensureRunning(callback: SecuredCallback<T>): Boolean = gate(callback, Needs.RELAY)
+
+    /** The one "may this call run now" check ([gateRefusal]): true to go ahead, else [callback] has the reason. */
+    private fun <T> gate(callback: SecuredCallback<T>, needs: Needs): Boolean {
+        val refusal = gateRefusal(needs) ?: return true
+        err(callback, refusal)
         return false
     }
+
+    /**
+     * Engine thread: [EngineGate.refusal] for a call that [needs] this, null to go ahead. A [Needs.RELAY] call first asks
+     * whether the plan ended unseen ([lockIfPlanEnded]): the plan's timer doesn't count deep sleep, and a send must not
+     * reach a relay with the old password, so after such a sleep the first send locks and is refused as locked. Reads
+     * don't ask: they send nothing, and a lock would stop the chat under them.
+     */
+    private fun gateRefusal(needs: Needs): SecuredError? {
+        if (needs == Needs.RELAY) lockIfPlanEnded()
+        return EngineGate.refusal(state, ctrl != 0L, needs)
+    }
+
+    /** [callback] for a [Needs.STARTED] read: its answer passes [EngineGate.lockedReadAnswer] with the state as it is then. */
+    private fun <T> startedRead(callback: SecuredCallback<T>): SecuredCallback<T> =
+        SecuredCallback<T> { result -> callback.onResult(EngineGate.lockedReadAnswer(state, result)) }
 
     private fun setState(s: EngineState) {
         if (state == s) return
@@ -5365,7 +6725,8 @@ internal class SimplexSecuredEngine internal constructor(
         }
     }
 
-    private companion object {
+    /** Internal (not private) for [DATA_DIR] in the wipe's one table ([app.encrogram.core.wipe.WipeTargets]). */
+    internal companion object {
         /** No controller, or a network command whose store was closed meanwhile ([sendOnNet]). */
         val NO_CHAT = CoreReply.Error(CoreError("error", "chatNotStarted", null))
 
@@ -5373,6 +6734,9 @@ internal class SimplexSecuredEngine internal constructor(
         fun daemonThread(name: String): ExecutorService = Executors.newSingleThreadExecutor { r ->
             Thread(r, name).apply { isDaemon = true }
         }
+
+        /** The installed wipe's [WipeState] ([SecuredWipes.current]); IDLE when none is installed. */
+        fun installedWipeState(): WipeState = SecuredWipes.current()?.state() ?: WipeState.IDLE
 
         const val DATA_DIR = "encrogram-secured"
         const val DB_PREFIX = "secured"

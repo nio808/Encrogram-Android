@@ -327,4 +327,106 @@ class LinkCheckerTest {
         assertEquals(ErrorMapper.LINK_USED, ErrorMapper.fromCore(CoreError("errorAgent", "SMP", "AUTH"), ErrorMapper.Op.CONNECT).message)
         assertEquals(ErrorMapper.engine("errorAgent.AGENT.A_VERSION"), ErrorMapper.fromCore(CoreError("errorAgent", "AGENT", "A_VERSION"), ErrorMapper.Op.CONNECT))
     }
+
+    // ---- locked group links ("password to join", K5) -------------------------------------------------------------
+
+    /** A locked group link with a whole payload of [n] bytes (what is inside doesn't matter to the check). */
+    private fun lockedLink(host: String = "encrogram.nytmanager.com", n: Int = 16 + 12 + 43 + 16) =
+        LinkChecker.lockedGroupLinkText(host, ByteArray(n) { it.toByte() })
+
+    @Test
+    fun aWholeLockedLinkOnOurHostNeedsThePassword() {
+        val link = lockedLink()
+        assertTrue(link.startsWith("https://encrogram.nytmanager.com/g#p1."))
+        assertEquals(LinkCheck.NeedsPassword, check(link))
+        assertEquals(LinkCheck.NeedsPassword, check(lockedLink(n = LinkChecker.LOCKED_MIN_BYTES)))
+        assertEquals(LinkCheck.NeedsPassword, check(lockedLink(n = LinkChecker.LOCKED_MAX_BYTES)))
+        assertEquals(LinkCheck.NeedsPassword, check(lockedLink(host = "engrogramapi.nytmanager.com")))
+        // Scheme and host in any case, spaces around: normalized like any link.
+        val loud = link.replace("https://encrogram.nytmanager.com", "HTTPS://Encrogram.NytManager.com")
+        val a = LinkChecker.analyze("  $loud\n", allowed)
+        assertEquals(LinkCheck.NeedsPassword, a.result)
+        assertEquals(link, a.normalized)
+        // With the SMP list the host must be one of our relays' (port and key hash are inside the payload).
+        assertEquals(LinkCheck.NeedsPassword, checkSmp(link))
+        assertEquals(LinkCheck.UnapprovedRelay("engrogramapi.nytmanager.com"), checkSmp(lockedLink(host = "engrogramapi.nytmanager.com")))
+    }
+
+    @Test
+    fun aLockedLinkOnAForeignHostIsUnapproved() {
+        assertEquals(LinkCheck.UnapprovedRelay("smp8.simplex.im"), check(lockedLink(host = "smp8.simplex.im")))
+        assertEquals(
+            LinkCheck.UnapprovedRelay("encrogram.nytmanager.com.evil.example"),
+            check(lockedLink(host = "encrogram.nytmanager.com.evil.example")),
+        )
+        assertNull(LinkChecker.analyze(lockedLink(host = "smp8.simplex.im"), allowed).normalized)
+    }
+
+    @Test
+    fun aDamagedLockedLinkAndOtherFormsAreMalformed() {
+        val host = "https://encrogram.nytmanager.com"
+        val payload = lockedLink().substringAfter("#p1.")
+        // One payload, one spelling: the same bytes written with a spare bit set are not a link.
+        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        val canonical = lockedLink(n = 88)
+        assertEquals(LinkCheck.NeedsPassword, check(canonical))
+        val respelled = canonical.dropLast(1) + alphabet[alphabet.indexOf(canonical.last()) + 1]
+        val bad = listOf(
+            lockedLink(n = LinkChecker.LOCKED_MIN_BYTES - 1),     // too short to hold a link
+            lockedLink(n = LinkChecker.LOCKED_MAX_BYTES + 1),     // too long
+            "$host/g#p1.",
+            "$host/g#p1.$payload=",                               // padded
+            "$host/g#p1.+${payload.drop(1)}",                     // not the url alphabet
+            "$host/g#p1.${payload.dropLast(3)}",                  // cut: not base64 any more
+            "$host/g#p1.$payload?p=5223",                         // nothing may follow the payload
+            respelled,
+            "$host/g#p2.$payload",                                // a form this build doesn't know
+            "$host/g#P1.$payload",
+            "$host/i#p1.$payload",
+            "$host/a#p1.$payload",
+            "https://encrogram.nytmanager.com:443/g#p1.$payload",
+            "simplex:/g#p1.$payload?h=encrogram.nytmanager.com",
+        )
+        for (link in bad) {
+            assertEquals("for <$link>", LinkCheck.Malformed, check(link))
+            assertNull(LinkChecker.analyze(link, allowed).normalized)
+        }
+    }
+
+    @Test
+    fun theOtherHelpersPassALockedLinkThroughOrRefuseIt() {
+        val link = lockedLink()
+        // compact and expand: untouched (expand must never give it a relay's query).
+        assertEquals(link, LinkChecker.expand(link, smp))
+        assertEquals(link, LinkChecker.compact(link, smp))
+        // sameShortLink: refused, even with itself.
+        assertFalse(LinkChecker.sameShortLink(link, link))
+        // hasDamagedKey: it has no link key of its own.
+        assertFalse(LinkChecker.hasDamagedKey(link))
+        // By shape it is a group link, never a personal one.
+        assertTrue(LinkChecker.isShortGroupLink(link))
+        assertFalse(LinkChecker.isShortContactLink(link))
+        assertTrue(LinkChecker.isLockedGroupLink(link))
+        assertFalse(LinkChecker.isLockedGroupLink("https://encrogram.nytmanager.com/g#$linkKey"))
+        // A locked link is not a plain one, and the other way round.
+        assertNull(LinkChecker.plainGroupLink(link))
+        assertNull(LinkChecker.lockedGroupLink("https://encrogram.nytmanager.com/g#$linkKey"))
+        val plain = LinkChecker.plainGroupLink("https://Encrogram.NytManager.com/g#$linkKey?p=5223&c=$fp")!!
+        assertEquals("encrogram.nytmanager.com", plain.host)
+        assertEquals("$linkKey?p=5223&c=$fp", plain.token)
+        assertEquals("PlainGroupLink", plain.toString())
+        assertNull(LinkChecker.plainGroupLink("simplex:/g#$linkKey?h=encrogram.nytmanager.com"))
+        assertNull(LinkChecker.plainGroupLink("https://encrogram.nytmanager.com/a#$linkKey"))
+    }
+
+    @Test
+    fun plainGroupLinksCheckAsBefore() {
+        assertEquals(LinkCheck.Approved, check("https://encrogram.nytmanager.com/g#$linkKey"))
+        assertEquals(LinkCheck.Approved, checkSmp("https://encrogram.nytmanager.com/g#$linkKey?p=5223&c=$fp"))
+        assertEquals(LinkCheck.UnapprovedRelay("smp8.simplex.im"), check("https://smp8.simplex.im/g#$linkKey"))
+        assertEquals(
+            "https://encrogram.nytmanager.com/g#$linkKey?p=5223&c=$fp",
+            LinkChecker.expand("https://encrogram.nytmanager.com/g#$linkKey", listOf("smp://$fp@encrogram.nytmanager.com:5223")),
+        )
+    }
 }

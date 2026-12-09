@@ -1,6 +1,7 @@
 package app.encrogram.core.backup
 
 import app.encrogram.core.internal.SecuredLog
+import app.encrogram.core.wipe.WipeLatch
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -195,6 +196,50 @@ class BackupStoreTest {
     private val tag = "\"6aefff83-3e8\""
 
     private fun allFileText(): String = dir.walk().filter { it.isFile }.joinToString("\n") { String(it.readBytes(), Charsets.ISO_8859_1) }
+
+    /**
+     * Review rk1, finding 3: an upload that outlasts "Erase Secured on this phone" must not write the old profile's
+     * bookkeeping back (or seal it under a fresh meta key) once the latch is open again.
+     */
+    @Test
+    fun resultsThatComeBackAfterAWipeWriteNothingUntilTheStoreIsForgotten() {
+        val box = CountingBox()
+        val s = BackupStore(dir, box)
+        assertTrue("the upload's work began", s.update { it.copy(counter = 1) })
+        try {
+            // A wipe runs while the PUT is in flight: the folder goes, then the latch opens again.
+            WipeLatch.close()
+            dir.deleteRecursively()
+            WipeLatch.open()
+            // The PUT's answer arrives.
+            assertFalse(s.noteSeen(id, 2))
+            assertFalse(s.setServerTag(id, tag))
+            assertFalse(s.update { it.copy(lastBackupMs = 99, counter = 2) })
+            assertFalse(s.addPendingDelete(id2))
+            assertFalse("nothing written back", dir.exists())
+            assertEquals("nothing sealed, so no meta key made", 0, box.seals)
+            // The engine reopens after the wipe and forgets the store: it works again.
+            s.forget()
+            assertTrue(s.update { it.copy(counter = 1) })
+            assertTrue(s.setServerTag(id, tag))
+            assertEquals(tag, BackupStore(dir, TestBox()).serverTag(id))
+        } finally {
+            WipeLatch.open()
+        }
+    }
+
+    /** [TestBox] that counts its seals. */
+    private class CountingBox : BackupStore.Box {
+        private val inner = TestBox()
+        var seals = 0
+
+        override fun seal(plain: ByteArray): ByteArray {
+            seals++
+            return inner.seal(plain)
+        }
+
+        override fun open(sealed: ByteArray): ByteArray = inner.open(sealed)
+    }
 
     @Test
     fun serverTagIsSealedAndBoundToTheId() {

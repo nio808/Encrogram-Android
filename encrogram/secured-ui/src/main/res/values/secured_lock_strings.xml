@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Secured passcode and duress code (owner, 7 December 2026; research/locks-and-duress.md). Plain and honest: the
+         passcode is a lock on the screen, not extra encryption. Never "encrypt", "secure vault", "unhackable". -->
+
+    <!-- Passcode -->
+    <string name="seclock_passcode">Passcode</string>
+    <string name="seclock_passcode_about">A passcode locks the Secured tab on this phone. It is a lock on the screen: it does not change how your messages are stored.</string>
+    <string name="seclock_enter">Enter passcode</string>
+    <string name="seclock_unlock">Unlock</string>
+    <string name="seclock_wrong">Wrong passcode</string>
+    <string name="seclock_try_again_in">Try again in %s</string>
+    <string name="seclock_forgot">Forgot passcode?</string>
+    <string name="seclock_lock_now">Lock now</string>
+    <string name="seclock_lock_after">Lock after</string>
+    <string name="seclock_at_once">At once</string>
+    <!-- "Lock after" for any choice of whole minutes (SecuredLockState.lockAfterMinutes) -->
+    <plurals name="seclock_minutes">
+        <item quantity="one">%d minute</item>
+        <item quantity="other">%d minutes</item>
+    </plurals>
+    <string name="seclock_too_short">At least 4 characters</string>
+    <string name="seclock_mismatch">The two entries don\'t match</string>
+    <string name="seclock_is_on">Passcode is on</string>
+    <string name="seclock_is_off">Passcode is off</string>
+
+    <!-- Forgot passcode -->
+    <string name="seclock_forgot_text">A forgotten passcode can\'t be recovered. The only way back in is to erase Secured on this phone. If you saved your recovery phrase, you can restore your profile afterwards.</string>
+    <string name="seclock_erase">Erase Secured on this phone</string>
+    <string name="seclock_erase_title">Erase Secured on this phone?</string>
+    <!-- The last question before erasing from the lock prompt. Never names the duress code (an onlooker may read it). -->
+    <string name="seclock_erase_text">Your Secured profile, chats, files and plan on this phone will be erased. This can\'t be undone. The Telegram tab is not touched. If you saved your recovery phrase, you can restore your profile afterwards.</string>
+    <string name="seclock_erase_confirm">Erase</string>
+
+    <!-- The lock file can't be read -->
+    <string name="seclock_broken_text">Secured\'s lock can\'t be read on this phone. To use Secured again, erase it on this phone and restore with your recovery phrase.</string>
+
+    <!-- An erase ended with something left (SecuredLockState cover UNFINISHED). It can show after a duress code, so it
+         never says "erase" or "wipe": true, and nothing that gives an erase away. -->
+    <string name="seclock_unfinished_title">Secured isn\'t ready</string>
+    <string name="seclock_unfinished_text">Something on this phone is stopping Secured from starting. Try again, or close Encrogram and open it again.</string>
+    <string name="seclock_unfinished_retry">Try again</string>
+
+    <!-- Duress code -->
+    <string name="seclock_duress">Duress code</string>
+    <string name="seclock_duress_about">A second code for when you are forced to open Secured. Typing it wherever Secured asks for a passcode or a group password erases Secured at once, without asking.</string>
+    <string name="seclock_duress_erases">What it erases: your Secured profile, chats, files and plan on this phone, and your backup on our server. Your recovery phrase can\'t bring it back.</string>
+    <string name="seclock_duress_cant_reach">What it can\'t reach: messages you already sent stay on other people\'s phones, and your name stays in their lists and groups. The Telegram tab is not touched.</string>
+    <string name="seclock_duress_offline">If this phone is offline at that moment, the backup on our server stays until the phone is online again. It is deleted at the latest the next time Encrogram opens with a connection.</string>
+    <string name="seclock_duress_plan">After erasing, entering your plan code again may use one of your phone changes.</string>
+    <string name="seclock_duress_differs">It must be different from your passcode.</string>
+    <string name="seclock_duress_set">Set duress code</string>
+    <string name="seclock_duress_remove">Remove duress code</string>
+
+    <!-- Settings rows and the passcode screen's steps. Built from the wording above. -->
+    <string name="seclock_section">Lock</string>
+    <string name="seclock_on">On</string>
+    <string name="seclock_off">Off</string>
+    <string name="seclock_change">Change passcode</string>
+    <string name="seclock_turn_off">Turn passcode off</string>
+    <string name="seclock_set">Set passcode</string>
+    <string name="seclock_step_new">Enter a new passcode</string>
+    <string name="seclock_step_again">Enter it again</string>
+    <string name="seclock_step_current">Enter your passcode</string>
+    <string name="seclock_step_duress">Enter a duress code</string>
+    <string name="seclock_next">Next</string>
+    <string name="seclock_done">Done</string>
+    <string name="seclock_failed">That didn\'t work. Try again.</string>
+</resources>

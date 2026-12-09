@@ -654,6 +654,30 @@ class MediaCoordinatorTest {
         assertEquals(1, transport.cancels.size)
     }
 
+    /** A file in the error status [statusTag] with the core's FileError [error] (its JSON), as an item of [dir]. */
+    private fun failedJson(itemId: Long, fileId: Long, dir: String, statusTag: String, error: String): String {
+        val key = if (statusTag.startsWith("snd")) "sndFileError" else "rcvFileError"
+        return MediaSamples.item(
+            itemId, dir, MediaSamples.content("image", image = MediaSamples.PNG_URL),
+            MediaSamples.file(fileId, "IMG_abcdefgh.jpg", MIB, MediaSamples.status(statusTag, """"$key":$error"""), "xftp"),
+            if (dir == "directSnd") "sndSent" else "rcvNew",
+        )
+    }
+
+    @Test
+    fun anUploadRefusedForTheFileServersPasswordTellsTheEngineAndStillShowsAsFailed() {
+        coordinator.onEvent("sndFileError", event("sndFileError", failedJson(20, 21, "directSnd", "sndError", """{"type":"auth"}""")))
+        assertEquals(1, host.accessRefusals)
+        assertEquals(MediaState.FAILED, host.changed.last().media!!.state)
+        assertEquals(MediaFailure.SEND_FAILED, host.changed.last().media!!.failure)
+
+        // Any other upload failure, and auth on a download (an expired file), are not the password's.
+        coordinator.onEvent("sndFileError", event("sndFileError", failedJson(22, 23, "directSnd", "sndError", """{"type":"other","fileError":"QUOTA"}""")))
+        coordinator.onEvent("rcvFileError", event("rcvFileError", failedJson(24, 25, "directRcv", "rcvError", """{"type":"auth"}""")))
+        coordinator.onEvent("sndFileWarning", event("sndFileWarning", failedJson(26, 27, "directSnd", "sndWarning", """{"type":"auth"}""")))
+        assertEquals(1, host.accessRefusals)
+    }
+
     // ---- the receive invariant, under random interleavings --------------------------------------------------------
 
     private class Spec(val fileId: Long, val itemId: Long, val size: Long, val type: String, val protocol: String, val text: String, val passes: Boolean)

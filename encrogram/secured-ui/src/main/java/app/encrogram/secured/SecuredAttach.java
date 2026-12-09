@@ -77,8 +77,22 @@ final class SecuredAttach {
         sheet.setOnDismissListener((DialogInterface.OnDismissListener) d -> {
             if (menu == sheet) menu = null;
         });
-        Kit.secure(sheet);
-        sheet.show();
+        if (Kit.showOver(host.fragment(), sheet) == null) menu = null;   // covered by the passcode: not shown
+    }
+
+    /**
+     * The passcode's cover appeared: the menu closes and a file being prepared is given up (its result is discarded when
+     * it arrives). The send sheet closes with the screen's other windows ({@link Kit#dismissAll}), which discards its file.
+     */
+    void onCovered() {
+        dismissMenu();
+        final AlertDialog s = spinner;
+        spinner = null;
+        if (s != null) {
+            prepareRun++;        // what the cancel listener does; dismiss() alone would not run it
+            preparing = false;
+            if (s.isShowing()) s.dismiss();
+        }
     }
 
     private void dismissMenu() {
@@ -125,8 +139,8 @@ final class SecuredAttach {
     private void showNoPicker() {
         final Activity activity = host.fragment().getParentActivity();
         if (activity == null) return;
-        BulletinFactory.of(host.fragment())
-                .createErrorBulletin(activity.getString(R.string.secmedia_no_picker), host.resources()).show();
+        Kit.showBulletin(host.fragment(), BulletinFactory.of(host.fragment())
+                .createErrorBulletin(activity.getString(R.string.secmedia_no_picker), host.resources()));
     }
 
     /** True when the result was ours (also when cancelled), so the caller stops looking. */
@@ -154,8 +168,11 @@ final class SecuredAttach {
             preparing = false;
             if (spinner == d) spinner = null;
         });
-        Kit.secure(d);
-        d.show();
+        if (Kit.showOver(host.fragment(), d) == null) {   // covered by the passcode: nothing is prepared now
+            preparing = false;
+            spinner = null;
+            return;
+        }
         host.engine().prepareMedia(new MediaInput.Picked(uri, asFile), result -> {
             final boolean current = run == prepareRun;
             if (current) {
